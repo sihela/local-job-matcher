@@ -1,0 +1,87 @@
+"""Unit tests for the Typer CLI commands."""
+
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+import httpx
+from typer.testing import CliRunner
+from src.cli import app
+
+runner = CliRunner()
+
+
+def test_cli_init_command(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config_file = tmp_path / "config.yaml"
+
+    # First init: creates file
+    result = runner.invoke(app, ["init"])
+    assert result.exit_code == 0
+    assert config_file.exists()
+
+    # Second init without --force: must refuse to overwrite
+    result_refuse = runner.invoke(app, ["init"])
+    assert result_refuse.exit_code != 0
+    assert "already exists" in result_refuse.output
+
+    # Third init with --force: succeeds
+    result_force = runner.invoke(app, ["init", "--force"])
+    assert result_force.exit_code == 0
+
+
+def test_cli_list_sources():
+    result = runner.invoke(app, ["list-sources"])
+    assert result.exit_code == 0
+    assert "Greenhouse" in result.output
+    assert "Lever" in result.output
+
+
+def test_cli_list_models():
+    mock_resp = MagicMock(spec=httpx.Response)
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "models": [
+            {"name": "qwen2.5:3b", "size": 1900000000},
+            {"name": "llama3:8b", "size": 4500000000},
+        ]
+    }
+
+    with patch.object(httpx.Client, "get", return_value=mock_resp):
+        result = runner.invoke(app, ["list-models"])
+        assert result.exit_code == 0
+        assert "qwen2.5:3b" in result.output
+        assert "llama3:8b" in result.output
+        assert "* Configured" in result.output
+
+
+def test_cli_list_models_connection_failure():
+    with patch.object(httpx.Client, "get", side_effect=httpx.ConnectError("Daemon offline")):
+        result = runner.invoke(app, ["list-models"])
+        assert result.exit_code != 0
+        assert "Cannot connect to Ollama daemon" in result.output
+
+
+def test_cli_extract_cv_show_text(tmp_path: Path):
+    cv_file = tmp_path / "my_cv.txt"
+    cv_content = "John Doe\nPython and Docker Engineer with 5 years experience.\n" + ("A" * 200)
+    cv_file.write_text(cv_content, encoding="utf-8")
+
+    result = runner.invoke(app, ["extract-cv", str(cv_file), "--show-text"])
+    assert result.exit_code == 0
+    assert "Extracted CV Text" in result.output
+    assert "John Doe" in result.output
+
+
+def test_cli_extract_cv_no_overwrite(tmp_path: Path):
+    cv_file = tmp_path / "my_cv.txt"
+    cv_file.write_text("Alice Smith\n" + ("Skills and experience..." * 20), encoding="utf-8")
+
+    existing_profile = tmp_path / "profile.json"
+    existing_profile.write_text("{}", encoding="utf-8")
+
+    # Should refuse without --force
+    result = runner.invoke(
+        app,
+        ["extract-cv", str(cv_file), "--output", str(existing_profile)],
+    )
+    assert result.exit_code != 0
+    assert "already exists" in result.output

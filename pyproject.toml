@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jobmatcher"
+version = "0.1.0"
+description = "Local-only ATS job matching and CV ranking tool."
+authors = [{ name = "Sihela" }]
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "httpx",
+    "pydantic>=2.0",
+    "pyyaml",
+    "pdfplumber",
+    "sentence-transformers",
+    "typer",
+    "rich",
+    "numpy",
+]
+
+[project.scripts]
+jobmatcher = "src.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
