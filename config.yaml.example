@@ -1,0 +1,60 @@
+# Job Matcher Configuration
+
+# ATS Job Sources
+ats:
+  greenhouse:
+    # Greenhouse board tokens (e.g., https://boards.greenhouse.io/{board_token})
+    companies:
+      - gitlab
+      - stripe
+      - figma
+  lever:
+    # Lever site slugs (e.g., https://jobs.lever.co/{site})
+    companies:
+      - netlify
+      - postman
+
+# Filters applied to fetched job postings
+filters:
+  max_age_days: 14            # Keep jobs posted within the last N days
+  remote_only: false          # Set to true to filter strictly for remote positions
+  allowed_locations: []       # Optional: e.g. ["Remote", "United States", "Europe", "London"]
+  excluded_keywords:          # Exclude jobs whose titles match any of these
+    - "Senior"
+    - "Staff"
+    - "Principal"
+    - "Director"
+    - "VP"
+    - "Manager"
+  target_roles:               # Keywords to highlight or target
+    - "Software Engineer"
+    - "Backend Engineer"
+    - "Python Developer"
+
+# Models and Backends
+llm:
+  backend: "ollama"           # Options: "ollama", "openrouter"
+  
+  ollama:
+    host: "http://localhost:11434"
+    model: "qwen2.5:3b"
+    # Ollama context window and output length (defaults silently truncate if unset)
+    num_ctx: 4096
+    num_predict: 1024
+    temperature: 0.1
+
+  openrouter:
+    api_key: ""               # Or set OPENROUTER_API_KEY environment variable
+    model: "qwen/qwen-2.5-7b-instruct"
+    base_url: "https://openrouter.ai/api/v1"
+
+embeddings:
+  model: "all-MiniLM-L6-v2"   # Small local embedding model (e.g., all-MiniLM-L6-v2, bge-small-en-v1.5)
+  top_n: 30                   # Top N ranked jobs to send to LLM scoring
+
+# Paths
+paths:
+  db_path: "jobmatcher.db"
+  cv_path: "cv.pdf"
+  profile_path: "profile.json"
+  report_path: "job_matches.md"

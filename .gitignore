@@ -1,0 +1,43 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Environments
+.venv/
+env/
+venv/
+ENV/
+
+# Databases & Cache
+*.db
+*.sqlite
+*.sqlite3
+cache/
+.cache/
+
+# Sensitive user data & CVs
+*.pdf
+profile.json
+cv/
+data/
+reports/
+output/
+
+# Secrets & Local Configurations
+.env
+.env.*
+*.key
+*.pem
+config.yaml
+
+# Skill files and agent metadata
+.agents/
+skills/
+**/SKILL.md
