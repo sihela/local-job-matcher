@@ -79,23 +79,28 @@ class Database:
                 """
             )
 
-            # 4. LLM Scores Cache (Keyed by job_id and profile_hash)
+            # 4. LLM Scores Cache
+            # Keyed by (source, job_id, profile_hash, model, prompt_version)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS llm_scores (
+                    source TEXT NOT NULL,
                     job_id TEXT NOT NULL,
                     profile_hash TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    prompt_version TEXT NOT NULL,
                     score INTEGER NOT NULL,
-                    matched_skills TEXT NOT NULL,  -- JSON string list
-                    missing_skills TEXT NOT NULL,  -- JSON string list
+                    sub_ratings TEXT,              -- JSON string
+                    matched_skills TEXT NOT NULL,   -- JSON string list
+                    missing_skills TEXT NOT NULL,   -- JSON string list
                     reason TEXT NOT NULL,
                     scored_at TEXT NOT NULL,
-                    PRIMARY KEY (job_id, profile_hash)
+                    PRIMARY KEY (source, job_id, profile_hash, model, prompt_version)
                 );
                 """
             )
             conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_llm_scores_profile ON llm_scores(profile_hash);"
+                "CREATE INDEX IF NOT EXISTS idx_llm_scores_lookup ON llm_scores(source, job_id, profile_hash);"
             )
             conn.commit()
 
@@ -219,7 +224,6 @@ class Database:
             return {}
         result: Dict[str, np.ndarray] = {}
         with self._get_connection() as conn:
-            # Query in chunks of 500 to stay well under SQLite parameter limits
             chunk_size = 500
             for i in range(0, len(job_ids), chunk_size):
                 chunk = job_ids[i : i + chunk_size]
@@ -259,23 +263,38 @@ class Database:
 
     # --- LLM Score Cache Operations ---
 
-    def get_score(self, job_id: str, profile_hash: str) -> Optional[Dict[str, Any]]:
-        """Retrieve cached LLM score for a specific job and profile hash."""
+    def get_score(
+        self,
+        source: str,
+        job_id: str,
+        profile_hash: str,
+        model: str,
+        prompt_version: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Retrieve cached LLM score for (source, job_id, profile_hash, model, prompt_version)."""
         with self._get_connection() as conn:
             cursor = conn.execute(
                 """
-                SELECT score, matched_skills, missing_skills, reason, scored_at
+                SELECT score, sub_ratings, matched_skills, missing_skills, reason, scored_at
                 FROM llm_scores
-                WHERE job_id = ? AND profile_hash = ?;
+                WHERE source = ? AND job_id = ? AND profile_hash = ? AND model = ? AND prompt_version = ?;
                 """,
-                (job_id, profile_hash),
+                (source, job_id, profile_hash, model, prompt_version),
             )
             row = cursor.fetchone()
             if not row:
                 return None
 
+            sub_ratings = None
+            if row["sub_ratings"]:
+                try:
+                    sub_ratings = json.loads(row["sub_ratings"])
+                except Exception:
+                    sub_ratings = None
+
             return {
                 "score": row["score"],
+                "sub_ratings": sub_ratings,
                 "matched_skills": json.loads(row["matched_skills"]),
                 "missing_skills": json.loads(row["missing_skills"]),
                 "reason": row["reason"],
@@ -284,31 +303,44 @@ class Database:
 
     def save_score(
         self,
+        source: str,
         job_id: str,
         profile_hash: str,
+        model: str,
+        prompt_version: str,
         score: int,
         matched_skills: List[str],
         missing_skills: List[str],
         reason: str,
+        sub_ratings: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Store or update LLM score result."""
+        """Store or update LLM score result. Never call on failed runs."""
         now = datetime.now(timezone.utc).isoformat()
+        sub_ratings_json = json.dumps(sub_ratings) if sub_ratings else None
         with self._get_connection() as conn:
             conn.execute(
                 """
-                INSERT INTO llm_scores (job_id, profile_hash, score, matched_skills, missing_skills, reason, scored_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(job_id, profile_hash) DO UPDATE SET
+                INSERT INTO llm_scores (
+                    source, job_id, profile_hash, model, prompt_version,
+                    score, sub_ratings, matched_skills, missing_skills, reason, scored_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source, job_id, profile_hash, model, prompt_version) DO UPDATE SET
                     score = excluded.score,
+                    sub_ratings = excluded.sub_ratings,
                     matched_skills = excluded.matched_skills,
                     missing_skills = excluded.missing_skills,
                     reason = excluded.reason,
                     scored_at = excluded.scored_at;
                 """,
                 (
+                    source,
                     job_id,
                     profile_hash,
+                    model,
+                    prompt_version,
                     score,
+                    sub_ratings_json,
                     json.dumps(matched_skills),
                     json.dumps(missing_skills),
                     reason,

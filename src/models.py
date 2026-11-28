@@ -2,8 +2,30 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
+
+
+class LLMSubRatings(BaseModel):
+    """Sub-ratings provided by the LLM evaluation."""
+    skills_match: float = Field(default=0.0, ge=0.0, le=10.0)
+    seniority_match: float = Field(default=0.0, ge=0.0, le=10.0)
+    location_ok: bool = True
+
+
+class ScoreResult(BaseModel):
+    """Scoring result with sub-ratings and verified skills."""
+    score: int = Field(ge=0, le=100)
+    sub_ratings: LLMSubRatings = Field(default_factory=LLMSubRatings)
+    matched_skills: List[str] = Field(default_factory=list)
+    missing_skills: List[str] = Field(default_factory=list)
+    reason: str = ""
+
+
+# Alias for legacy references
+LLMScoreResult = ScoreResult
 
 
 class Job(BaseModel):
@@ -21,6 +43,8 @@ class Job(BaseModel):
     source: Originating ATS source (e.g., 'greenhouse', 'lever')
     date_unknown: True if posted_at was missing or could not be parsed
     embedding_score: Cosine similarity score from the embedding ranker
+    llm_score: Final 0-100 score computed from LLM evaluation
+    score_result: Detailed evaluation result from LLM scorer
     """
     id: str
     title: str
@@ -33,20 +57,33 @@ class Job(BaseModel):
     source: str
     date_unknown: bool = False
     embedding_score: Optional[float] = None
+    llm_score: Optional[int] = None
+    score_result: Optional[ScoreResult] = None
 
 
-class UserProfile(BaseModel):
-    """Structured user profile parsed from CV or manually edited."""
-    target_roles: List[str] = Field(default_factory=list)
+class CVProfile(BaseModel):
+    """Structured user profile extracted from CV or manually edited."""
+    model_config = {"populate_by_name": True}
+
+    target_titles: List[str] = Field(default_factory=list, alias="target_roles")
     skills: List[str] = Field(default_factory=list)
+    years_experience: Optional[float] = None
+    seniority: Optional[str] = None
+    locations: List[str] = Field(default_factory=list)
+    remote_preference: Optional[str] = None
+    deal_breakers: List[str] = Field(default_factory=list)
     summary: str = ""
-    years_of_experience: Optional[int] = None
-    preferences: Dict[str, Any] = Field(default_factory=dict)
+
+    @property
+    def target_roles(self) -> List[str]:
+        """Alias for target_titles for pipeline compatibility."""
+        return self.target_titles
+
+    def get_hash(self) -> str:
+        """Stable SHA-256 hash of the profile for caching."""
+        data_str = json.dumps(self.model_dump(), sort_keys=True)
+        return hashlib.sha256(data_str.encode("utf-8")).hexdigest()[:16]
 
 
-class LLMScoreResult(BaseModel):
-    """LLM evaluation output schema."""
-    score: int = Field(ge=0, le=100)
-    matched_skills: List[str] = Field(default_factory=list)
-    missing_skills: List[str] = Field(default_factory=list)
-    reason: str = ""
+# Backward compatibility alias
+UserProfile = CVProfile

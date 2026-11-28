@@ -50,23 +50,34 @@ def test_job_save(temp_db: Database):
 
 
 def test_llm_scores_cache(temp_db: Database):
+    source = "greenhouse"
     job_id = "gh-101"
     profile_hash = "abc123hash"
+    model = "qwen2.5:3b"
+    prompt_version = "v1"
 
-    assert temp_db.get_score(job_id, profile_hash) is None
+    assert (
+        temp_db.get_score(source, job_id, profile_hash, model, prompt_version)
+        is None
+    )
 
     temp_db.save_score(
+        source=source,
         job_id=job_id,
         profile_hash=profile_hash,
+        model=model,
+        prompt_version=prompt_version,
         score=88,
         matched_skills=["Python", "Kubernetes"],
         missing_skills=["Go"],
         reason="Strong match for backend python stack.",
+        sub_ratings={"skills_match": 9.0, "seniority_match": 8.0, "location_ok": True},
     )
 
-    result = temp_db.get_score(job_id, profile_hash)
+    result = temp_db.get_score(source, job_id, profile_hash, model, prompt_version)
     assert result is not None
     assert result["score"] == 88
     assert result["matched_skills"] == ["Python", "Kubernetes"]
     assert result["missing_skills"] == ["Go"]
     assert "Strong match" in result["reason"]
+    assert result["sub_ratings"]["skills_match"] == 9.0
