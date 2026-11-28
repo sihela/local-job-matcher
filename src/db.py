@@ -1,4 +1,4 @@
-"""SQLite database interface for caching HTTP requests, raw jobs, and LLM scoring."""
+"""SQLite database interface for caching HTTP requests, raw jobs, embeddings, and LLM scoring."""
 
 from __future__ import annotations
 
@@ -8,12 +8,13 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+import numpy as np
 
 logger = logging.getLogger("jobmatcher.db")
 
 
 class Database:
-    """Manages SQLite cache for HTTP requests, raw jobs, and LLM scores."""
+    """Manages SQLite cache for HTTP requests, raw jobs, embeddings, and LLM scores."""
 
     def __init__(self, db_path: str | Path = "jobmatcher.db"):
         self.db_path = Path(db_path)
@@ -65,7 +66,20 @@ class Database:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_posted_at ON jobs(posted_at);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_company ON jobs(company);")
 
-            # 3. LLM Scores Cache (Keyed by job_id and profile_hash)
+            # 3. Job Embeddings Cache (Keyed by job_id and model_name)
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS job_embeddings (
+                    job_id TEXT NOT NULL,
+                    model_name TEXT NOT NULL,
+                    embedding BLOB NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (job_id, model_name)
+                );
+                """
+            )
+
+            # 4. LLM Scores Cache (Keyed by job_id and profile_hash)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS llm_scores (
@@ -165,6 +179,83 @@ class Database:
                 saved_count += 1
             conn.commit()
         return saved_count
+
+    # --- Embeddings Cache Operations ---
+
+    def get_embedding(self, job_id: str, model_name: str) -> Optional[np.ndarray]:
+        """Retrieve cached embedding array for a job."""
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                "SELECT embedding FROM job_embeddings WHERE job_id = ? AND model_name = ?",
+                (job_id, model_name),
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return np.frombuffer(row["embedding"], dtype=np.float32)
+
+    def save_embedding(self, job_id: str, model_name: str, embedding: np.ndarray) -> None:
+        """Save a single job embedding in SQLite."""
+        blob = embedding.astype(np.float32).tobytes()
+        now = datetime.now(timezone.utc).isoformat()
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO job_embeddings (job_id, model_name, embedding, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(job_id, model_name) DO UPDATE SET
+                    embedding = excluded.embedding,
+                    created_at = excluded.created_at;
+                """,
+                (job_id, model_name, blob, now),
+            )
+            conn.commit()
+
+    def get_embeddings_batch(
+        self, job_ids: List[str], model_name: str
+    ) -> Dict[str, np.ndarray]:
+        """Retrieve embeddings for multiple job IDs at once."""
+        if not job_ids:
+            return {}
+        result: Dict[str, np.ndarray] = {}
+        with self._get_connection() as conn:
+            # Query in chunks of 500 to stay well under SQLite parameter limits
+            chunk_size = 500
+            for i in range(0, len(job_ids), chunk_size):
+                chunk = job_ids[i : i + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                query = f"""
+                    SELECT job_id, embedding
+                    FROM job_embeddings
+                    WHERE model_name = ? AND job_id IN ({placeholders})
+                """
+                cursor = conn.execute(query, [model_name] + chunk)
+                for row in cursor.fetchall():
+                    result[row["job_id"]] = np.frombuffer(row["embedding"], dtype=np.float32)
+        return result
+
+    def save_embeddings_batch(
+        self, items: List[Tuple[str, str, np.ndarray]]
+    ) -> None:
+        """Save multiple job embeddings at once. items: list of (job_id, model_name, embedding)."""
+        if not items:
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        with self._get_connection() as conn:
+            conn.executemany(
+                """
+                INSERT INTO job_embeddings (job_id, model_name, embedding, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(job_id, model_name) DO UPDATE SET
+                    embedding = excluded.embedding,
+                    created_at = excluded.created_at;
+                """,
+                [
+                    (job_id, model_name, emb.astype(np.float32).tobytes(), now)
+                    for job_id, model_name, emb in items
+                ],
+            )
+            conn.commit()
 
     # --- LLM Score Cache Operations ---
 

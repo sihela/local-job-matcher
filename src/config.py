@@ -7,7 +7,7 @@ import os
 import re
 from pathlib import Path
 from typing import Any, List, Literal, Optional
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 import yaml
 
 logger = logging.getLogger("jobmatcher.config")
@@ -55,6 +55,9 @@ class FilterConfig(BaseModel):
     allowed_locations: List[str] = Field(default_factory=list)
     excluded_keywords: List[str] = Field(default_factory=list)
     target_roles: List[str] = Field(default_factory=list)
+    pass_unknown_remote: bool = Field(default=True)
+    pass_unknown_location: bool = Field(default=True)
+    exclude_in_description: bool = Field(default=False)
 
 
 class OllamaConfig(BaseModel):
@@ -84,6 +87,8 @@ class LLMConfig(BaseModel):
 class EmbeddingsConfig(BaseModel):
     model: str = Field(default="all-MiniLM-L6-v2")
     top_n: int = Field(default=30, ge=1, le=200)
+    batch_size: int = Field(default=32, ge=1)
+    min_score: float = Field(default=0.0, ge=-1.0, le=1.0)
 
 
 class PathsConfig(BaseModel):
@@ -104,7 +109,6 @@ class AppConfig(BaseModel):
 def _expand_env_vars(data: Any) -> Any:
     """Recursively expand environment variables like ${VAR} or $VAR in strings."""
     if isinstance(data, str):
-        # Match ${VAR_NAME} or $VAR_NAME
         pattern = re.compile(r"\$(?:(\w+)|\{([^}]+)\})")
 
         def replace_match(match: re.Match) -> str:
