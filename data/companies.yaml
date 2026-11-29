@@ -1,0 +1,28 @@
+# Pre-configured target companies for ATS sources.
+# You can copy company slugs/tokens from here into your config.yaml
+
+ats:
+  greenhouse:
+    # Greenhouse board tokens (e.g., https://boards.greenhouse.io/{board_token})
+    companies:
+      - gitlab
+      - stripe
+      - figma
+      - canonical
+      - automattic
+      - hashicorp
+      - datadog
+      - elastic
+      - airbnb
+      - reddit
+
+  lever:
+    # Lever site slugs (e.g., https://jobs.lever.co/{site})
+    companies:
+      - netlify
+      - postman
+      - sourcegraph
+      - docker
+      - palantir
+      - zapier
+      - coursera

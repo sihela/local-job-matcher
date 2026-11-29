@@ -29,15 +29,16 @@ def test_ollama_context_limit_warning(caplog: pytest.LogCaptureFixture):
 
 
 def test_load_config_example():
-    example_path = Path("config.yaml.example")
-    assert example_path.exists(), "config.yaml.example must exist"
+    for name in ["config.yaml.example", "config.example.yaml"]:
+        example_path = Path(name)
+        assert example_path.exists(), f"{name} must exist"
 
-    cfg = load_config(example_path)
-    assert isinstance(cfg, AppConfig)
-    assert cfg.llm.backend == "ollama"
-    assert cfg.llm.ollama.model == "qwen2.5:3b"
-    assert cfg.llm.ollama.num_ctx == 4096
-    assert cfg.llm.ollama.num_predict == 1024
-    assert cfg.filters.max_age_days == 14
-    assert "gitlab" in cfg.ats.greenhouse.companies
-    assert "netlify" in cfg.ats.lever.companies
+        cfg = load_config(example_path)
+        assert isinstance(cfg, AppConfig)
+        assert cfg.llm.backend == "ollama"
+        assert cfg.llm.ollama.model == "qwen2.5:3b"
+        assert cfg.llm.ollama.num_ctx == 4096
+        assert cfg.llm.ollama.num_predict == 1024
+        assert cfg.filters.max_age_days == 14
+        assert "gitlab" in cfg.ats.greenhouse.companies
+        assert "netlify" in cfg.ats.lever.companies

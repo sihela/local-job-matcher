@@ -1,4 +1,4 @@
-# Python artifacts
+# Python artifacts & caches
 __pycache__/
 *.py[cod]
 *$py.class
@@ -9,36 +9,62 @@ htmlcov/
 .mypy_cache/
 .ruff_cache/
 *.egg-info/
+build/
+dist/
 
 # Environments
 .venv/
 env/
 venv/
 ENV/
+.conda/
 
-# Databases & Cache
+# Databases & local cache
 *.db
 *.sqlite
 *.sqlite3
 cache/
 .cache/
 
-# Sensitive user data & CVs
+# Sensitive user data, profiles & CVs
 *.pdf
-profile.json
-cv/
-data/
-reports/
-output/
+profile*.json
+cv*.md
+cv*.txt
+resume*
+/cv/
+/reports/
+/output/
+
+# Data directory (keep shipped data/companies.yaml tracked)
+/data/*
+!/data/companies.yaml
 
 # Secrets & Local Configurations
 .env
 .env.*
+!.env.example
 *.key
 *.pem
 config.yaml
 
-# Skill files and agent metadata
+# OS and Editor files
+.DS_Store
+Thumbs.db
+ehthumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+*.bak
+
+# Ensure shipped files, examples, and test fixtures are tracked
+!tests/sample_data/*
+!config.example.yaml
+!config.yaml.example
+
+# Agent metadata and local skills
 .agents/
 skills/
 **/SKILL.md

@@ -130,7 +130,7 @@ def load_config(config_path: Optional[str | Path] = None) -> AppConfig:
     Checks:
     1. Specified config_path (if given)
     2. 'config.yaml' in current directory
-    3. 'config.yaml.example' as fallback
+    3. 'config.example.yaml' or 'config.yaml.example' as fallback
     If none exist, returns default AppConfig.
     """
     target: Optional[Path] = None
@@ -140,7 +140,11 @@ def load_config(config_path: Optional[str | Path] = None) -> AppConfig:
         if not target.exists():
             raise FileNotFoundError(f"Configuration file not found: {target}")
     else:
-        for candidate in [Path("config.yaml"), Path("config.yaml.example")]:
+        for candidate in [
+            Path("config.yaml"),
+            Path("config.example.yaml"),
+            Path("config.yaml.example"),
+        ]:
             if candidate.exists():
                 target = candidate
                 break

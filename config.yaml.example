@@ -1,4 +1,9 @@
-# Job Matcher Configuration
+# ==============================================================================
+# Job Matcher Configuration Example
+# Copy this file to config.yaml and edit values to match your preferences.
+#
+# Environment variables using ${VAR_NAME} or $VAR_NAME syntax will be expanded.
+# ==============================================================================
 
 # ATS Job Sources
 ats:
@@ -14,47 +19,55 @@ ats:
       - netlify
       - postman
 
-# Filters applied to fetched job postings
+# Job Filtering Rules
 filters:
-  max_age_days: 14            # Keep jobs posted within the last N days
-  remote_only: false          # Set to true to filter strictly for remote positions
-  allowed_locations: []       # Optional: e.g. ["Remote", "United States", "Europe", "London"]
-  excluded_keywords:          # Exclude jobs whose titles match any of these
+  max_age_days: 14            # Keep jobs posted within the last N days (>= 1)
+  remote_only: false          # If true, discard jobs that are strictly non-remote
+  pass_unknown_remote: true   # If true, keep jobs where remote status is unspecified
+  pass_unknown_location: true # If true, keep jobs where location is unspecified
+  allowed_locations: []       # Optional list: e.g. ["Remote", "United States", "Europe", "London"]
+  excluded_keywords:          # Exclude jobs whose titles match any of these keywords
     - "Senior"
     - "Staff"
     - "Principal"
     - "Director"
     - "VP"
     - "Manager"
-  target_roles:               # Keywords to highlight or target
+  exclude_in_description: false # If true, exclude keywords matched anywhere in the description
+  target_roles:               # Highlighted target job titles
     - "Software Engineer"
     - "Backend Engineer"
     - "Python Developer"
 
-# Models and Backends
+# Large Language Model (LLM) Configuration
 llm:
-  backend: "ollama"           # Options: "ollama", "openrouter"
+  backend: "ollama"           # Primary backend: "ollama" (local, private) or "openrouter" (cloud API)
   
   ollama:
     host: "http://localhost:11434"
-    model: "qwen2.5:3b"
-    # Ollama context window and output length (defaults silently truncate if unset)
+    model: "qwen2.5:3b"       # Quantized local model recommended for 8 GB RAM systems
+    # Context window & token limits (explicitly set to avoid silent truncation)
     num_ctx: 4096
     num_predict: 1024
     temperature: 0.1
 
   openrouter:
-    api_key: ""               # Or set OPENROUTER_API_KEY environment variable
+    # Required only if backend is "openrouter".
+    # Warning: Using OpenRouter transmits CV text and job descriptions to third parties.
+    api_key: "${OPENROUTER_API_KEY}"
     model: "qwen/qwen-2.5-7b-instruct"
     base_url: "https://openrouter.ai/api/v1"
 
+# Semantic Embedding Configuration
 embeddings:
-  model: "all-MiniLM-L6-v2"   # Small local embedding model (e.g., all-MiniLM-L6-v2, bge-small-en-v1.5)
-  top_n: 30                   # Top N ranked jobs to send to LLM scoring
+  model: "all-MiniLM-L6-v2"   # Lightweight Hugging Face model downloaded once on first run
+  top_n: 30                   # Number of top embedding-ranked jobs to forward to LLM scoring (20-50)
+  batch_size: 32              # Batch size for local embedding generation
+  min_score: 0.0              # Minimum cosine similarity threshold (-1.0 to 1.0)
 
-# Paths
+# Local Storage Paths
 paths:
-  db_path: "jobmatcher.db"
-  cv_path: "cv.pdf"
-  profile_path: "profile.json"
-  report_path: "job_matches.md"
+  db_path: "jobmatcher.db"    # SQLite cache for HTTP responses, embeddings, and scores
+  cv_path: "cv.pdf"           # Path to your CV document (.pdf, .txt, or .md)
+  profile_path: "profile.json"# Extracted structured profile JSON (editable by user)
+  report_path: "job_matches.md" # Default output markdown report destination
