@@ -39,7 +39,7 @@ tests/sample_data/
 
 ### 3. Implement the Adapter Interface
 
-Subclass [`BaseAdapter`](file:///home/sihela/Documents/Personal%20Projects/Job%20Matcher/src/adapters/base.py) or implement the interface:
+Subclass [`BaseAdapter`](src/adapters/base.py) or implement the interface:
 - `fetch(config: AppConfig) -> List[Dict[str, Any]]`: Fetches raw listings from the source endpoint.
 - `normalize(raw: Dict[str, Any]) -> Dict[str, Any]`: Maps raw listing data to the common job schema.
 
@@ -61,7 +61,7 @@ Your `normalize()` method must return a dictionary matching this schema:
 
 ### 4. Document Terms of Service (`TERMS.md`)
 
-Copy [docs/TERMS_TEMPLATE.md](file:///home/sihela/Documents/Personal%20Projects/Job%20Matcher/docs/TERMS_TEMPLATE.md) into `src/adapters/<source_name>/TERMS.md` and complete all sections:
+Copy [docs/TERMS_TEMPLATE.md](docs/TERMS_TEMPLATE.md) into `src/adapters/<source_name>/TERMS.md` and complete all sections:
 - Link to official documentation and terms of service.
 - Document known rate limits and headers.
 - Any unverified or unconfirmed detail must be explicitly marked as `"unclear"`.
