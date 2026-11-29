@@ -52,7 +52,7 @@ def init(
 ) -> None:
     """Initialize a starter config.yaml in the current directory."""
     target = Path("config.yaml")
-    example = Path("config.yaml.example")
+    example = Path("config.example.yaml")
 
     if target.exists() and not force:
         console.print(
@@ -62,7 +62,7 @@ def init(
 
     if example.exists():
         shutil.copyfile(example, target)
-        console.print("[green]Created config.yaml from config.yaml.example[/green]")
+        console.print(f"[green]Created config.yaml from {example.name}[/green]")
     else:
         # Generate default config YAML
         default_cfg = AppConfig()

@@ -62,7 +62,6 @@ ehthumbs.db
 # Ensure shipped files, examples, and test fixtures are tracked
 !tests/sample_data/*
 !config.example.yaml
-!config.yaml.example
 
 # Agent metadata and local skills
 .agents/
