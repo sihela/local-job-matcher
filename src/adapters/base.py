@@ -4,37 +4,75 @@ from __future__ import annotations
 
 import abc
 import html
+import html.parser
 import re
 from typing import Any, Dict, List, Optional
 from src.models import Job
 
-DEFAULT_USER_AGENT = (
-    "LocalJobMatcher/1.0 (+https://github.com/local-job-matcher; personal-use-tool)"
-)
+DEFAULT_USER_AGENT = "JobMatcher/0.1.0 (+https://github.com/<your-username>/jobmatcher)"
+
+
+class _HTMLToTextParser(html.parser.HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.pieces: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs: Any) -> None:
+        tag_lower = tag.lower()
+        if tag_lower in ("p", "div", "h1", "h2", "h3", "h4", "h5", "h6"):
+            self.pieces.append("\n\n")
+        elif tag_lower == "br":
+            self.pieces.append("\n")
+        elif tag_lower == "li":
+            self.pieces.append("\n- ")
+        elif tag_lower in ("ul", "ol", "tr"):
+            self.pieces.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_lower = tag.lower()
+        if tag_lower in ("p", "div", "h1", "h2", "h3", "h4", "h5", "h6"):
+            self.pieces.append("\n\n")
+        elif tag_lower in ("ul", "ol", "tr"):
+            self.pieces.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        self.pieces.append(data)
+
+    def get_text(self) -> str:
+        return "".join(self.pieces)
 
 
 def clean_html(raw_html: Optional[str]) -> str:
-    """Strip HTML tags and convert formatting into clean readable plaintext."""
+    """
+    Strip HTML tags and convert formatting into clean readable plaintext.
+
+    Order of operations:
+    1. html.unescape() first
+    2. Strip tags with an HTML parser keeping paragraph and list breaks
+    3. Make sure remaining text entities (&amp; etc.) are decoded
+    4. Normalize whitespace
+    """
     if not raw_html:
         return ""
 
-    text = raw_html
-    # Replace block level tags with newlines
-    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
-    text = re.sub(r"(?i)</?p\s*>", "\n\n", text)
-    text = re.sub(r"(?i)</?div\s*>", "\n", text)
-    text = re.sub(r"(?i)<li\s*>", "\n- ", text)
-    text = re.sub(r"(?i)</li>", "", text)
-    text = re.sub(r"(?i)</?ul\s*>", "\n", text)
-    text = re.sub(r"(?i)</?ol\s*>", "\n", text)
+    # 1. Unescape first
+    text = html.unescape(raw_html)
 
-    # Strip remaining HTML tags
-    text = re.sub(r"<[^>]+>", "", text)
+    # 2. Strip tags with HTML parser
+    parser = _HTMLToTextParser()
+    try:
+        parser.feed(text)
+        parser.close()
+        text = parser.get_text()
+    except Exception:
+        text = re.sub(r"<[^>]+>", " ", text)
 
-    # Unescape HTML entities (e.g. &amp;, &quot;, &nbsp;)
+    # 3. Make sure remaining text entities (&amp; etc.) are decoded
     text = html.unescape(text)
 
-    # Collapse excessive blank lines
+    # 4. Normalize whitespace
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
+    text = "\n".join(lines)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
@@ -57,7 +95,8 @@ class BaseAdapter(abc.ABC):
         Normalize a raw job item into the common schema dict.
 
         Keys returned must match the Job model:
-        id, title, company, location, remote, description, url, posted_at, source
+        id, title, company, location, remote, description, url, posted_at, source,
+        and optional date_kind, department
         """
         raise NotImplementedError
 

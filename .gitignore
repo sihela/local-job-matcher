@@ -61,7 +61,12 @@ ehthumbs.db
 
 # Ensure shipped files, examples, and test fixtures are tracked
 !tests/sample_data/*
+!tests/fixtures/greenhouse_sample.json
 !config.example.yaml
+
+# Local test fixtures and real sample responses (never commit or read in tests)
+tests/fixtures/local/
+tests/fixtures/greenhouse_real_sample.json
 
 # Agent metadata and local skills
 .agents/

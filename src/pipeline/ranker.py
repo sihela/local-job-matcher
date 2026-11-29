@@ -69,13 +69,17 @@ def build_profile_texts(profile: UserProfile | Dict[str, Any]) -> List[str]:
 
 def prepare_job_text_for_embedding(job: Job) -> str:
     """
-    Format job text for embedding: title + company + first ~1,000 characters of description.
+    Format job text for embedding: title + company + department (if present) + first ~1,000 characters of description.
 
     Strips any remaining HTML tags.
     """
     clean_desc = clean_html(job.description)
     truncated_desc = clean_desc[:1000].strip()
-    return f"{job.title} at {job.company}\n\n{truncated_desc}".strip()
+    parts = [job.title, f"at {job.company}"]
+    if job.department:
+        parts.append(f"- {job.department}")
+    header = " ".join(parts)
+    return f"{header}\n\n{truncated_desc}".strip()
 
 
 class EmbeddingRanker:

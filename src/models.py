@@ -32,7 +32,7 @@ class Job(BaseModel):
     """
     Common normalized job schema.
 
-    id: Unique string identifier (e.g. greenhouse:12345, lever:uuid)
+    id: Unique string identifier (e.g. greenhouse:slug:12345, lever:uuid)
     title: Job posting title
     company: Company name or slug
     location: Human-readable location or None
@@ -41,6 +41,8 @@ class Job(BaseModel):
     url: Direct URL to the job posting
     posted_at: ISO 8601 timestamp string or None
     source: Originating ATS source (e.g., 'greenhouse', 'lever')
+    date_kind: Type of date used ('published' or 'updated') or None
+    department: Department name(s) or None
     date_unknown: True if posted_at was missing or could not be parsed
     embedding_score: Cosine similarity score from the embedding ranker
     llm_score: Final 0-100 score computed from LLM evaluation
@@ -55,6 +57,8 @@ class Job(BaseModel):
     url: str
     posted_at: Optional[str] = None
     source: str
+    date_kind: Optional[str] = None
+    department: Optional[str] = None
     date_unknown: bool = False
     embedding_score: Optional[float] = None
     llm_score: Optional[int] = None

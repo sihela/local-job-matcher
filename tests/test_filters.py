@@ -125,6 +125,27 @@ def test_filter_by_age():
     assert bad_date_result.date_unknown is True
 
 
+def test_filter_by_age_with_timezone_offset():
+    now = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    # 2026-11-20T12:00:00-05:00 is 2026-11-20T17:00:00Z (~7.8 days before now)
+    j_offset = Job(
+        id="offset-1",
+        title="Offset Job",
+        company="Example Corp",
+        url="https://example.com/offset",
+        source="greenhouse",
+        posted_at="2026-11-20T12:00:00-05:00",
+    )
+    # Should pass 14-day filter
+    res14 = filter_by_age([j_offset], max_age_days=14, now=now)
+    assert len(res14) == 1
+    assert res14[0].id == "offset-1"
+
+    # Should be excluded by 5-day filter
+    res5 = filter_by_age([j_offset], max_age_days=5, now=now)
+    assert len(res5) == 0
+
+
 def test_filter_by_location():
     j_remote = Job(
         id="1",

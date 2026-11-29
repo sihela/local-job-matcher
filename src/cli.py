@@ -338,7 +338,7 @@ def run(
 
     if has_gh:
         try:
-            gh_adapter = GreenhouseAdapter(db=db)
+            gh_adapter = GreenhouseAdapter(db=db, use_cache=not no_cache)
             gh_raw = gh_adapter.fetch(cfg)
             for item in gh_raw:
                 try:

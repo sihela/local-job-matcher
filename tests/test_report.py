@@ -168,3 +168,53 @@ def test_generate_markdown_report(tmp_path: Path):
 
     # Ensure full description was NOT dumped into the report
     assert scored_job.description not in content or scored_job.description == ""
+
+
+def test_report_date_kind_labels(tmp_path: Path):
+    now = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+    profile = CVProfile(target_titles=["Dev"], skills=["Python"])
+    funnel = FunnelStats()
+
+    j_pub = Job(
+        id="1",
+        title="Pub Job",
+        company="Co",
+        url="u1",
+        source="greenhouse",
+        posted_at="2026-11-26T12:00:00Z",
+        date_kind="published",
+        llm_score=90,
+    )
+    j_upd = Job(
+        id="2",
+        title="Upd Job",
+        company="Co",
+        url="u2",
+        source="greenhouse",
+        posted_at="2026-11-26T12:00:00Z",
+        date_kind="updated",
+        llm_score=85,
+    )
+    j_unk = Job(
+        id="3",
+        title="Unk Job",
+        company="Co",
+        url="u3",
+        source="greenhouse",
+        posted_at=None,
+        date_unknown=True,
+        llm_score=80,
+    )
+
+    report_path = generate_markdown_report(
+        jobs=[j_pub, j_upd, j_unk],
+        profile=profile,
+        model_name="test",
+        funnel=funnel,
+        output_dir=tmp_path,
+        timestamp=now,
+    )
+    content = report_path.read_text(encoding="utf-8")
+    assert "published 3 days ago" in content
+    assert "updated 3 days ago" in content
+    assert "date unknown" in content

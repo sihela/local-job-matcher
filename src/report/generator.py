@@ -34,6 +34,34 @@ def escape_markdown(text: Optional[str]) -> str:
     return re.sub(r"([*_\[\]()~`#|\\])", r"\\\1", clean)
 
 
+def format_posted_date(job: Job, now: datetime) -> str:
+    """
+    Format the date label by date_kind (e.g. 'published 3 days ago' or 'updated 3 days ago').
+    Shows 'date unknown' when missing or unparseable.
+    """
+    if not job.posted_at or job.date_unknown:
+        return "date unknown"
+    try:
+        iso_str = job.posted_at.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(iso_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+
+        diff = now - dt
+        days = int(diff.total_seconds() // 86400)
+        kind = job.date_kind or "posted"
+        if days <= 0:
+            return f"{kind} today"
+        elif days == 1:
+            return f"{kind} 1 day ago"
+        else:
+            return f"{kind} {days} days ago"
+    except Exception:
+        return "date unknown"
+
+
 def sort_jobs(jobs: List[Job]) -> Tuple[List[Job], List[Job]]:
     """
     Sort scored jobs in code (never by LLM):
@@ -116,7 +144,7 @@ def generate_markdown_report(
         esc_title = escape_markdown(job.title)
         esc_company = escape_markdown(job.company)
         esc_location = escape_markdown(job.location or "Not specified")
-        posted_str = job.posted_at if (job.posted_at and not job.date_unknown) else "date unknown"
+        posted_str = format_posted_date(job, now)
 
         lines.append(f"### {idx}. [Score: {score_val}/100] {esc_title} - {esc_company}")
         lines.append(f"- **Company**: {esc_company}")
@@ -159,7 +187,7 @@ def generate_markdown_report(
             esc_title = escape_markdown(job.title)
             esc_company = escape_markdown(job.company)
             esc_location = escape_markdown(job.location or "Not specified")
-            posted_str = job.posted_at if (job.posted_at and not job.date_unknown) else "date unknown"
+            posted_str = format_posted_date(job, now)
 
             lines.append(f"### {idx}. {esc_title} - {esc_company}")
             lines.append(f"- **Location**: {esc_location}")

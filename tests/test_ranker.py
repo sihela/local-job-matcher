@@ -74,17 +74,34 @@ def test_prepare_job_text_for_embedding():
     job = Job(
         id="j1",
         title="Software Engineer",
-        company="Stripe",
+        company="Example Corp",
         description="<p>Build APIs</p> and <b>systems</b>. " + ("A" * 1500),
-        url="https://stripe.com/job1",
+        url="https://example.com/job1",
         source="greenhouse",
     )
     prepared = prepare_job_text_for_embedding(job)
     assert "<p>" not in prepared
     assert "<b>" not in prepared
-    assert prepared.startswith("Software Engineer at Stripe")
+    assert prepared.startswith("Software Engineer at Example Corp")
     # Must truncate description portion to ~1000 chars
     assert len(prepared) <= 1200
+
+
+
+
+def test_prepare_job_text_with_department():
+    job = Job(
+        id="j2",
+        title="Backend Engineer",
+        company="Example Corp",
+        department="Core Infrastructure",
+        description="Build distributed systems.",
+        url="https://example.com/job2",
+        source="greenhouse",
+    )
+    prepared = prepare_job_text_for_embedding(job)
+    assert prepared.startswith("Backend Engineer at Example Corp - Core Infrastructure")
+    assert "Build distributed systems." in prepared
 
 
 def test_embedding_ranker_ranking_and_caching(temp_db: Database):

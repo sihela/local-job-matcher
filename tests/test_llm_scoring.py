@@ -96,11 +96,11 @@ def test_llm_score_and_caching(temp_db: Database):
     job = Job(
         id="j-101",
         title="Backend Engineer",
-        company="Stripe",
+        company="Example Corp",
         location="Remote",
         remote=True,
         description="We need a Python developer who knows Docker. No Java required.",
-        url="https://stripe.com/101",
+        url="https://example.com/101",
         source="greenhouse",
     )
 

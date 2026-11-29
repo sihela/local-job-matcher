@@ -1,0 +1,60 @@
+{
+  "jobs": [
+    {
+      "id": 10101,
+      "internal_job_id": 20202,
+      "title": "Backend Software Engineer",
+      "company_name": "Example Corp",
+      "first_published": "2026-11-20T10:00:00Z",
+      "updated_at": "2026-11-21T12:00:00Z",
+      "location": {
+        "name": "Remote - US"
+      },
+      "absolute_url": "https://example.com/careers/10101",
+      "language": "en",
+      "metadata": null,
+      "content": "&lt;p&gt;We build tools &amp;amp; services for distributed cloud applications.&lt;/p&gt;&lt;ul&gt;&lt;li&gt;Python &amp;amp; FastAPI&lt;/li&gt;&lt;/ul&gt;",
+      "departments": [
+        {
+          "id": 1,
+          "name": "Engineering Platform"
+        }
+      ],
+      "offices": [
+        {
+          "id": 1,
+          "name": "Headquarters",
+          "location": "Austin, TX"
+        }
+      ]
+    },
+    {
+      "id": 10102,
+      "internal_job_id": 20203,
+      "title": "Frontend Engineer",
+      "company_name": "Example Corp",
+      "first_published": null,
+      "updated_at": "2026-11-22T15:00:00Z",
+      "location": {
+        "name": ""
+      },
+      "absolute_url": "https://example.com/careers/10102",
+      "language": "en",
+      "metadata": null,
+      "content": "&lt;p&gt;Building modern user interfaces.&lt;/p&gt;",
+      "departments": [
+        {
+          "id": 2,
+          "name": "Product Design"
+        }
+      ],
+      "offices": [
+        {
+          "id": 2,
+          "name": "Boston Office",
+          "location": "Boston, MA"
+        }
+      ]
+    }
+  ]
+}

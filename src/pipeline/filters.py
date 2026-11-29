@@ -135,6 +135,8 @@ def filter_by_age(
             dt = datetime.fromisoformat(iso_str)
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
+            else:
+                dt = dt.astimezone(timezone.utc)
 
             age = reference_time - dt
             if age.total_seconds() <= max_age_days * 86400:
