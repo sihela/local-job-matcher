@@ -3,7 +3,7 @@
 - **Endpoint used:** `GET https://boards-api.greenhouse.io/v1/boards/{board_token}/jobs?content=true`
 - **Official docs:** https://developers.greenhouse.io/job-board.html
 - **Legal documents reviewed:** https://www.greenhouse.com/legal (Master Subscription Agreement, dated Feb 1, 2026, and the legal hub list)
-- **Last checked:** 2026-11-29 (set this to the date you actually read the pages)
+- **Last checked:** 2026-11-29
 - **Auth/API key required:** No. Per the docs, only the application-submission POST requires authentication; this adapter never uses it.
 - **Rate limits:** The docs say requests may be rate limited but publish no numbers. Adapter throttles requests, honors HTTP 429 with exponential backoff, and caches responses locally.
 - **Automated access / robots.txt:** Not addressed in the docs; robots.txt for the API host was not reviewed.
@@ -15,4 +15,3 @@
 - **User-Agent:** `JobMatcher/0.1.0 (+<repo URL>)`
 - **Notes:** The docs describe this API as intended for building a company's own careers page. Use by third parties is not explicitly addressed either way, so this adapter is limited to personal, low-volume use. Re-check if Greenhouse changes its terms or API docs.
 - **Status:** OK for personal local use (no explicit third-party terms found)
-- **Last checked**: 2026-11-29
