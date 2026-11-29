@@ -1,149 +1,157 @@
 # Local Job Matcher
 
-A local-only, privacy-oriented CLI tool for fetching public job listings from official ATS endpoints (Greenhouse, Lever), filtering them, semantically ranking them using local embeddings, and scoring matches against your CV with a local LLM (Ollama).
+A local-first CLI tool that fetches public job listings from official ATS endpoints (Greenhouse, Lever), filters them, ranks them with local embeddings, and scores them against your CV with a local LLM (Ollama).
 
 ---
 
-## Privacy & Network Activity Notice
+## How It Works
 
-Job Matcher is designed to keep your personal data and resume on your local device. To be completely transparent about network activity:
+```mermaid
+flowchart TD
+    CV["Your CV<br/>PDF, txt or md"] --> P["profile.json<br/>editable by you"]
 
-- **Local LLM Inference (Default)**: By default, CV parsing and job match scoring execute entirely locally through [Ollama](https://ollama.ai) (e.g. `qwen2.5:3b`). No CV text, candidate profile data, or evaluation scores leave your machine.
-- **Outbound HTTP Requests to Job Sources**: When fetching postings, the tool sends direct HTTP `GET` requests to official, publicly accessible ATS endpoints (e.g., `boards-api.greenhouse.io`, `api.lever.co`) for companies configured in your `config.yaml`.
-- **One-Time Hugging Face Model Download**: On the first run, `sentence-transformers` automatically downloads the small embedding model (such as `all-MiniLM-L6-v2`, ~80 MB) from Hugging Face Hub. Once downloaded, the model is cached locally on disk; all future embedding ranking passes run completely offline without contacting Hugging Face.
-- **OpenRouter (Optional)**: If you explicitly configure the cloud-based OpenRouter backend in `config.yaml`, **your structured CV profile and job descriptions are transmitted over the internet to third-party model providers**.
+    S["Job sources<br/>Greenhouse and Lever adapters"] --> N["Normalizer<br/>one common job schema"]
+    N --> F["Hard filters and dedupe<br/>age, location, negative keywords"]
+    F --> R["Embedding ranker<br/>all-MiniLM-L6-v2, top 20-50"]
+    P --> R
+    R --> L["LLM scorer<br/>Ollama, strict JSON output"]
+    P --> L
+    L --> V["Skill verification<br/>checked against the job text"]
+    V --> C["Final score and sorting<br/>computed in code"]
+    C --> O["Markdown report<br/>output/jobs-TIMESTAMP.md"]
+```
+
+**Design decisions**
+- **Local-first:** CV parsing and scoring run on your machine by default (Ollama), so your CV never has to leave it.
+- **Adapters, not AI plumbing:** each job source is a small, explicit adapter that maps into one common schema. The LLM never chooses URLs or fields.
+- **Funnel, not a pile:** cheap filters and embeddings narrow the list first, so the slow LLM only reads the best candidates, one job at a time.
+- **Verified LLM output:** matched and missing skills are checked against the actual job text, and the final score and sorting are computed in code, not by the model.
 
 ---
 
-## Important Notices & Compliance
+## Privacy & Network Activity
 
-### Terms of Service Compliance
+Job Matcher keeps your CV and profile on your device. To be transparent about network activity:
+
+- **Local LLM inference (default):** CV parsing and job scoring run locally through [Ollama](https://ollama.com) (e.g. `qwen2.5:3b`). No CV text, profile data, or scores leave your machine.
+- **Requests to job sources:** the tool sends HTTP `GET` requests to official, public ATS endpoints (e.g. `boards-api.greenhouse.io`, `api.lever.co`) for the companies in your `config.yaml`.
+- **One-time model download:** on first run, `sentence-transformers` downloads a small embedding model (e.g. `all-MiniLM-L6-v2`, ~80 MB) from Hugging Face Hub and caches it locally. Later runs do not contact Hugging Face.
+- **OpenRouter (optional):** if you configure the OpenRouter backend, your CV text (during `extract-cv`) and your profile plus job descriptions (during `run`) are sent to third-party model providers.
+
+---
+
+## Important Notices
+
+### Terms of Service
 > [!IMPORTANT]
-> This tool accesses **only** official, public job board APIs and RSS endpoints. It **does not** scrape sites that forbid automated access (e.g., LinkedIn, Indeed).
-> **Users are solely responsible for complying with each source's terms of service and acceptable use policies.** Please review the terms documentation located in each adapter folder (`src/adapters/<source>/TERMS.md`).
+> This tool accesses **only** official, public ATS job board APIs. It does **not** scrape sites that forbid automated access (e.g. LinkedIn, Indeed).
+> **You are responsible for complying with each source's terms of service and acceptable use policies.** See the notes in each adapter folder (`src/adapters/<source>/TERMS.md`).
 
-### Non-Affiliation & No-Warranty Disclaimer
-- **Non-Affiliation**: Local Job Matcher is an independent open-source project. It is not affiliated with, endorsed by, sponsored by, or associated with Greenhouse Software, Inc., Lever, Inc., Ollama, Hugging Face, or any company whose public job board is accessed. All company names and trademarks are the property of their respective owners.
-- **No Warranty**: This software is provided "as is", without warranty of any kind, express or implied, including but not limited to fitness for a particular purpose or non-infringement. In no event shall the authors or contributors be held liable for any claim, damages, or other liability arising from the use of this software.
+### Non-Affiliation & No Warranty
+- **Non-affiliation:** Local Job Matcher is an independent open-source project. It is not affiliated with, endorsed by, or sponsored by Greenhouse Software, Inc., Lever, Inc., Ollama, Hugging Face, or any company whose public job board it accesses. All trademarks belong to their respective owners.
+- **No warranty:** This software is provided "as is", without warranty of any kind, express or implied. In no event shall the authors or contributors be liable for any claim, damages, or other liability arising from its use.
 
 ---
 
 ## Prerequisites
 
-Before running Job Matcher, ensure you have the following prerequisites installed:
-
-### 1. Ollama (Local LLM Daemon)
-1. Install Ollama by following instructions at [ollama.ai](https://ollama.ai):
+### 1. Ollama (local LLM runtime)
+1. Install Ollama:
    ```bash
    # Linux / macOS
    curl -fsSL https://ollama.com/install.sh | sh
    ```
-2. Start the Ollama server:
-   ```bash
-   ollama serve
-   ```
-3. Pull the recommended default model (quantized `qwen2.5:3b`, ~1.9 GB):
+2. Make sure Ollama is running. On Linux it normally starts automatically; check with `ollama list`. If that fails, run `ollama serve` in a separate terminal.
+3. Pull the default model (~1.9 GB):
    ```bash
    ollama pull qwen2.5:3b
    ```
 
-### 2. Python Environment Setup
-We recommend using [Mamba / Conda](https://github.com/conda-forge/miniforge) or Python 3.10+:
+### 2. Python environment
+Requires [Mamba / Conda](https://github.com/conda-forge/miniforge):
 
 ```bash
-# Clone the repository
-git clone https://github.com/your-username/jobmatcher.git
+git clone https://github.com/<your-username>/jobmatcher.git
 cd jobmatcher
-
-# Using the recommended mamba environment:
-mamba env create -f environment.yml || conda env create -f environment.yml  # if available
-# Or activate your jobmatcher environment:
-# mamba activate jobmatcher
-
-# Install package in editable mode:
+mamba env create -f environment.yml
+mamba activate jobmatcher
 pip install -e .
 ```
 
-### 3. Environment Variables (Optional)
-If using optional external providers like OpenRouter, copy `.env.example` to `.env` and set your credentials:
+### 3. Environment variables (optional)
+Only needed for OpenRouter:
 ```bash
 cp .env.example .env
+# then set OPENROUTER_API_KEY in .env
 ```
 
 ---
 
-## Quickstart Guide
+## Quickstart
 
-### 1. Initialize Configuration
-Generate your initial `config.yaml`:
+### 1. Initialize configuration
 ```bash
 jobmatcher init
 ```
-This creates `config.yaml` based on [config.example.yaml](config.example.yaml). Customize target company tokens, filters, and roles. You can also refer to [data/companies.yaml](data/companies.yaml) for example company slugs.
+This creates `config.yaml` from [config.example.yaml](config.example.yaml). Edit it to set your target companies, filters, and model. See [data/companies.yaml](data/companies.yaml) for example company slugs (the short name in a company's job board URL, e.g. `boards.greenhouse.io/<slug>`).
 
-### 2. Extract Candidate Profile from CV
-Extract your skills, experience, and target roles from your CV (`.pdf`, `.txt`, or `.md`):
+### 2. Create your profile from your CV
+
+The matcher doesn't read your CV on every run. It turns your CV into a small file, `profile.json`, once, and uses that file for all matching. This is faster, and it lets you correct any mistakes the model made.
+
+**Step 1 (optional): check that your CV text extracts correctly.**
 ```bash
-# Preview extracted raw text:
 jobmatcher extract-cv path/to/your_cv.pdf --show-text
+```
+This prints the text read from your PDF and stops. If it looks scrambled (common with two-column layouts) or is empty (scanned PDFs have no text layer), use a `.txt` or `.md` version of your CV instead.
 
-# Generate editable profile.json:
+**Step 2: generate the profile.**
+```bash
 jobmatcher extract-cv path/to/your_cv.pdf
 ```
-Review and refine `profile.json`. The matching pipeline evaluates candidate alignment against this JSON profile, never the raw PDF.
+This sends your CV text to the configured model (local Ollama by default) and writes `profile.json`. It won't overwrite an existing file unless you add `--force`. If you use OpenRouter, your CV text is sent to a third party at this step.
 
-### 3. Verify Models and Sources
+**Step 3: review and edit `profile.json`.** Fix anything wrong or missing:
+
+| Field | What it's for |
+|---|---|
+| `target_titles` | Job titles you want. Add or remove freely. |
+| `skills` | Skills used to match jobs. |
+| `years_experience`, `seniority` | Used to judge fit with a job's level. |
+| `locations`, `remote_preference` | Where you'd work. |
+| `deal_breakers` | Things to avoid. |
+
+Small models sometimes miss or misread things, so this review matters. Your edits are used as-is on the next `jobmatcher run`.
+
+### 3. Verify models and sources
 ```bash
-# Check installed Ollama models and verify configuration:
-jobmatcher list-models
-
-# List supported ATS adapters and check TERMS status:
-jobmatcher list-sources
+jobmatcher list-models     # installed Ollama models; shows the configured one
+jobmatcher list-sources    # supported adapters and their TERMS status
 ```
 
-### 4. Run the Job Matcher Pipeline
+### 4. Run the pipeline
 ```bash
-# Run full pipeline:
 jobmatcher run
 
 # Useful options:
-jobmatcher run --days 7              # Only evaluate jobs posted in the last 7 days
-jobmatcher run --top 25              # Rank top 25 semantic matches with the LLM
-jobmatcher run --dry-run             # Fetch, filter & rank without running LLM scoring
-jobmatcher run --no-cache            # Bypass SQLite cache for HTTP & scores
-jobmatcher run --verbose             # Enable detailed debug logging
+jobmatcher run --days 7        # only jobs from the last 7 days
+jobmatcher run --top 25        # send the top 25 embedding-ranked jobs to the LLM
+jobmatcher run --dry-run       # fetch, filter and rank, but skip LLM scoring
+jobmatcher run --no-cache      # bypass the SQLite cache
+jobmatcher run --verbose       # detailed logging
 ```
 
-Results are saved to a formatted Markdown report in `output/jobs-<timestamp>.md`.
-
----
-
-## Architecture & Pipeline
-
-```text
-[Adapters: Greenhouse, Lever]
-            ↓
-  [Common Schema Normalization]
-            ↓
-    [Hard Filters & Dedupe]       (Age <= N days, Remote/Location, Negative Keywords)
-            ↓
-    [Semantic Ranker]             (sentence-transformers all-MiniLM-L6-v2, top 20-50)
-            ↓
-     [Local LLM Scorer]           (Ollama JSON schema, strict skill text verification)
-            ↓
-    [Deterministic Scoring]       (Computed in code, sorted descending)
-            ↓
-      [Markdown Report]           (output/jobs-<timestamp>.md)
-```
+Results are saved as a Markdown report in `output/jobs-<timestamp>.md`.
 
 ---
 
 ## Limitations
 
-- **Public ATS Boards Only**: Does not search or scrape closed sites or platforms prohibiting automated bots (e.g. LinkedIn, Indeed). Only organizations using public Greenhouse or Lever boards are currently supported.
-- **Model Capacity & Quantization**: Recommended 3B models (`qwen2.5:3b`) operate within 8 GB RAM constraints. While accurate for structured extraction and skill verification, small models may occasionally misinterpret highly nuanced domain-specific job requirements compared to larger foundation models.
-- **CV Formatting**: Complex multi-column or image-heavy PDFs may require manual adjustments in `profile.json` after running `extract-cv`.
-- **ATS Rate Limits**: Public endpoints enforce per-IP rate limits (e.g., Lever allows ~10 requests/minute). Fetching from dozens of companies simultaneously may cause brief pacing delays.
+- **Public ATS boards only:** only organizations using public Greenhouse or Lever boards are supported. Both are per-company, so you must supply company slugs.
+- **Date accuracy:** Greenhouse dates reflect "last updated", not the original posting date, so the age filter is approximate for that source.
+- **Model capacity:** 3B models fit in 8 GB RAM, but small models can misjudge nuanced requirements. Treat scores as a rough guide, not a verdict.
+- **CV formatting:** multi-column or image-only PDFs may need manual fixes in `profile.json`.
+- **Rate limits:** public endpoints may enforce per-IP rate limits. Fetching many companies at once can cause short delays.
 
 ---
 
@@ -154,10 +162,10 @@ Run the full offline test suite:
 mamba run -n jobmatcher env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 pytest
 ```
 
-For guidelines on adding new ATS adapters, schemas, and test fixtures, see [CONTRIBUTING.md](CONTRIBUTING.md).
+To add a new ATS adapter, schema, or test fixture, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 
 ## License
 
-This project is licensed under the terms described in [LICENSE](LICENSE).
+Released under the MIT License. See [LICENSE](LICENSE).
