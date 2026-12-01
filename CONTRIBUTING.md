@@ -1,90 +1,86 @@
-# Contributing to Job Matcher
+# Contributing to Local Job Matcher
 
-Thank you for your interest in improving Job Matcher! This guide explains how to add new job source adapters, adhere to coding standards, and run tests.
+Thanks for your interest in improving Local Job Matcher! This guide explains how to add a job source adapter, the rules adapters must follow, and how to run the tests.
+
+By contributing, you agree that your contribution is released under the project's MIT License.
 
 ---
 
 ## Architecture Overview
 
-Job Matcher processes job postings through a deterministic pipeline:
-1. **Adapters (`src/adapters/<source>/`)**: Fetch public job listings and normalize them to a common dictionary schema.
-2. **Hard Filters (`src/pipeline/filters.py`)**: Apply age, location/remote, keyword, and deduplication filters.
-3. **Semantic Ranker (`src/pipeline/ranker.py`)**: Rank filtered listings locally using sentence embeddings (`sentence-transformers`).
-4. **LLM Scorer (`src/llm/`)**: Evaluate top candidate matches against structured profile JSON using Ollama (or optionally OpenRouter).
-5. **Report (`src/report/`)**: Render results into a Markdown report.
+1. **Adapters (`src/adapters/<source>/`)**: fetch public job listings and normalize them to a common schema.
+2. **Hard filters (`src/pipeline/filters.py`)**: age, location/remote, keywords, dedupe.
+3. **Semantic ranker (`src/pipeline/ranker.py`)**: local sentence embeddings (`sentence-transformers`).
+4. **LLM scorer (`src/llm/`)**: scores top candidates against `profile.json` using Ollama (or optionally OpenRouter).
+5. **Report (`src/report/`)**: Markdown output.
 
 ---
 
-## How to Add a New Job Source Adapter
+## Adding a Job Source Adapter
 
-Each job source has its own self-contained subpackage under `src/adapters/<source_name>/`.
+### Rules
+- **Official public sources only.** Use official public APIs or feeds meant for third-party reading. Never add scrapers for sites that prohibit automated access (for example LinkedIn, Indeed).
+- **No LLM decision-making.** Adapters are plain Python. The model never picks endpoints, fields or URLs.
+- **Be polite.** Use the shared helpers in `src/adapters/http.py` (retries with backoff, slug validation, caching, throttling) instead of writing your own HTTP loop. Never use random or guessed slugs, and never brute-force them.
+- **Never hardcode personal data** or API keys.
 
-### 1. Requirements & Rules
-- **Official Public Sources Only**: Only use official public APIs or RSS feeds. Never add scrapers for services that prohibit automated access (e.g., LinkedIn, Indeed).
-- **No LLM Decision-Making**: Adapters must be coded explicitly in Python. Never rely on an LLM to guess endpoints, fields, or URLs.
-- **Polite Crawling**: Respect rate limits, include delays between requests, set a descriptive `User-Agent`, and utilize the SQLite cache to prevent redundant HTTP requests.
-
-### 2. File Structure
-
-When adding an adapter for a source named `example_source`, create the following files:
+### File structure
 ```text
 src/adapters/example_source/
 ├── __init__.py
 ├── adapter.py
 └── TERMS.md
 
-tests/sample_data/
-└── example_source_sample.json
+tests/fixtures/
+└── example_source_sample.json     # synthetic data only
 ```
 
-### 3. Implement the Adapter Interface
+### Interface
+Subclass [`BaseAdapter`](src/adapters/base.py) and implement:
+- `fetch(config) -> List[Dict[str, Any]]`: returns raw items.
+- `normalize(raw) -> Dict[str, Any]`: maps one raw item to the common schema.
 
-Subclass [`BaseAdapter`](src/adapters/base.py) or implement the interface:
-- `fetch(config: AppConfig) -> List[Dict[str, Any]]`: Fetches raw listings from the source endpoint.
-- `normalize(raw: Dict[str, Any]) -> Dict[str, Any]`: Maps raw listing data to the common job schema.
+Wire the new adapter in the same way the Greenhouse and Lever adapters are wired (config section, `run`, `list-sources`).
 
-#### Common Job Schema
-Your `normalize()` method must return a dictionary matching this schema:
+### Common job schema
 ```python
 {
-    "id": str,               # Unique ID within the source (e.g. "lever-12345")
-    "title": str,            # Job title (e.g. "Senior Python Engineer")
-    "company": str,          # Company name
-    "location": str,         # Location string or "Unknown" / "Remote"
-    "remote": bool | None,   # True if remote, False if on-site, None if unknown
-    "description": str,      # Job description text or HTML
-    "url": str,              # Direct URL to the job listing
-    "posted_at": str | None, # ISO 8601 formatted datetime string (e.g. "2026-03-01T12:00:00Z")
-    "source": str,           # Adapter source identifier (e.g. "example_source")
+    "id": str,                 # "<source>:<slug>:<raw_id>", unique across sources, e.g. "lever:examplecorp:abc-123"
+    "title": str,
+    "company": str,            # display name if the source provides one, else the slug
+    "location": str | None,    # None if unknown
+    "remote": bool | None,     # True remote, False on-site, None unknown or hybrid
+    "description": str,        # plain text (strip HTML with clean_html)
+    "url": str,                # link to the original posting
+    "posted_at": str | None,   # ISO 8601, UTC, or None
+    "source": str,             # adapter name
+    # optional:
+    "date_kind": str | None,   # "published", "created" or "updated"; None if unknown
+    "department": str | None,
 }
 ```
+Notes:
+- Use `clean_html(text, escaped=...)`. Some sources return entity-escaped HTML (Greenhouse), others return real HTML (Lever). Check a real response and test it.
+- If the source has no reliable posting date, return `posted_at=None` rather than guessing.
 
-### 4. Document Terms of Service (`TERMS.md`)
+### Document terms (`TERMS.md`)
+Copy [docs/TERMS_TEMPLATE.md](docs/TERMS_TEMPLATE.md) to `src/adapters/<source>/TERMS.md` and fill it in **only from the source's actual current documentation and terms**:
+- Link the docs and terms you read, and the date you read them ("Last checked").
+- If you can't verify something (rate limits, automated access, redistribution), write `unclear`. Never invent numbers or permissions.
+- Make sure the file matches what the code does (throttle, retries, caching, User-Agent).
+- Don't enable a new adapter by default until its TERMS.md is complete.
 
-Copy [docs/TERMS_TEMPLATE.md](docs/TERMS_TEMPLATE.md) into `src/adapters/<source_name>/TERMS.md` and complete all sections:
-- Link to official documentation and terms of service.
-- Document known rate limits and headers.
-- Any unverified or unconfirmed detail must be explicitly marked as `"unclear"`.
-- Include a `"Last checked: YYYY-MM-DD"` timestamp.
-
-### 5. Add Sample Fixtures and Tests
-
-1. Save a sample API or RSS response in `tests/sample_data/<source_name>_sample.json`.
-2. Add unit tests in `tests/test_adapters.py`:
-   - Test normalization with the fixture data to verify all schema fields are mapped properly.
-   - Test date parsing, remote status detection, and edge cases.
-   - Mock HTTP requests to ensure tests run offline without network access.
+### Fixtures and tests
+- **Fixtures must be synthetic.** Don't commit real job postings or real company text. Use an invented company (for example "Example Corp") and mirror the real response *structure*, including its quirks (escaped HTML, missing dates, empty locations). If you keep a real sample for yourself, put it in `tests/fixtures/local/`, which is git-ignored, and never depend on it in tests.
+- Tests run **offline**. Use `httpx.MockTransport` and a fake `sleep`. Never call real servers.
+- Cover: normalization of every field, date handling (including missing), remote detection, retries (429/5xx), 404 handling, malformed JSON (not cached), cache hit and `use_cache=False`, invalid slugs, and pagination if the source has it.
 
 ---
 
 ## Running Tests
 
-Tests are run using `pytest` inside the `jobmatcher` environment. All tests must pass completely offline:
-
 ```bash
-# Run pytest via mamba
 mamba run -n jobmatcher pytest
-
-# Or verify offline execution
+# strict offline check:
 mamba run -n jobmatcher env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 pytest
 ```
