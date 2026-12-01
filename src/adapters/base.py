@@ -42,21 +42,21 @@ class _HTMLToTextParser(html.parser.HTMLParser):
         return "".join(self.pieces)
 
 
-def clean_html(raw_html: Optional[str]) -> str:
+def clean_html(raw_html: Optional[str], escaped: bool = True) -> str:
     """
     Strip HTML tags and convert formatting into clean readable plaintext.
 
-    Order of operations:
-    1. html.unescape() first
-    2. Strip tags with an HTML parser keeping paragraph and list breaks
-    3. Make sure remaining text entities (&amp; etc.) are decoded
-    4. Normalize whitespace
+    Args:
+        raw_html: Input HTML string.
+        escaped: If True (default, e.g. Greenhouse), call html.unescape() before
+            parsing tags. If False (e.g. Lever), strip real HTML tags first so
+            literal entities like ``&lt;`` survive as text.
     """
     if not raw_html:
         return ""
 
-    # 1. Unescape first
-    text = html.unescape(raw_html)
+    # 1. Unescape first only when HTML itself is entity-escaped
+    text = html.unescape(raw_html) if escaped else raw_html
 
     # 2. Strip tags with HTML parser
     parser = _HTMLToTextParser()

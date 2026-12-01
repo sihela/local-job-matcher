@@ -385,56 +385,418 @@ def test_greenhouse_throttling_sleep():
     assert fake_sleep.calls == [0.5]
 
 
-def test_lever_normalize(sample_dir: Path):
-    sample_file = sample_dir / "lever_sample.json"
-    data = json.loads(sample_file.read_text(encoding="utf-8"))
-    raw_job = data[0]
-    raw_job["_company"] = "postman"
-
-    adapter = LeverAdapter()
-    normalized = adapter.normalize(raw_job)
-
-    job = Job.model_validate(normalized)
-    assert job.id == "lever:7b8a9c0d-1234-4567-89ab-cdef01234567"
-    assert job.title == "Full Stack Software Engineer"
-    assert job.company == "postman"
-    assert job.location == "San Francisco, CA"
-    assert job.remote is True
-    assert "REST APIs" in job.description
-    assert "Equal Opportunity" in job.description
-    assert "<ul>" not in job.description
-    assert job.url == "https://jobs.lever.co/postman/7b8a9c0d-1234-4567-89ab-cdef01234567"
-    assert job.posted_at is not None
-    assert job.source == "lever"
+def test_clean_html_unescaped_mode():
+    raw = "<p>Latency &lt; 10ms and literal &lt;tag&gt; &amp; uptime &gt; 99%</p><ul><li>Max &lt; 5</li></ul>"
+    cleaned = clean_html(raw, escaped=False)
+    assert "Latency < 10ms and literal <tag> & uptime > 99%" in cleaned
+    assert "- Max < 5" in cleaned
+    assert "<p>" not in cleaned
+    assert "<ul>" not in cleaned
 
 
-def test_lever_fetch_with_cache(sample_dir: Path, temp_db: Database):
-    sample_file = sample_dir / "lever_sample.json"
+def test_lever_200_normalized_correctly(fixtures_dir: Path):
+    sample_file = fixtures_dir / "lever_sample.json"
     content = sample_file.read_text(encoding="utf-8")
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text=content)
 
     transport = httpx.MockTransport(handler)
-    adapter = LeverAdapter(db=temp_db, rate_limit_delay=0.0)
+    adapter = LeverAdapter(transport=transport)
+    jobs = adapter.fetch(["example-corp"])
+    assert len(jobs) == 4
 
-    # Use patch for lever fetch
-    from unittest.mock import MagicMock, patch
-    mock_resp = MagicMock(spec=httpx.Response)
-    mock_resp.status_code = 200
-    mock_resp.text = content
-    mock_resp.json.return_value = json.loads(content)
+    # Posting 1: remote, createdAt present, lists with literal &lt;, department present
+    job1 = Job.model_validate(adapter.normalize(jobs[0]))
+    assert job1.id == "lever:example-corp:11111111-1111-4111-8111-111111111111"
+    assert job1.title == "Senior Backend Engineer"
+    assert job1.company == "example-corp"
+    assert job1.location == "San Francisco, CA"
+    assert job1.department == "Engineering"
+    assert job1.remote is True
+    assert job1.url == "https://jobs.lever.co/example-corp/11111111-1111-4111-8111-111111111111"
+    assert job1.posted_at is not None
+    assert job1.date_kind == "created"
+    assert job1.source == "lever"
+    assert "Responsibilities:" in job1.description
+    assert "Design APIs and services with latency < 50ms" in job1.description
+    assert "Example Corp is an equal opportunity employer." in job1.description
+    assert "<ul>" not in job1.description
 
-    with patch.object(httpx.Client, "get", return_value=mock_resp) as mock_get:
-        jobs = adapter.fetch(["postman"])
-        assert len(jobs) == 1
-        assert jobs[0]["id"] == "7b8a9c0d-1234-4567-89ab-cdef01234567"
-        assert mock_get.call_count == 1
+    # Posting 2: on-site, empty location -> allLocations, empty department -> team, no createdAt, HTML description fallback
+    job2 = Job.model_validate(adapter.normalize(jobs[1]))
+    assert job2.id == "lever:example-corp:22222222-2222-4222-8222-222222222222"
+    assert job2.location == "Austin, TX"
+    assert job2.department == "Infrastructure"
+    assert job2.remote is False
+    assert job2.posted_at is None
+    assert job2.date_kind is None
+    assert "Build reliable cloud infrastructure at Example Corp." in job2.description
+    assert "Requirements:" in job2.description
 
-        # Cache hit
-        cached_jobs = adapter.fetch(["postman"])
-        assert len(cached_jobs) == 1
-        assert mock_get.call_count == 1
+    # Posting 3: hybrid -> remote is None, createdAt present
+    job3 = Job.model_validate(adapter.normalize(jobs[2]))
+    assert job3.remote is None
+    assert job3.date_kind == "created"
+    assert job3.posted_at is not None
+
+    # Posting 4: unspecified with "Remote" in title -> falls back to regex -> True
+    job4 = Job.model_validate(adapter.normalize(jobs[3]))
+    assert job4.remote is True
+    assert job4.posted_at is None
+    assert job4.date_kind is None
+
+
+def test_lever_workplace_type_and_fallback():
+    adapter = LeverAdapter()
+
+    # Explicit workplaceType values take precedence over text
+    assert adapter.normalize({"id": "1", "text": "Engineer", "workplaceType": "remote"})["remote"] is True
+    assert adapter.normalize({"id": "2", "text": "Remote Engineer", "workplaceType": "on-site"})["remote"] is False
+    assert adapter.normalize({"id": "3", "text": "Remote Engineer", "workplaceType": "hybrid"})["remote"] is None
+
+    # Unspecified or missing falls back to title/location regex
+    assert adapter.normalize({"id": "4", "text": "Engineer (Remote)", "workplaceType": "unspecified"})["remote"] is True
+    assert adapter.normalize({"id": "5", "text": "Hybrid Engineer", "workplaceType": "unspecified"})["remote"] is None
+    assert adapter.normalize({"id": "6", "text": "Engineer", "categories": {"location": "On-site Boston"}, "workplaceType": "unspecified"})["remote"] is False
+    assert adapter.normalize({"id": "7", "text": "Remotely sourced engineer"})["remote"] is None
+
+
+def test_lever_location_fallback_all_locations():
+    adapter = LeverAdapter()
+
+    norm1 = adapter.normalize({
+        "id": "loc1",
+        "text": "Dev",
+        "categories": {"location": "  ", "allLocations": ["", "Berlin, Germany", "Remote"]},
+    })
+    assert norm1["location"] == "Berlin, Germany"
+
+    norm2 = adapter.normalize({
+        "id": "loc2",
+        "text": "Dev",
+        "categories": {"location": None, "allLocations": []},
+    })
+    assert norm2["location"] is None
+
+
+def test_lever_description_dedup_and_url_fallback():
+    adapter = LeverAdapter()
+
+    norm = adapter.normalize({
+        "id": "d1",
+        "text": "Engineer",
+        "descriptionPlain": "Intro text.\n\nEqual opportunity.",
+        "lists": [
+            {"text": "Tasks", "content": "<ul><li>Build things</li></ul>"},
+            {"text": "Duplicate", "content": "<p>Intro text.</p>"},
+        ],
+        "additionalPlain": "Equal opportunity.",
+        "hostedUrl": "",
+        "applyUrl": "https://jobs.lever.co/example-corp/d1/apply",
+    })
+    assert norm["url"] == "https://jobs.lever.co/example-corp/d1/apply"
+    assert norm["description"].count("Equal opportunity.") == 1
+    assert norm["description"].count("Intro text.") == 1
+    assert "Tasks:\n- Build things" in norm["description"]
+
+
+def test_lever_pagination_two_pages_merged():
+    requested_urls: List[str] = []
+    fake_sleep = FakeSleep()
+
+    page0 = [{"id": f"id-{i}", "text": f"Role {i}"} for i in range(100)]
+    page1 = [{"id": f"id-{i}", "text": f"Role {i}"} for i in range(100, 102)]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        if "skip=0&" in url:
+            return httpx.Response(200, json=page0)
+        if "skip=100&" in url:
+            return httpx.Response(200, json=page1)
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    adapter = LeverAdapter(transport=transport, sleep=fake_sleep, rate_limit_delay=0.5)
+    jobs = adapter.fetch(["example-corp"])
+
+    assert len(jobs) == 102
+    assert len(requested_urls) == 2
+    assert "skip=0&limit=100" in requested_urls[0]
+    assert "skip=100&limit=100" in requested_urls[1]
+    assert fake_sleep.calls == [0.5]
+
+
+def test_lever_pagination_ignores_skip_stops():
+    requested_urls: List[str] = []
+    same_page = [{"id": f"same-{i}", "text": f"Role {i}"} for i in range(100)]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        return httpx.Response(200, json=same_page)
+
+    transport = httpx.MockTransport(handler)
+    adapter = LeverAdapter(transport=transport, rate_limit_delay=0.0)
+    jobs = adapter.fetch(["example-corp"])
+
+    # Stops after page 1 adds no new IDs
+    assert len(requested_urls) == 2
+    assert len(jobs) == 100
+
+
+def test_lever_pagination_50_page_cap(caplog):
+    requested_urls: List[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        page_idx = len(requested_urls) - 1
+        items = [{"id": f"p{page_idx}-{i}", "text": "Role"} for i in range(100)]
+        return httpx.Response(200, json=items)
+
+    transport = httpx.MockTransport(handler)
+    adapter = LeverAdapter(transport=transport, rate_limit_delay=0.0)
+    jobs = adapter.fetch(["example-corp"])
+
+    assert len(requested_urls) == 50
+    assert len(jobs) == 5000
+    assert "50-page cap" in caplog.text
+
+
+def test_lever_failed_later_page_keeps_earlier_pages(temp_db: Database):
+    page0 = [{"id": f"id-{i}", "text": f"Role {i}"} for i in range(100)]
+    fake_sleep = FakeSleep()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "skip=0&" in str(request.url):
+            return httpx.Response(200, json=page0)
+        return httpx.Response(500, text="Server Error")
+
+    transport = httpx.MockTransport(handler)
+    adapter = LeverAdapter(db=temp_db, transport=transport, sleep=fake_sleep, rate_limit_delay=0.0)
+    jobs = adapter.fetch(["example-corp"])
+
+    assert len(jobs) == 100
+    url0 = "https://api.lever.co/v0/postings/example-corp?mode=json&skip=0&limit=100"
+    url1 = "https://api.lever.co/v0/postings/example-corp?mode=json&skip=100&limit=100"
+    assert temp_db.get_http_cache(url0) is not None
+    assert temp_db.get_http_cache(url1) is None
+
+
+def test_lever_404_skipped_other_companies_fetched(fixtures_dir: Path):
+    sample_file = fixtures_dir / "lever_sample.json"
+    content = sample_file.read_text(encoding="utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "bad_slug" in str(request.url):
+            return httpx.Response(404, text="Not Found")
+        return httpx.Response(200, text=content)
+
+    transport = httpx.MockTransport(handler)
+    adapter = LeverAdapter(transport=transport, rate_limit_delay=0.0)
+    jobs = adapter.fetch(["bad_slug", "example-corp"])
+
+    assert len(jobs) == 4
+    assert all(j["_slug"] == "example-corp" for j in jobs)
+
+
+def test_lever_429_then_200_retry():
+    call_count = 0
+    fake_sleep = FakeSleep()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return httpx.Response(429, headers={"Retry-After": "3"}, text="Too Many Requests")
+        return httpx.Response(200, json=[{"id": "301", "text": "SRE"}])
+
+    transport = httpx.MockTransport(handler)
+    adapter = LeverAdapter(transport=transport, sleep=fake_sleep, rate_limit_delay=0.0)
+    jobs = adapter.fetch(["acme"])
+
+    assert len(jobs) == 1
+    assert jobs[0]["id"] == "301"
+    assert call_count == 2
+    assert 3.0 in fake_sleep.calls
+
+
+def test_lever_repeated_500_skipped():
+    call_count = 0
+    fake_sleep = FakeSleep()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        return httpx.Response(500, text="Internal Server Error")
+
+    transport = httpx.MockTransport(handler)
+    adapter = LeverAdapter(transport=transport, sleep=fake_sleep, rate_limit_delay=0.0)
+    jobs = adapter.fetch(["acme"])
+
+    assert jobs == []
+    assert call_count == 4
+    assert fake_sleep.calls == [1.0, 2.0, 4.0]
+
+
+def test_lever_transport_error_retry():
+    call_count = 0
+    fake_sleep = FakeSleep()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            raise httpx.ConnectError("Connection failed")
+        return httpx.Response(200, json=[{"id": "401", "text": "DevOps"}])
+
+    transport = httpx.MockTransport(handler)
+    adapter = LeverAdapter(transport=transport, sleep=fake_sleep, rate_limit_delay=0.0)
+    jobs = adapter.fetch(["acme"])
+
+    assert len(jobs) == 1
+    assert jobs[0]["id"] == "401"
+    assert call_count == 2
+    assert fake_sleep.calls == [1.0]
+
+
+def test_lever_malformed_and_non_list_json_not_cached(temp_db: Database):
+    def bad_json_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="NOT_VALID_JSON")
+
+    adapter1 = LeverAdapter(db=temp_db, transport=httpx.MockTransport(bad_json_handler), rate_limit_delay=0.0)
+    assert adapter1.fetch(["acme"]) == []
+    url = "https://api.lever.co/v0/postings/acme?mode=json&skip=0&limit=100"
+    assert temp_db.get_http_cache(url) is None
+
+    def non_list_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"jobs": []})
+
+    adapter2 = LeverAdapter(db=temp_db, transport=httpx.MockTransport(non_list_handler), rate_limit_delay=0.0)
+    assert adapter2.fetch(["acme"]) == []
+    assert temp_db.get_http_cache(url) is None
+
+
+def test_lever_cache_hit_no_http_no_sleep(temp_db: Database):
+    url = "https://api.lever.co/v0/postings/acme?mode=json&skip=0&limit=100"
+    cached_payload = json.dumps([{"id": "501", "text": "Cached Lever Job"}])
+    temp_db.set_http_cache(url, 200, cached_payload)
+
+    def fail_handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("HTTP request should not be made on cache hit")
+
+    fake_sleep = FakeSleep()
+    adapter = LeverAdapter(db=temp_db, transport=httpx.MockTransport(fail_handler), sleep=fake_sleep)
+    jobs = adapter.fetch(["acme"])
+
+    assert len(jobs) == 1
+    assert jobs[0]["id"] == "501"
+    assert fake_sleep.call_count == 0
+
+
+def test_lever_use_cache_false(temp_db: Database):
+    url = "https://api.lever.co/v0/postings/acme?mode=json&skip=0&limit=100"
+    # Pre-populate cache to confirm read is also bypassed
+    temp_db.set_http_cache(url, 200, json.dumps([{"id": "stale", "text": "Stale"}]))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[{"id": "601", "text": "Fresh Job"}])
+
+    adapter = LeverAdapter(
+        db=temp_db,
+        transport=httpx.MockTransport(handler),
+        use_cache=False,
+        rate_limit_delay=0.0,
+    )
+    jobs = adapter.fetch(["acme"])
+
+    assert len(jobs) == 1
+    assert jobs[0]["id"] == "601"
+
+    # Also verify write is bypassed for a new slug
+    jobs2 = adapter.fetch(["freshco"])
+    assert len(jobs2) == 1
+    assert temp_db.get_http_cache("https://api.lever.co/v0/postings/freshco?mode=json&skip=0&limit=100") is None
+
+
+def test_lever_invalid_slugs_and_case_preserved():
+    requested_urls: List[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        return httpx.Response(200, json=[{"id": "701", "text": "Case Test"}])
+
+    adapter = LeverAdapter(transport=httpx.MockTransport(handler), rate_limit_delay=0.0)
+    jobs = adapter.fetch(["foo/bar", "a?b", "../x", "", " Example-Corp ", "Example-Corp"])
+
+    assert len(requested_urls) == 1
+    assert "/Example-Corp?" in requested_urls[0]
+    norm = adapter.normalize(jobs[0])
+    assert norm["id"] == "lever:Example-Corp:701"
+    assert norm["company"] == "Example-Corp"
+
+
+def test_lever_created_at_and_report_integration(tmp_path: Path):
+    from datetime import datetime, timezone
+    from src.models import CVProfile
+    from src.pipeline.filters import filter_by_age
+    from src.report.generator import FunnelStats, generate_markdown_report
+
+    adapter = LeverAdapter()
+
+    # Valid createdAt (int) -> UTC ISO and date_kind="created"
+    norm_valid = adapter.normalize({
+        "id": "c1",
+        "text": "Role With Date",
+        "_slug": "example-corp",
+        "hostedUrl": "https://jobs.lever.co/example-corp/c1",
+        "createdAt": 1764158400000,  # 2025-11-26T12:00:00+00:00
+    })
+    assert norm_valid["date_kind"] == "created"
+    assert norm_valid["posted_at"] == "2025-11-26T12:00:00+00:00"
+
+    # Bool createdAt must be ignored
+    norm_bool = adapter.normalize({
+        "id": "c2",
+        "text": "Role Bool Date",
+        "_slug": "example-corp",
+        "hostedUrl": "https://jobs.lever.co/example-corp/c2",
+        "createdAt": True,
+    })
+    assert norm_bool["posted_at"] is None
+    assert norm_bool["date_kind"] is None
+
+    # Missing createdAt -> posted_at=None, date_kind=None, shows "date unknown" in report
+    norm_missing = adapter.normalize({
+        "id": "c3",
+        "text": "Role No Date",
+        "_slug": "example-corp",
+        "hostedUrl": "https://jobs.lever.co/example-corp/c3",
+    })
+    assert norm_missing["posted_at"] is None
+    assert norm_missing["date_kind"] is None
+
+    jobs = [
+        Job.model_validate(norm_valid).model_copy(update={"llm_score": 90}),
+        Job.model_validate(norm_missing).model_copy(update={"llm_score": 80}),
+    ]
+    now = datetime(2025, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+    filtered = filter_by_age(jobs, max_age_days=14, now=now)
+    assert len(filtered) == 2
+    assert filtered[1].date_unknown is True
+
+    report_path = generate_markdown_report(
+        jobs=filtered,
+        profile=CVProfile(target_titles=["Dev"], skills=["Python"]),
+        model_name="test-model",
+        funnel=FunnelStats(total_fetched=2, passed_filters=2, top_ranked=2, successfully_scored=2),
+        output_dir=tmp_path,
+        timestamp=now,
+    )
+    report_text = report_path.read_text(encoding="utf-8")
+    assert "created 3 days ago" in report_text
+    assert "date unknown" in report_text
 
 
 def test_terms_md_files_exist():

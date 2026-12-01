@@ -7,6 +7,7 @@ from src.models import CVProfile, Job, LLMSubRatings, ScoreResult
 from src.report.generator import (
     FunnelStats,
     escape_markdown,
+    format_posted_date,
     generate_markdown_report,
     sort_jobs,
 )
@@ -218,3 +219,20 @@ def test_report_date_kind_labels(tmp_path: Path):
     assert "published 3 days ago" in content
     assert "updated 3 days ago" in content
     assert "date unknown" in content
+
+
+def test_format_posted_date_all_date_kinds():
+    now = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+    three_days_ago = "2026-11-26T12:00:00Z"
+
+    j_created = Job(id="1", title="T", company="C", url="u", source="lever", posted_at=three_days_ago, date_kind="created")
+    j_published = Job(id="2", title="T", company="C", url="u", source="greenhouse", posted_at=three_days_ago, date_kind="published")
+    j_updated = Job(id="3", title="T", company="C", url="u", source="greenhouse", posted_at=three_days_ago, date_kind="updated")
+    j_none_with_date = Job(id="4", title="T", company="C", url="u", source="lever", posted_at=three_days_ago, date_kind=None)
+    j_none_no_date = Job(id="5", title="T", company="C", url="u", source="lever", posted_at=None, date_kind=None)
+
+    assert format_posted_date(j_created, now) == "created 3 days ago"
+    assert format_posted_date(j_published, now) == "published 3 days ago"
+    assert format_posted_date(j_updated, now) == "updated 3 days ago"
+    assert format_posted_date(j_none_with_date, now) == "posted 3 days ago"
+    assert format_posted_date(j_none_no_date, now) == "date unknown"

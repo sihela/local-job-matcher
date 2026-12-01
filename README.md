@@ -149,6 +149,7 @@ Results are saved as a Markdown report in `output/jobs-<timestamp>.md`.
 
 - **Public ATS boards only:** only organizations using public Greenhouse or Lever boards are supported. Both are per-company, so you must supply company slugs.
 - **Date accuracy:** Greenhouse dates reflect "last updated", not the original posting date, so the age filter is approximate for that source.
+- **Lever specifics:** Lever's `createdAt` field is undocumented; postings without it show 'date unknown'. Lever's EU instance is not supported yet.
 - **Model capacity:** 3B models fit in 8 GB RAM, but small models can misjudge nuanced requirements. Treat scores as a rough guide, not a verdict.
 - **CV formatting:** multi-column or image-only PDFs may need manual fixes in `profile.json`.
 - **Rate limits:** public endpoints may enforce per-IP rate limits. Fetching many companies at once can cause short delays.

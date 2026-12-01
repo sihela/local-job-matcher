@@ -352,7 +352,7 @@ def run(
 
     if has_lever:
         try:
-            lever_adapter = LeverAdapter(db=db)
+            lever_adapter = LeverAdapter(db=db, use_cache=not no_cache)
             lever_raw = lever_adapter.fetch(cfg)
             for item in lever_raw:
                 try:

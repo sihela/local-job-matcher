@@ -3,34 +3,65 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import json
 import logging
+import math
+import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 import httpx
 
 from src.adapters.base import BaseAdapter, DEFAULT_USER_AGENT, clean_html
+from src.adapters.http import (
+    extract_companies,
+    fetch_json_with_cache,
+    get_with_retry,
+    make_http_client,
+    quote_slug,
+    validate_slugs,
+)
 from src.db import Database
 
 logger = logging.getLogger("jobmatcher.adapters.lever")
 
 LEVER_API_BASE = "https://api.lever.co/v0/postings"
+LEVER_PAGE_LIMIT = 100
+LEVER_MAX_PAGES = 50
+
+
+def _is_valid_lever_payload(parsed: Any) -> bool:
+    return isinstance(parsed, list)
 
 
 class LeverAdapter(BaseAdapter):
-    """Adapter for Lever public job postings."""
+    """Adapter for Lever public job postings (global instance)."""
 
     def __init__(
         self,
         db: Optional[Database] = None,
         user_agent: str = DEFAULT_USER_AGENT,
-        rate_limit_delay: float = 1.0,  # Lever has stricter rate limits (~10 req/min)
+        rate_limit_delay: float = 1.0,
         cache_ttl_seconds: int = 3600,
+        use_cache: bool = True,
+        transport: Optional[httpx.BaseTransport] = None,
+        sleep: Optional[Callable[[float], None]] = None,
     ):
         self.db = db
         self.user_agent = user_agent
         self.rate_limit_delay = rate_limit_delay
         self.cache_ttl_seconds = cache_ttl_seconds
+        self.use_cache = use_cache and (db is not None)
+        self.transport = transport
+        self.sleep = sleep or time.sleep
+
+    def _get_with_retry(self, client: httpx.Client, url: str) -> Optional[httpx.Response]:
+        """Delegate to shared retry helper."""
+        return get_with_retry(
+            client=client,
+            url=url,
+            sleep=self.sleep,
+            logger=logger,
+            source_name="Lever",
+        )
 
     def fetch(self, config: Any) -> List[Dict[str, Any]]:
         """
@@ -38,79 +69,102 @@ class LeverAdapter(BaseAdapter):
 
         config can be an AppConfig, LeverConfig, or list of company slugs.
         """
-        companies: List[str] = []
-        if hasattr(config, "ats") and hasattr(config.ats, "lever"):
-            companies = config.ats.lever.companies
-        elif hasattr(config, "companies"):
-            companies = config.companies
-        elif isinstance(config, list):
-            companies = config
-        elif isinstance(config, dict):
-            companies = config.get("companies", [])
-
-        if not companies:
+        raw_companies = extract_companies(config, "lever")
+        if not raw_companies:
             logger.info("No Lever companies configured to fetch.")
             return []
 
+        valid_slugs = validate_slugs(raw_companies, logger=logger, source_name="Lever")
+        if not valid_slugs:
+            logger.info("No valid Lever company slugs to fetch.")
+            return []
+
         all_raw_jobs: List[Dict[str, Any]] = []
+        network_requests_made = 0
 
-        headers = {
-            "User-Agent": self.user_agent,
-            "Accept": "application/json",
-        }
+        with make_http_client(self.user_agent, transport=self.transport) as client:
+            for slug in valid_slugs:
+                quoted_slug = quote_slug(slug)
+                skip = 0
+                seen_ids: set[str] = set()
+                company_jobs: List[Dict[str, Any]] = []
 
-        with httpx.Client(headers=headers, timeout=15.0) as client:
-            for idx, company in enumerate(companies):
-                slug = company.strip().lower()
-                if not slug:
-                    continue
+                for page_num in range(LEVER_MAX_PAGES):
+                    url = (
+                        f"{LEVER_API_BASE}/{quoted_slug}"
+                        f"?mode=json&skip={skip}&limit={LEVER_PAGE_LIMIT}"
+                    )
+                    logger.info("Fetching Lever jobs for %s from %s", slug, url)
 
-                url = f"{LEVER_API_BASE}/{slug}?mode=json"
-                logger.info("Fetching Lever jobs for %s from %s", slug, url)
-
-                cached_data: Optional[str] = None
-                if self.db:
-                    cached_data = self.db.get_http_cache(
-                        url, max_age_seconds=self.cache_ttl_seconds
+                    raw_page, network_requests_made = fetch_json_with_cache(
+                        client,
+                        url,
+                        db=self.db,
+                        use_cache=self.use_cache,
+                        cache_ttl_seconds=self.cache_ttl_seconds,
+                        rate_limit_delay=self.rate_limit_delay,
+                        sleep=self.sleep,
+                        network_requests_made=network_requests_made,
+                        validator=_is_valid_lever_payload,
+                        logger=logger,
+                        source_name="Lever",
+                        invalid_message="Malformed JSON response: expected JSON list",
                     )
 
-                raw_json: Optional[Any] = None
-                if cached_data:
-                    logger.debug("Cache hit for %s", url)
-                    try:
-                        raw_json = json.loads(cached_data)
-                    except Exception as err:
-                        logger.warning("Failed to decode cached data for %s: %s", url, err)
-
-                if raw_json is None:
-                    try:
-                        resp = client.get(url)
-                        if resp.status_code == 200:
-                            raw_json = resp.json()
-                            if self.db:
-                                self.db.set_http_cache(url, resp.status_code, resp.text)
-                        elif resp.status_code == 404:
-                            logger.warning("Lever site not found for '%s' (404)", slug)
-                            continue
-                        elif resp.status_code == 429:
-                            logger.warning("Rate limit hit (429) on Lever for '%s'", slug)
-                            continue
-                        else:
+                    if raw_page is None:
+                        if page_num > 0:
                             logger.warning(
-                                "Lever returned HTTP %d for '%s'", resp.status_code, slug
+                                "Lever failed fetching page %d (skip=%d) for '%s'; "
+                                "keeping %d already fetched postings.",
+                                page_num + 1,
+                                skip,
+                                slug,
+                                len(company_jobs),
                             )
-                            continue
-                    except httpx.HTTPError as exc:
-                        logger.error("HTTP error fetching Lever postings for '%s': %s", slug, exc)
-                        continue
+                        break
 
-                postings = raw_json if isinstance(raw_json, list) else []
-                for item in postings:
-                    item["_company"] = slug
-                    all_raw_jobs.append(item)
+                    dict_items = [item for item in raw_page if isinstance(item, dict)]
+                    new_items: List[Dict[str, Any]] = []
+                    added_new_id = False
+                    has_any_id = False
 
-                if idx < len(companies) - 1:
-                    time.sleep(self.rate_limit_delay)
+                    for item in dict_items:
+                        raw_id = item.get("id")
+                        if raw_id is not None:
+                            has_any_id = True
+                            id_key = str(raw_id)
+                            if id_key in seen_ids:
+                                continue
+                            seen_ids.add(id_key)
+                            added_new_id = True
+                        item["_company"] = slug
+                        item["_slug"] = slug
+                        new_items.append(item)
+
+                    if dict_items and has_any_id and not added_new_id:
+                        logger.warning(
+                            "Lever page at skip=%d for '%s' added no new posting IDs; stopping pagination.",
+                            skip,
+                            slug,
+                        )
+                        break
+
+                    company_jobs.extend(new_items)
+
+                    if len(raw_page) != LEVER_PAGE_LIMIT:
+                        break
+
+                    if page_num == LEVER_MAX_PAGES - 1:
+                        logger.warning(
+                            "Lever pagination hit %d-page cap for '%s'; stopping.",
+                            LEVER_MAX_PAGES,
+                            slug,
+                        )
+                        break
+
+                    skip += LEVER_PAGE_LIMIT
+
+                all_raw_jobs.extend(company_jobs)
 
         return all_raw_jobs
 
@@ -118,66 +172,127 @@ class LeverAdapter(BaseAdapter):
         """
         Normalize a raw Lever posting item to common schema.
 
-        Schema: id, title, company, location, remote, description, url, posted_at, source
+        Schema: id, title, company, location, remote, description, url, posted_at, source,
+                date_kind, department
         """
         raw_id = raw.get("id")
-        job_id = f"lever:{raw_id}" if raw_id is not None else ""
+        slug = raw.get("_slug") or raw.get("_company") or "lever"
+        job_id = f"lever:{slug}:{raw_id}" if raw_id is not None else ""
 
-        title = str(raw.get("text", "")).strip()
-        company = raw.get("_company", "lever")
+        title = str(raw.get("text") or "").strip()
+        company = str(slug)
 
-        categories = raw.get("categories") or {}
-        location_str = categories.get("location")
+        categories = raw.get("categories")
+        if not isinstance(categories, dict):
+            categories = {}
 
-        # Remote detection: check workplaceType, location, or title
-        workplace_type = (categories.get("workplaceType") or "").lower()
-        is_remote: Optional[bool] = None
-        if workplace_type == "remote":
-            is_remote = True
-        elif workplace_type in ("onsite", "hybrid"):
-            is_remote = False
+        # Location: categories.location, else first non-empty categories.allLocations
+        location_str: Optional[str] = None
+        raw_loc = categories.get("location")
+        if isinstance(raw_loc, str) and raw_loc.strip():
+            location_str = raw_loc.strip()
         else:
-            check_text = f"{title} {location_str or ''}".lower()
-            if "remote" in check_text:
+            all_locs = categories.get("allLocations")
+            if isinstance(all_locs, list):
+                for loc in all_locs:
+                    if isinstance(loc, str) and loc.strip():
+                        location_str = loc.strip()
+                        break
+
+        # Remote: top-level workplaceType (remote -> True, on-site -> False, hybrid/unspecified -> None)
+        # Only fall back to title/location regex when workplaceType is missing or unspecified.
+        wt_raw = raw.get("workplaceType")
+        wt = wt_raw.strip().lower() if isinstance(wt_raw, str) else ""
+        is_remote: Optional[bool] = None
+        if wt == "remote":
+            is_remote = True
+        elif wt in ("on-site", "onsite"):
+            is_remote = False
+        elif wt == "hybrid":
+            is_remote = None
+        else:
+            # Missing or unspecified -> fallback regex on title and location
+            check_text = f"{title} {location_str or ''}"
+            if re.search(r"\bhybrid\b", check_text, re.IGNORECASE):
+                is_remote = None
+            elif re.search(r"\bremote\b", check_text, re.IGNORECASE):
                 is_remote = True
-            elif location_str and ("onsite" in check_text or "on-site" in check_text):
+            elif re.search(r"\b(?:on-?site|in-?office|in-?person)\b", check_text, re.IGNORECASE):
                 is_remote = False
+            else:
+                is_remote = None
 
-        # Description extraction: prefer plain text fields
+        # Department: categories.department, else categories.team
+        dept_str: Optional[str] = None
+        raw_dept = categories.get("department")
+        if isinstance(raw_dept, str) and raw_dept.strip():
+            dept_str = raw_dept.strip()
+        else:
+            raw_team = categories.get("team")
+            if isinstance(raw_team, str) and raw_team.strip():
+                dept_str = raw_team.strip()
+
+        # Description extraction: prefer descriptionPlain, fallback to cleaned description (unescaped HTML).
+        # Append lists and additionalPlain, deduplicating parts already present.
         parts: List[str] = []
-        if raw.get("descriptionPlain"):
-            parts.append(raw["descriptionPlain"])
+
+        def _append_unique(text: str) -> None:
+            cleaned_part = text.strip()
+            if not cleaned_part:
+                return
+            current_desc = "\n\n".join(parts)
+            if cleaned_part in current_desc:
+                return
+            parts.append(cleaned_part)
+
+        desc_plain = raw.get("descriptionPlain")
+        if isinstance(desc_plain, str) and desc_plain.strip():
+            _append_unique(desc_plain)
         elif raw.get("description"):
-            parts.append(clean_html(raw["description"]))
+            _append_unique(clean_html(raw.get("description"), escaped=False))
 
-        # Lever lists (e.g. requirements, responsibilities)
-        for lst in raw.get("lists", []):
-            if isinstance(lst, dict):
+        raw_lists = raw.get("lists")
+        if isinstance(raw_lists, list):
+            for lst in raw_lists:
+                if not isinstance(lst, dict):
+                    continue
                 header = lst.get("text")
-                content = clean_html(lst.get("content"))
-                if header and content:
-                    parts.append(f"\n{header}:\n{content}")
-                elif content:
-                    parts.append(content)
+                header_str = header.strip() if isinstance(header, str) else ""
+                content_str = clean_html(lst.get("content"), escaped=False)
+                if header_str and content_str:
+                    section = f"{header_str}:\n{content_str}"
+                    current_desc = "\n\n".join(parts)
+                    if section not in current_desc and content_str not in current_desc:
+                        parts.append(section)
+                elif content_str:
+                    _append_unique(content_str)
 
-        if raw.get("additionalPlain"):
-            parts.append(raw["additionalPlain"])
+        add_plain = raw.get("additionalPlain")
+        if isinstance(add_plain, str) and add_plain.strip():
+            _append_unique(add_plain)
         elif raw.get("additional"):
-            parts.append(clean_html(raw["additional"]))
+            _append_unique(clean_html(raw.get("additional"), escaped=False))
 
-        description = "\n\n".join(part.strip() for part in parts if part and part.strip())
+        description = "\n\n".join(parts)
 
-        url = raw.get("hostedUrl") or raw.get("applyUrl") or ""
+        url = str(raw.get("hostedUrl") or raw.get("applyUrl") or "").strip()
 
-        # Timestamp: Lever returns createdAt in epoch milliseconds
+        # Timestamp: createdAt in epoch milliseconds (undocumented; must be real int/float, not bool)
         posted_at_iso: Optional[str] = None
+        date_kind: Optional[str] = None
         created_at_ms = raw.get("createdAt")
-        if created_at_ms and isinstance(created_at_ms, (int, float)):
+        if (
+            not isinstance(created_at_ms, bool)
+            and isinstance(created_at_ms, (int, float))
+            and math.isfinite(created_at_ms)
+        ):
             try:
                 dt = datetime.fromtimestamp(created_at_ms / 1000.0, tz=timezone.utc)
                 posted_at_iso = dt.isoformat()
+                date_kind = "created"
             except (ValueError, OSError, OverflowError):
                 posted_at_iso = None
+                date_kind = None
 
         return {
             "id": job_id,
@@ -189,15 +304,14 @@ class LeverAdapter(BaseAdapter):
             "url": url,
             "posted_at": posted_at_iso,
             "source": "lever",
+            "date_kind": date_kind,
+            "department": dept_str,
         }
 
 
-_default_instance = LeverAdapter()
-
-
 def fetch(config: Any) -> List[Dict[str, Any]]:
-    return _default_instance.fetch(config)
+    return LeverAdapter().fetch(config)
 
 
 def normalize(raw: Dict[str, Any]) -> Dict[str, Any]:
-    return _default_instance.normalize(raw)
+    return LeverAdapter().normalize(raw)

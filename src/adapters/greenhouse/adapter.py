@@ -2,20 +2,30 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 import time
 from typing import Any, Callable, Dict, List, Optional
-from urllib.parse import quote
 import httpx
 
 from src.adapters.base import BaseAdapter, DEFAULT_USER_AGENT, clean_html
+from src.adapters.http import (
+    extract_companies,
+    fetch_json_with_cache,
+    get_with_retry,
+    make_http_client,
+    quote_slug,
+    validate_slugs,
+)
 from src.db import Database
 
 logger = logging.getLogger("jobmatcher.adapters.greenhouse")
 
 GREENHOUSE_API_BASE = "https://boards-api.greenhouse.io/v1/boards"
+
+
+def _is_valid_greenhouse_payload(parsed: Any) -> bool:
+    return isinstance(parsed, dict) and isinstance(parsed.get("jobs"), list)
 
 
 class GreenhouseAdapter(BaseAdapter):
@@ -40,81 +50,14 @@ class GreenhouseAdapter(BaseAdapter):
         self.sleep = sleep or time.sleep
 
     def _get_with_retry(self, client: httpx.Client, url: str) -> Optional[httpx.Response]:
-        """
-        Execute HTTP GET with max 3 retries on retryable errors.
-
-        Retries on HTTP 429, 500, 502, 503, 504 and httpx.TransportError.
-        Exponential backoff starting at 1.0s, honoring numeric Retry-After, capped at 30s.
-        """
-        max_retries = 3
-        backoff = 1.0
-
-        for attempt in range(max_retries + 1):
-            try:
-                resp = client.get(url)
-                if resp.status_code == 200:
-                    return resp
-                elif resp.status_code in (429, 500, 502, 503, 504):
-                    if attempt < max_retries:
-                        wait_time = backoff
-                        retry_after = resp.headers.get("Retry-After")
-                        if retry_after:
-                            try:
-                                wait_time = float(retry_after)
-                            except (ValueError, TypeError):
-                                pass
-                        wait_time = min(wait_time, 30.0)
-                        logger.warning(
-                            "Greenhouse HTTP %d for %s. Retrying in %.1fs (attempt %d/%d)...",
-                            resp.status_code,
-                            url,
-                            wait_time,
-                            attempt + 1,
-                            max_retries,
-                        )
-                        self.sleep(wait_time)
-                        backoff = min(backoff * 2, 30.0)
-                        continue
-                    else:
-                        logger.warning(
-                            "Greenhouse request to %s failed with status %d after %d retries.",
-                            url,
-                            resp.status_code,
-                            max_retries,
-                        )
-                        return None
-                elif resp.status_code == 404:
-                    logger.warning("Greenhouse board not found for %s (404)", url)
-                    return None
-                else:
-                    logger.warning("Greenhouse returned HTTP %d for %s", resp.status_code, url)
-                    return None
-            except httpx.TransportError as exc:
-                if attempt < max_retries:
-                    wait_time = min(backoff, 30.0)
-                    logger.warning(
-                        "Transport error fetching %s: %s. Retrying in %.1fs (attempt %d/%d)...",
-                        url,
-                        exc,
-                        wait_time,
-                        attempt + 1,
-                        max_retries,
-                    )
-                    self.sleep(wait_time)
-                    backoff = min(backoff * 2, 30.0)
-                    continue
-                else:
-                    logger.warning(
-                        "Greenhouse request to %s failed with transport error after %d retries: %s",
-                        url,
-                        max_retries,
-                        exc,
-                    )
-                    return None
-            except Exception as exc:
-                logger.warning("Unexpected error fetching %s: %s", url, exc)
-                return None
-        return None
+        """Delegate to shared retry helper."""
+        return get_with_retry(
+            client=client,
+            url=url,
+            sleep=self.sleep,
+            logger=logger,
+            source_name="Greenhouse",
+        )
 
     def fetch(self, config: Any) -> List[Dict[str, Any]]:
         """
@@ -122,105 +65,42 @@ class GreenhouseAdapter(BaseAdapter):
 
         config can be an AppConfig, GreenhouseConfig, or list of company slugs.
         """
-        raw_companies: List[str] = []
-        if hasattr(config, "ats") and hasattr(config.ats, "greenhouse"):
-            raw_companies = config.ats.greenhouse.companies
-        elif hasattr(config, "companies"):
-            raw_companies = config.companies
-        elif isinstance(config, list):
-            raw_companies = config
-        elif isinstance(config, dict):
-            raw_companies = config.get("companies", [])
-
+        raw_companies = extract_companies(config, "greenhouse")
         if not raw_companies:
             logger.info("No Greenhouse companies configured to fetch.")
             return []
 
-        # Validate slugs: strip whitespace only (do NOT lowercase), skip empty, dedupe in order
-        valid_slugs: List[str] = []
-        seen_slugs = set()
-        for c in raw_companies:
-            if not isinstance(c, str):
-                continue
-            s = c.strip()
-            if not s or s in seen_slugs:
-                continue
-            seen_slugs.add(s)
-            if not re.match(r"^[A-Za-z0-9_-]+$", s):
-                logger.warning("Invalid Greenhouse slug '%s', skipping without request", s)
-                continue
-            valid_slugs.append(s)
-
+        valid_slugs = validate_slugs(raw_companies, logger=logger, source_name="Greenhouse")
         if not valid_slugs:
             logger.info("No valid Greenhouse company slugs to fetch.")
             return []
 
         all_raw_jobs: List[Dict[str, Any]] = []
-
-        headers = {
-            "User-Agent": self.user_agent,
-            "Accept": "application/json",
-        }
-
-        client_kwargs: Dict[str, Any] = {
-            "headers": headers,
-            "timeout": 15.0,
-        }
-        if self.transport is not None:
-            client_kwargs["transport"] = self.transport
-
         network_requests_made = 0
 
-        with httpx.Client(**client_kwargs) as client:
+        with make_http_client(self.user_agent, transport=self.transport) as client:
             for slug in valid_slugs:
-                quoted_slug = quote(slug, safe="")
+                quoted_slug = quote_slug(slug)
                 url = f"{GREENHOUSE_API_BASE}/{quoted_slug}/jobs?content=true"
                 logger.info("Fetching Greenhouse jobs for %s from %s", slug, url)
 
-                raw_json: Optional[Dict[str, Any]] = None
+                raw_json, network_requests_made = fetch_json_with_cache(
+                    client,
+                    url,
+                    db=self.db,
+                    use_cache=self.use_cache,
+                    cache_ttl_seconds=self.cache_ttl_seconds,
+                    rate_limit_delay=self.rate_limit_delay,
+                    sleep=self.sleep,
+                    network_requests_made=network_requests_made,
+                    validator=_is_valid_greenhouse_payload,
+                    logger=logger,
+                    source_name="Greenhouse",
+                    invalid_message="Malformed JSON response: missing 'jobs' list",
+                )
 
-                # 1. Check HTTP cache
-                if self.use_cache and self.db:
-                    cached_data = self.db.get_http_cache(
-                        url, max_age_seconds=self.cache_ttl_seconds
-                    )
-                    if cached_data:
-                        try:
-                            parsed_cache = json.loads(cached_data)
-                            if (
-                                isinstance(parsed_cache, dict)
-                                and isinstance(parsed_cache.get("jobs"), list)
-                            ):
-                                raw_json = parsed_cache
-                                logger.debug("Cache hit for %s", url)
-                        except Exception as err:
-                            logger.warning("Failed to decode cached data for %s: %s", url, err)
-
-                # 2. Network request if cache miss
                 if raw_json is None:
-                    # Sleep rate_limit_delay only before real network requests (never after cache hits),
-                    # including after failed requests.
-                    if network_requests_made > 0 and self.rate_limit_delay > 0:
-                        self.sleep(self.rate_limit_delay)
-                    network_requests_made += 1
-
-                    resp = self._get_with_retry(client, url)
-                    if resp is None or resp.status_code != 200:
-                        continue
-
-                    try:
-                        parsed = resp.json()
-                    except ValueError as err:
-                        logger.warning("Failed to parse JSON response for %s: %s", url, err)
-                        continue
-
-                    if not isinstance(parsed, dict) or not isinstance(parsed.get("jobs"), list):
-                        logger.warning("Malformed JSON response for %s: missing 'jobs' list", url)
-                        continue
-
-                    raw_json = parsed
-                    if self.use_cache and self.db:
-                        self.db.set_http_cache(url, resp.status_code, resp.text)
+                    continue
 
                 jobs_list = raw_json.get("jobs", []) if isinstance(raw_json, dict) else []
                 for item in jobs_list:

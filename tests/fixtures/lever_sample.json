@@ -1,0 +1,105 @@
+[
+  {
+    "id": "11111111-1111-4111-8111-111111111111",
+    "text": "Senior Backend Engineer",
+    "categories": {
+      "location": "San Francisco, CA",
+      "commitment": "Full-time",
+      "team": "Core API",
+      "department": "Engineering",
+      "allLocations": [
+        "San Francisco, CA",
+        "Remote - US"
+      ]
+    },
+    "country": "US",
+    "descriptionPlain": "Example Corp is looking for a Senior Backend Engineer to build distributed Python services.",
+    "description": "<p>Example Corp is looking for a Senior Backend Engineer to build distributed Python services.</p>",
+    "lists": [
+      {
+        "text": "Responsibilities",
+        "content": "<ul><li>Design APIs and services with latency &lt; 50ms</li><li>Collaborate with product teams</li></ul>"
+      }
+    ],
+    "additionalPlain": "Example Corp is an equal opportunity employer.",
+    "hostedUrl": "https://jobs.lever.co/example-corp/11111111-1111-4111-8111-111111111111",
+    "applyUrl": "https://jobs.lever.co/example-corp/11111111-1111-4111-8111-111111111111/apply",
+    "workplaceType": "remote",
+    "createdAt": 1732100000000
+  },
+  {
+    "id": "22222222-2222-4222-8222-222222222222",
+    "text": "Platform Engineer",
+    "categories": {
+      "location": "",
+      "commitment": "Full-time",
+      "team": "Infrastructure",
+      "department": "",
+      "allLocations": [
+        "Austin, TX",
+        "New York, NY"
+      ]
+    },
+    "country": "US",
+    "descriptionPlain": "",
+    "description": "<p>Build reliable cloud infrastructure at Example Corp.</p>",
+    "lists": [
+      {
+        "text": "Requirements",
+        "content": "<ul><li>Kubernetes and Linux</li></ul>"
+      }
+    ],
+    "additionalPlain": "Benefits include health coverage.",
+    "hostedUrl": "https://jobs.lever.co/example-corp/22222222-2222-4222-8222-222222222222",
+    "applyUrl": "https://jobs.lever.co/example-corp/22222222-2222-4222-8222-222222222222/apply",
+    "workplaceType": "on-site"
+  },
+  {
+    "id": "33333333-3333-4333-8333-333333333333",
+    "text": "Product Designer",
+    "categories": {
+      "location": "London, UK",
+      "commitment": "Full-time",
+      "team": "Design Systems",
+      "department": "Product",
+      "allLocations": [
+        "London, UK"
+      ]
+    },
+    "country": "GB",
+    "descriptionPlain": "Design intuitive workflows for Example Corp.",
+    "description": "<p>Design intuitive workflows for Example Corp.</p>",
+    "lists": [],
+    "additionalPlain": "Hybrid schedule in London.",
+    "hostedUrl": "https://jobs.lever.co/example-corp/33333333-3333-4333-8333-333333333333",
+    "applyUrl": "https://jobs.lever.co/example-corp/33333333-3333-4333-8333-333333333333/apply",
+    "workplaceType": "hybrid",
+    "createdAt": 1732200000000
+  },
+  {
+    "id": "44444444-4444-4444-8444-444444444444",
+    "text": "Data Engineer (Remote)",
+    "categories": {
+      "location": "United States",
+      "commitment": "Full-time",
+      "team": "Analytics",
+      "department": "Data",
+      "allLocations": [
+        "United States"
+      ]
+    },
+    "country": "US",
+    "descriptionPlain": "Build data pipelines at Example Corp.",
+    "description": "<p>Build data pipelines at Example Corp.</p>",
+    "lists": [
+      {
+        "text": "Qualifications",
+        "content": "<ul><li>SQL and Python</li></ul>"
+      }
+    ],
+    "additionalPlain": "Equal opportunity at Example Corp.",
+    "hostedUrl": "https://jobs.lever.co/example-corp/44444444-4444-4444-8444-444444444444",
+    "applyUrl": "https://jobs.lever.co/example-corp/44444444-4444-4444-8444-444444444444/apply",
+    "workplaceType": "unspecified"
+  }
+]
