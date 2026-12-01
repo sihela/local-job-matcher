@@ -20,6 +20,10 @@ dependencies = [
     "numpy",
 ]
 
+[project.urls]
+Homepage = "https://github.com/sihela/local-job-matcher"
+Repository = "https://github.com/sihela/local-job-matcher"
+
 [project.scripts]
 jobmatcher = "src.cli:app"
 

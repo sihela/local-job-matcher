@@ -12,6 +12,6 @@
 - **Commercial use:** Unclear. This tool is for personal, local use only.
 - **Redistribution:** Unclear. Job content belongs to the hiring companies. Reports link to the original posting instead of copying descriptions.
 - **Caching/storage:** Local SQLite cache on the user's machine only.
-- **User-Agent:** `JobMatcher/0.1.0 (+<repo URL>)`
+- **User-Agent:** `JobMatcher/0.1.0 (+https://github.com/sihela/local-job-matcher)`
 - **Notes:** The API is documented as a way to build a company's own job site. Documented fields include no posting date; the age filter treats missing dates as `date_unknown`. Re-check if Lever changes its docs or terms.
 - **Status:** OK for personal local use (no explicit third-party terms found)

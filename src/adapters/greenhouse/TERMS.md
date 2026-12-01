@@ -12,6 +12,6 @@
 - **Commercial use:** Unclear. This tool is for personal, local use only.
 - **Redistribution:** Unclear. Job content belongs to the hiring companies. The tool does not redistribute descriptions; reports link to the original posting instead.
 - **Caching/storage:** Local SQLite cache on the user's machine only, for deduplication and ranking.
-- **User-Agent:** `JobMatcher/0.1.0 (+https://github.com/<your-username>/jobmatcher)`
+- **User-Agent:** `JobMatcher/0.1.0 (+https://github.com/sihela/local-job-matcher)`
 - **Notes:** The docs describe this API as intended for building a company's own careers page. Use by third parties is not explicitly addressed either way, so this adapter is limited to personal, low-volume use. Re-check if Greenhouse changes its terms or API docs.
 - **Status:** OK for personal local use (no explicit third-party terms found)

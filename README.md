@@ -71,8 +71,8 @@ Job Matcher keeps your CV and profile on your device. To be transparent about ne
 Requires [Mamba / Conda](https://github.com/conda-forge/miniforge):
 
 ```bash
-git clone https://github.com/<your-username>/jobmatcher.git
-cd jobmatcher
+git clone https://github.com/sihela/local-job-matcher.git
+cd local-job-matcher
 mamba env create -f environment.yml
 mamba activate jobmatcher
 pip install -e .

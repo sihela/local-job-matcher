@@ -75,7 +75,7 @@ class OpenRouterProvider(BaseLLMProvider):
         url = f"{self.base_url}/chat/completions"
         headers = {
             "Authorization": f"Bearer {self.api_key}",
-            "HTTP-Referer": "https://github.com/local-job-matcher",
+            "HTTP-Referer": "https://github.com/sihela/local-job-matcher",
             "X-Title": "Local Job Matcher",
             "Content-Type": "application/json",
         }

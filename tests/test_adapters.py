@@ -6,7 +6,7 @@ from typing import List, Optional
 import httpx
 import pytest
 
-from src.adapters.base import clean_html
+from src.adapters.base import DEFAULT_USER_AGENT, clean_html
 from src.adapters.greenhouse import GreenhouseAdapter
 from src.adapters.lever import LeverAdapter
 from src.db import Database
@@ -446,3 +446,12 @@ def test_terms_md_files_exist():
 
     assert "https://developers.greenhouse.io" in greenhouse_terms.read_text(encoding="utf-8")
     assert "https://github.com/lever/postings-api" in lever_terms.read_text(encoding="utf-8")
+    assert "JobMatcher/0.1.0 (+https://github.com/sihela/local-job-matcher)" in greenhouse_terms.read_text(encoding="utf-8")
+    assert "JobMatcher/0.1.0 (+https://github.com/sihela/local-job-matcher)" in lever_terms.read_text(encoding="utf-8")
+
+
+def test_user_agent_string():
+    expected_ua = "JobMatcher/0.1.0 (+https://github.com/sihela/local-job-matcher)"
+    assert DEFAULT_USER_AGENT == expected_ua
+    assert GreenhouseAdapter().user_agent == expected_ua
+    assert LeverAdapter().user_agent == expected_ua

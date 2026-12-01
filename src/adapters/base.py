@@ -9,7 +9,7 @@ import re
 from typing import Any, Dict, List, Optional
 from src.models import Job
 
-DEFAULT_USER_AGENT = "JobMatcher/0.1.0 (+https://github.com/<your-username>/jobmatcher)"
+DEFAULT_USER_AGENT = "JobMatcher/0.1.0 (+https://github.com/sihela/local-job-matcher)"
 
 
 class _HTMLToTextParser(html.parser.HTMLParser):
