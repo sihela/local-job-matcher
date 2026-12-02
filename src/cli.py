@@ -215,31 +215,34 @@ def list_models(
         console.print(f"Run: [bold]ollama pull {configured}[/bold]\n")
 
 
+REGISTERED_SOURCES = [
+    {
+        "slug": "greenhouse",
+        "name": "Greenhouse",
+        "type": "ATS Job Board",
+        "terms_path": Path("src/adapters/greenhouse/TERMS.md"),
+        "url": "https://developers.greenhouse.io/job-board.html",
+    },
+    {
+        "slug": "lever",
+        "name": "Lever",
+        "type": "ATS Postings API",
+        "terms_path": Path("src/adapters/lever/TERMS.md"),
+        "url": "https://github.com/lever/postings-api",
+    },
+]
+
+
 @app.command("list-sources")
 def list_sources() -> None:
     """List supported ATS adapters and their TERMS documentation status."""
-    adapters_info = [
-        {
-            "name": "Greenhouse",
-            "type": "ATS Job Board",
-            "terms_path": Path("src/adapters/greenhouse/TERMS.md"),
-            "url": "https://developers.greenhouse.io/job-board.html",
-        },
-        {
-            "name": "Lever",
-            "type": "ATS Postings API",
-            "terms_path": Path("src/adapters/lever/TERMS.md"),
-            "url": "https://github.com/lever/postings-api",
-        },
-    ]
-
     table = Table(title="ATS & Job Source Adapters")
     table.add_column("Source", style="cyan")
     table.add_column("Type", style="green")
     table.add_column("Terms Documented", style="yellow")
     table.add_column("Official Docs", style="blue")
 
-    for a in adapters_info:
+    for a in REGISTERED_SOURCES:
         terms_ok = "[green]Yes[/green]" if a["terms_path"].exists() else "[red]Missing[/red]"
         table.add_row(a["name"], a["type"], terms_ok, a["url"])
 

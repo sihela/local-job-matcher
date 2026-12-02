@@ -22,20 +22,20 @@ class FakeFastRanker:
 
     def rank(self, jobs, profile):
         for idx, job in enumerate(jobs):
-            job.embedding_score = round(0.9 - (idx * 0.1), 4)
+            job.embedding_score = round(0.9 - (idx * 0.05), 4)
         return jobs
 
 
 def test_full_pipeline_e2e(tmp_path: Path):
-    sample_dir = Path(__file__).parent / "sample_data"
-    gh_sample = sample_dir / "greenhouse_sample.json"
-    lever_sample = sample_dir / "lever_sample.json"
+    fixtures_dir = Path(__file__).parent / "fixtures"
+    gh_sample = fixtures_dir / "greenhouse_sample.json"
+    lever_sample = fixtures_dir / "lever_sample.json"
 
     # 1. Create candidate profile.json
     profile_path = tmp_path / "profile.json"
     profile_data = {
-        "target_titles": ["Senior Backend Engineer", "Full Stack Software Engineer"],
-        "skills": ["Python", "FastAPI", "Docker", "REST APIs"],
+        "target_titles": ["Backend Software Engineer", "Senior Backend Engineer"],
+        "skills": ["Python", "FastAPI", "Docker", "Kubernetes"],
         "years_experience": 5,
         "seniority": "Senior",
         "locations": ["Remote", "San Francisco, CA"],
@@ -52,8 +52,8 @@ def test_full_pipeline_e2e(tmp_path: Path):
 
     config_dict = {
         "ats": {
-            "greenhouse": {"companies": ["gitlab"]},
-            "lever": {"companies": ["postman"]},
+            "greenhouse": {"companies": ["example_corp"]},
+            "lever": {"companies": ["example-corp"]},
         },
         "filters": {
             "max_age_days": 14,
@@ -83,28 +83,35 @@ def test_full_pipeline_e2e(tmp_path: Path):
     config_file = tmp_path / "config.yaml"
     config_file.write_text(yaml.dump(config_dict), encoding="utf-8")
 
-    # 3. Setup mocks with recent timestamps so both pass age filter
+    # 3. Setup mocks with recent timestamps so dated postings pass the age filter
     now_utc = datetime.now(timezone.utc)
     gh_raw_jobs = json.loads(gh_sample.read_text(encoding="utf-8"))["jobs"]
     for j in gh_raw_jobs:
-        j["_company"] = "gitlab"
+        j["_slug"] = "example_corp"
+        j["_company"] = "example_corp"
+        if j.get("first_published"):
+            j["first_published"] = now_utc.isoformat()
         j["updated_at"] = now_utc.isoformat()
 
     lever_raw_jobs = json.loads(lever_sample.read_text(encoding="utf-8"))
     for j in lever_raw_jobs:
-        j["_company"] = "postman"
-        j["createdAt"] = int(now_utc.timestamp() * 1000)
+        j["_slug"] = "example-corp"
+        j["_company"] = "example-corp"
+        if "createdAt" in j:
+            j["createdAt"] = int(now_utc.timestamp() * 1000)
 
-    # Mock LLM provider scoring responses
+    # Mock LLM provider scoring responses and capture normalized jobs
     mock_provider = MagicMock(spec=BaseLLMProvider)
     mock_provider.model_name = "qwen2.5:3b"
     mock_provider.check_model_available.return_value = True
+    scored_input_jobs = {}
 
     # Deterministic scoring return
     def fake_score(prof, job):
         from src.models import LLMSubRatings, ScoreResult
 
-        if "gitlab" in job.company.lower() or "greenhouse" in job.source:
+        scored_input_jobs[job.id] = job
+        if job.source == "greenhouse":
             return ScoreResult(
                 score=92,
                 sub_ratings=LLMSubRatings(skills_match=9.5, seniority_match=9.0, location_ok=True),
@@ -116,7 +123,7 @@ def test_full_pipeline_e2e(tmp_path: Path):
             return ScoreResult(
                 score=85,
                 sub_ratings=LLMSubRatings(skills_match=8.5, seniority_match=8.5, location_ok=True),
-                matched_skills=["REST APIs"],
+                matched_skills=["Python"],
                 missing_skills=["Docker"],
                 reason="Strong fit for core software role.",
             )
@@ -153,17 +160,27 @@ def test_full_pipeline_e2e(tmp_path: Path):
     assert "Step 5/5: Generating Markdown report" in result.output
     assert "Pipeline Funnel Summary" in result.output
 
+    # Verify Lever top-level workplaceType mapped remote correctly across all 4 fixture jobs
+    assert scored_input_jobs["lever:example-corp:11111111-1111-4111-8111-111111111111"].remote is True
+    assert scored_input_jobs["lever:example-corp:22222222-2222-4222-8222-222222222222"].remote is False
+    assert scored_input_jobs["lever:example-corp:33333333-3333-4333-8333-333333333333"].remote is None
+    assert scored_input_jobs["lever:example-corp:44444444-4444-4444-8444-444444444444"].remote is True
+
     # 5. Assertions on Report File
     reports = list(out_dir.glob("jobs-*.md"))
     assert len(reports) == 1, "Expected exactly 1 generated markdown report"
 
     report_content = reports[0].read_text(encoding="utf-8")
     assert "Job Matcher Report" in report_content
-    assert "**Total Fetched**: 2" in report_content
-    assert "**Passed Hard Filters**: 2" in report_content
-    assert "**Successfully Scored**: 2" in report_content
+    assert "**Total Fetched**: 6" in report_content
+    assert "**Passed Hard Filters**: 6" in report_content
+    assert "**Successfully Scored**: 6" in report_content
     assert "Score: 92/100" in report_content
     assert "Score: 85/100" in report_content
-    assert "Senior Backend Engineer - Python" in report_content
-    assert "Full Stack Software Engineer" in report_content
+    assert "Backend Software Engineer" in report_content
+    assert "Senior Backend Engineer" in report_content
     assert "Excellent fit for Senior Python position." in report_content
+    assert "- **Remote**: Yes" in report_content
+    assert "- **Remote**: No" in report_content
+    assert "- **Remote**: Unknown" in report_content
+    assert "date unknown" in report_content

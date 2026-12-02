@@ -60,8 +60,8 @@ ehthumbs.db
 *.bak
 
 # Ensure shipped files, examples, and test fixtures are tracked
-!tests/sample_data/*
 !tests/fixtures/greenhouse_sample.json
+!tests/fixtures/lever_sample.json
 !config.example.yaml
 
 # Local test fixtures and real sample responses (never commit or read in tests)

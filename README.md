@@ -1,6 +1,6 @@
 # Local Job Matcher
 
-A local-first CLI tool that fetches public job listings from official ATS endpoints (Greenhouse, Lever), filters them, ranks them with local embeddings, and scores them against your CV with a local LLM (Ollama).
+A local-first CLI tool that fetches public job listings from official public job-board APIs and feeds, filters them, ranks them with local embeddings, and scores them against your CV with a local LLM (Ollama). Supported sources are listed in [docs/SOURCES.md](docs/SOURCES.md).
 
 ---
 
@@ -10,7 +10,7 @@ A local-first CLI tool that fetches public job listings from official ATS endpoi
 flowchart TD
     CV["Your CV<br/>PDF, txt or md"] --> P["profile.json<br/>editable by you"]
 
-    S["Job sources<br/>Greenhouse and Lever adapters"] --> N["Normalizer<br/>one common job schema"]
+    S["Job sources<br/>one adapter per source"] --> N["Normalizer<br/>one common job schema"]
     N --> F["Hard filters and dedupe<br/>age, location, negative keywords"]
     F --> R["Embedding ranker<br/>all-MiniLM-L6-v2, top 20-50"]
     P --> R
@@ -34,7 +34,7 @@ flowchart TD
 Job Matcher keeps your CV and profile on your device. To be transparent about network activity:
 
 - **Local LLM inference (default):** CV parsing and job scoring run locally through [Ollama](https://ollama.com) (e.g. `qwen2.5:3b`). No CV text, profile data, or scores leave your machine.
-- **Requests to job sources:** the tool sends HTTP `GET` requests to official, public ATS endpoints (e.g. `boards-api.greenhouse.io`, `api.lever.co`) for the companies in your `config.yaml`.
+- **Requests to job sources:** the tool sends HTTP `GET` requests to the official public endpoints of the sources enabled in `config.yaml` (hosts are listed per source in [docs/SOURCES.md](docs/SOURCES.md)).
 - **One-time model download:** on first run, `sentence-transformers` downloads a small embedding model (e.g. `all-MiniLM-L6-v2`, ~80 MB) from Hugging Face Hub and caches it locally. Later runs do not contact Hugging Face.
 - **OpenRouter (optional):** if you configure the OpenRouter backend, your CV text (during `extract-cv`) and your profile plus job descriptions (during `run`) are sent to third-party model providers.
 
@@ -44,11 +44,11 @@ Job Matcher keeps your CV and profile on your device. To be transparent about ne
 
 ### Terms of Service
 > [!IMPORTANT]
-> This tool accesses **only** official, public ATS job board APIs. It does **not** scrape sites that forbid automated access (e.g. LinkedIn, Indeed).
+> This tool accesses **only** official, public job-board APIs and feeds. It does **not** scrape sites that forbid automated access (e.g. LinkedIn, Indeed).
 > **You are responsible for complying with each source's terms of service and acceptable use policies.** See the notes in each adapter folder (`src/adapters/<source>/TERMS.md`).
 
 ### Non-Affiliation & No Warranty
-- **Non-affiliation:** Local Job Matcher is an independent open-source project. It is not affiliated with, endorsed by, or sponsored by Greenhouse Software, Inc., Lever, Inc., Ollama, Hugging Face, or any company whose public job board it accesses. All trademarks belong to their respective owners.
+- **Non-affiliation:** Local Job Matcher is an independent open-source project. It is not affiliated with, endorsed by, or sponsored by Ollama, Hugging Face, or any job platform or company whose public job board or feed it accesses (for example Greenhouse or Lever). All trademarks belong to their respective owners.
 - **No warranty:** This software is provided "as is", without warranty of any kind, express or implied. In no event shall the authors or contributors be liable for any claim, damages, or other liability arising from its use.
 
 ---
@@ -78,6 +78,8 @@ mamba activate jobmatcher
 pip install -e .
 ```
 
+After installing, the command is `jobmatcher`.
+
 ### 3. Environment variables (optional)
 Only needed for OpenRouter:
 ```bash
@@ -89,11 +91,13 @@ cp .env.example .env
 
 ## Quickstart
 
+**Supported sources:** Run `jobmatcher list-sources` to see what is available.
+
 ### 1. Initialize configuration
 ```bash
 jobmatcher init
 ```
-This creates `config.yaml` from [config.example.yaml](config.example.yaml). Edit it to set your target companies, filters, and model. See [data/companies.yaml](data/companies.yaml) for example company slugs (the short name in a company's job board URL, e.g. `boards.greenhouse.io/<slug>`).
+This creates `config.yaml` from [config.example.yaml](config.example.yaml). Edit it to set your target companies, filters, and model. Each source's section in [docs/SOURCES.md](docs/SOURCES.md) explains how to find a company's slug (for example, the `<slug>` in `boards.greenhouse.io/<slug>`). See [data/companies.yaml](data/companies.yaml) for example company slugs; these are examples only and may stop working if a company changes its job board.
 
 ### 2. Create your profile from your CV
 
@@ -115,11 +119,14 @@ This sends your CV text to the configured model (local Ollama by default) and wr
 
 | Field | What it's for |
 |---|---|
-| `target_titles` | Job titles you want. Add or remove freely. |
-| `skills` | Skills used to match jobs. |
-| `years_experience`, `seniority` | Used to judge fit with a job's level. |
-| `locations`, `remote_preference` | Where you'd work. |
-| `deal_breakers` | Things to avoid. |
+| `target_titles` | Job titles you want; used for ranking and scoring. |
+| `skills` | Skills used for matching jobs and verifying requirements. |
+| `years_experience` | Total years of relevant experience; used to judge level fit. |
+| `seniority` | Target seniority level; used to judge fit with a job's level. |
+| `locations` | Preferred work locations (cities, regions, or countries). |
+| `remote_preference` | Preferred work mode (`remote`, `hybrid`, `onsite`, or `flexible`). |
+| `deal_breakers` | Things to avoid when scoring jobs. |
+| `summary` | Short professional summary used for semantic ranking and scoring. |
 
 Small models sometimes miss or misread things, so this review matters. Your edits are used as-is on the next `jobmatcher run`.
 
@@ -147,9 +154,8 @@ Results are saved as a Markdown report in `output/jobs-<timestamp>.md`.
 
 ## Limitations
 
-- **Public ATS boards only:** only organizations using public Greenhouse or Lever boards are supported. Both are per-company, so you must supply company slugs.
-- **Date accuracy:** Greenhouse dates reflect "last updated", not the original posting date, so the age filter is approximate for that source.
-- **Lever specifics:** Lever's `createdAt` field is undocumented; postings without it show 'date unknown'. Lever's EU instance is not supported yet.
+- **Supported sources only:** only the sources listed in [docs/SOURCES.md](docs/SOURCES.md) are supported. Most are per-company, so you must supply company slugs.
+- **Date accuracy varies by source:** some sources give a published date, some only a last-updated date, some none. The report labels which kind it shows, and jobs without a date are kept and marked "date unknown". Per-source details are in [docs/SOURCES.md](docs/SOURCES.md).
 - **Model capacity:** 3B models fit in 8 GB RAM, but small models can misjudge nuanced requirements. Treat scores as a rough guide, not a verdict.
 - **CV formatting:** multi-column or image-only PDFs may need manual fixes in `profile.json`.
 - **Rate limits:** public endpoints may enforce per-IP rate limits. Fetching many companies at once can cause short delays.
@@ -162,6 +168,7 @@ Run the full offline test suite:
 ```bash
 mamba run -n jobmatcher env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 pytest
 ```
+The tests use a fake embedder and need no model download.
 
 To add a new ATS adapter, schema, or test fixture, see [CONTRIBUTING.md](CONTRIBUTING.md).
 

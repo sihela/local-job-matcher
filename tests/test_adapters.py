@@ -29,15 +29,7 @@ class FakeSleep:
 
 @pytest.fixture
 def fixtures_dir() -> Path:
-    fdir = Path(__file__).parent / "fixtures"
-    if (fdir / "greenhouse_sample.json").exists():
-        return fdir
-    return Path(__file__).parent / "sample_data"
-
-
-@pytest.fixture
-def sample_dir() -> Path:
-    return Path(__file__).parent / "sample_data"
+    return Path(__file__).parent / "fixtures"
 
 
 @pytest.fixture

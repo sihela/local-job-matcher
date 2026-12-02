@@ -70,10 +70,19 @@ Copy [docs/TERMS_TEMPLATE.md](docs/TERMS_TEMPLATE.md) to `src/adapters/<source>/
 - Make sure the file matches what the code does (throttle, retries, caching, User-Agent).
 - Don't enable a new adapter by default until its TERMS.md is complete.
 
+### Document the source in `docs/SOURCES.md`
+Add a section for the new source to [docs/SOURCES.md](docs/SOURCES.md) using the same fields as the existing sources (`How to find a company's slug`, `Endpoint host`, `Dates`, `Location and remote`, `Descriptions`, `Known limitations`, `Terms notes`).
+
 ### Fixtures and tests
 - **Fixtures must be synthetic.** Don't commit real job postings or real company text. Use an invented company (for example "Example Corp") and mirror the real response *structure*, including its quirks (escaped HTML, missing dates, empty locations). If you keep a real sample for yourself, put it in `tests/fixtures/local/`, which is git-ignored, and never depend on it in tests.
 - Tests run **offline**. Use `httpx.MockTransport` and a fake `sleep`. Never call real servers.
 - Cover: normalization of every field, date handling (including missing), remote detection, retries (429/5xx), 404 handling, malformed JSON (not cached), cache hit and `use_cache=False`, invalid slugs, and pagination if the source has it.
+
+### Before Opening a Pull Request
+- [ ] Adapter subclasses `BaseAdapter`, uses `src/adapters/http.py`, and is wired into config, `run`, and `list-sources`.
+- [ ] `src/adapters/<source>/TERMS.md` is complete and includes a `Last checked` date.
+- [ ] The source has a section in docs/SOURCES.md.
+- [ ] Synthetic fixture and offline tests are added, and the full offline test suite passes.
 
 ---
 
