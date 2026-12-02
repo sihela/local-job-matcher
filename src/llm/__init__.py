@@ -1,11 +1,19 @@
-"""LLM backends, scoring engine, and skill verification."""
+"""LLM backends, scoring engine, lifecycle management, and skill verification."""
 
 from typing import Optional
-from src.config import AppConfig
+import httpx
+from src.config import AppConfig, LLMStepConfig
 from src.db import Database
-from src.llm.base import BaseLLMProvider, ScoreResult
+from src.llm.base import BaseLLMProvider, LLMCallMetrics, LLMTimeoutError, ScoreResult, strip_think_blocks
+from src.llm.lifecycle import ModelLifecycleManager, check_ollama_models_available
 from src.llm.ollama_provider import OllamaProvider
-from src.llm.openrouter_provider import OpenRouterProvider
+from src.llm.openrouter_provider import (
+    OpenRouterConfirmationError,
+    OpenRouterProvider,
+    confirm_openrouter_usage,
+    scan_profile_for_pii,
+)
+from src.llm.progress import LLMProgressTracker
 from src.llm.scorer import score_jobs
 from src.llm.skill_verifier import (
     SKILL_ALIASES,
@@ -14,21 +22,53 @@ from src.llm.skill_verifier import (
 )
 
 
-def get_llm_provider(config: AppConfig, db: Optional[Database] = None) -> BaseLLMProvider:
-    """Instantiate configured LLM provider (Ollama or OpenRouter)."""
-    backend = config.llm.backend.lower().strip()
+def get_llm_provider(
+    config: AppConfig,
+    db: Optional[Database] = None,
+    *,
+    step: Optional[str] = None,
+    step_config: Optional[LLMStepConfig] = None,
+    lifecycle: Optional[ModelLifecycleManager] = None,
+    transport: Optional[httpx.BaseTransport] = None,
+) -> BaseLLMProvider:
+    """Instantiate configured LLM provider (Ollama or OpenRouter) for a given step."""
+    resolved_step = step or "score"
+    cfg = step_config or config.llm.get_step_config(step)
+    backend = cfg.backend.lower().strip()
     if backend == "openrouter":
-        return OpenRouterProvider(config, db)
-    return OllamaProvider(config, db)
+        return OpenRouterProvider(
+            config,
+            db,
+            step=resolved_step,
+            step_config=cfg,
+            transport=transport,
+        )
+    return OllamaProvider(
+        config,
+        db,
+        step=resolved_step,
+        step_config=cfg,
+        lifecycle=lifecycle,
+        transport=transport,
+    )
 
 
 __all__ = [
     "BaseLLMProvider",
+    "LLMCallMetrics",
+    "LLMTimeoutError",
+    "LLMProgressTracker",
+    "ModelLifecycleManager",
+    "OpenRouterConfirmationError",
     "ScoreResult",
     "OllamaProvider",
     "OpenRouterProvider",
+    "check_ollama_models_available",
+    "confirm_openrouter_usage",
     "get_llm_provider",
+    "scan_profile_for_pii",
     "score_jobs",
+    "strip_think_blocks",
     "SKILL_ALIASES",
     "verify_skill_in_text",
     "filter_verified_skills",

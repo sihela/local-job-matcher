@@ -40,25 +40,34 @@ filters:
     - "Python Developer"
 
 # Large Language Model (LLM) Configuration
+# Supports per-step overrides with inheritance from `default`.
+# Any key omitted in a step inherits from `llm.default`.
 llm:
-  backend: "ollama"           # Primary backend: "ollama" (local, private) or "openrouter" (cloud API)
-  
-  ollama:
+  unload_after_run: true      # Unload models loaded by this tool when the command exits
+  evidence_first: false       # If true, place `evidence` before rating enums in the scoring schema
+  acknowledge_third_party: false # Set true only if you acknowledge OpenRouter third-party data transfer
+
+  default:                    # Used by any step that does not override a key
+    backend: "ollama"         # "ollama" (local, private) or "openrouter" (cloud API, requires OPENROUTER_API_KEY)
+    model: "qwen2.5:3b"       # Model name (for OpenRouter, set a model ID from your OpenRouter account)
     host: "http://localhost:11434"
-    model: "qwen2.5:3b"       # Quantized local model recommended for 8 GB RAM systems
-    # Context window & token limits (explicitly set to avoid silent truncation)
-    num_ctx: 4096
-    num_predict: 1024
-    temperature: 0.1
-
-  openrouter:
-    # Required only if backend is "openrouter".
-    # Warning: Using OpenRouter transmits CV text and job descriptions to third parties.
-    api_key: "${OPENROUTER_API_KEY}"
-    model: "qwen/qwen-2.5-7b-instruct"
     base_url: "https://openrouter.ai/api/v1"
+    timeout_seconds: 120      # Idle timeout: fail (no retry) if no new token arrives for this many seconds
+    max_total_seconds: 900    # Hard wall-clock cap per LLM call
+    num_ctx: 4096             # Context window size (explicitly set to avoid silent truncation)
+    num_predict: 1024         # Max output tokens per call
+    max_job_chars: 6000       # Max job description characters sent to scoring (~1,500 tokens)
+    temperature: 0.1
+    thinking: false           # Disable model reasoning blocks by default; <think> blocks are also stripped
+    keep_alive: "10m"         # Keep same Ollama model warm across consecutive jobs in a run
 
-# Semantic Embedding Configuration
+  steps:
+    extract:                  # Used by `jobmatcher extract-cv` (CV -> profile.json)
+      model: "qwen2.5:1.5b"
+    score:                    # Used by `jobmatcher run` and `jobmatcher compare-models`
+      model: "qwen2.5:3b"
+
+# Semantic Embedding Configuration (always local via sentence-transformers)
 embeddings:
   model: "all-MiniLM-L6-v2"   # Lightweight Hugging Face model downloaded once on first run
   top_n: 30                   # Number of top embedding-ranked jobs to forward to LLM scoring (20-50)

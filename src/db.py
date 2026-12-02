@@ -94,13 +94,42 @@ class Database:
                     matched_skills TEXT NOT NULL,   -- JSON string list
                     missing_skills TEXT NOT NULL,   -- JSON string list
                     reason TEXT NOT NULL,
+                    evidence TEXT NOT NULL DEFAULT '',
+                    dropped_skills_count INTEGER NOT NULL DEFAULT 0,
                     scored_at TEXT NOT NULL,
                     PRIMARY KEY (source, job_id, profile_hash, model, prompt_version)
                 );
                 """
             )
+            # Safe schema migration for existing DBs
+            existing_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(llm_scores);").fetchall()
+            }
+            if "evidence" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE llm_scores ADD COLUMN evidence TEXT NOT NULL DEFAULT '';"
+                )
+            if "dropped_skills_count" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE llm_scores ADD COLUMN dropped_skills_count INTEGER NOT NULL DEFAULT 0;"
+                )
+
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_llm_scores_lookup ON llm_scores(source, job_id, profile_hash);"
+            )
+
+            # 5. Model Speed Measurements (from check-speed)
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS model_speeds (
+                    model TEXT PRIMARY KEY,
+                    prompt_tok_s REAL NOT NULL,
+                    gen_tok_s REAL NOT NULL,
+                    seconds_per_job REAL NOT NULL,
+                    measured_at TEXT NOT NULL
+                );
+                """
             )
             conn.commit()
 
@@ -184,6 +213,32 @@ class Database:
                 saved_count += 1
             conn.commit()
         return saved_count
+
+    def get_jobs(self) -> List[Dict[str, Any]]:
+        """Retrieve all cached normalized jobs from SQLite."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT id, source, company, title, location, remote, description, url, posted_at FROM jobs;"
+            ).fetchall()
+            result: List[Dict[str, Any]] = []
+            for r in rows:
+                remote_val: Optional[bool] = None
+                if r["remote"] is not None:
+                    remote_val = bool(r["remote"])
+                result.append(
+                    {
+                        "id": r["id"],
+                        "source": r["source"],
+                        "company": r["company"],
+                        "title": r["title"],
+                        "location": r["location"],
+                        "remote": remote_val,
+                        "description": r["description"],
+                        "url": r["url"],
+                        "posted_at": r["posted_at"],
+                    }
+                )
+            return result
 
     # --- Embeddings Cache Operations ---
 
@@ -275,7 +330,8 @@ class Database:
         with self._get_connection() as conn:
             cursor = conn.execute(
                 """
-                SELECT score, sub_ratings, matched_skills, missing_skills, reason, scored_at
+                SELECT score, sub_ratings, matched_skills, missing_skills, reason,
+                       evidence, dropped_skills_count, scored_at
                 FROM llm_scores
                 WHERE source = ? AND job_id = ? AND profile_hash = ? AND model = ? AND prompt_version = ?;
                 """,
@@ -298,6 +354,8 @@ class Database:
                 "matched_skills": json.loads(row["matched_skills"]),
                 "missing_skills": json.loads(row["missing_skills"]),
                 "reason": row["reason"],
+                "evidence": row["evidence"] or "",
+                "dropped_skills_count": int(row["dropped_skills_count"] or 0),
                 "scored_at": row["scored_at"],
             }
 
@@ -313,6 +371,8 @@ class Database:
         missing_skills: List[str],
         reason: str,
         sub_ratings: Optional[Dict[str, Any]] = None,
+        evidence: str = "",
+        dropped_skills_count: int = 0,
     ) -> None:
         """Store or update LLM score result. Never call on failed runs."""
         now = datetime.now(timezone.utc).isoformat()
@@ -322,15 +382,18 @@ class Database:
                 """
                 INSERT INTO llm_scores (
                     source, job_id, profile_hash, model, prompt_version,
-                    score, sub_ratings, matched_skills, missing_skills, reason, scored_at
+                    score, sub_ratings, matched_skills, missing_skills, reason,
+                    evidence, dropped_skills_count, scored_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(source, job_id, profile_hash, model, prompt_version) DO UPDATE SET
                     score = excluded.score,
                     sub_ratings = excluded.sub_ratings,
                     matched_skills = excluded.matched_skills,
                     missing_skills = excluded.missing_skills,
                     reason = excluded.reason,
+                    evidence = excluded.evidence,
+                    dropped_skills_count = excluded.dropped_skills_count,
                     scored_at = excluded.scored_at;
                 """,
                 (
@@ -344,7 +407,52 @@ class Database:
                     json.dumps(matched_skills),
                     json.dumps(missing_skills),
                     reason,
+                    evidence,
+                    int(dropped_skills_count),
                     now,
                 ),
             )
             conn.commit()
+
+    # --- Model Speed Cache Operations ---
+
+    def save_model_speed(
+        self,
+        model: str,
+        prompt_tok_s: float,
+        gen_tok_s: float,
+        seconds_per_job: float,
+    ) -> None:
+        """Store measured speed metrics from check-speed."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO model_speeds (model, prompt_tok_s, gen_tok_s, seconds_per_job, measured_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(model) DO UPDATE SET
+                    prompt_tok_s = excluded.prompt_tok_s,
+                    gen_tok_s = excluded.gen_tok_s,
+                    seconds_per_job = excluded.seconds_per_job,
+                    measured_at = excluded.measured_at;
+                """,
+                (model, float(prompt_tok_s), float(gen_tok_s), float(seconds_per_job), now),
+            )
+            conn.commit()
+
+    def get_model_speed(self, model: str) -> Optional[Dict[str, Any]]:
+        """Retrieve measured speed metrics for a model if available."""
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT model, prompt_tok_s, gen_tok_s, seconds_per_job, measured_at FROM model_speeds WHERE model = ?;",
+                (model,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "model": row["model"],
+                "prompt_tok_s": float(row["prompt_tok_s"]),
+                "gen_tok_s": float(row["gen_tok_s"]),
+                "seconds_per_job": float(row["seconds_per_job"]),
+                "measured_at": row["measured_at"],
+            }

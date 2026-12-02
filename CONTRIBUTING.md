@@ -11,8 +11,10 @@ By contributing, you agree that your contribution is released under the project'
 1. **Adapters (`src/adapters/<source>/`)**: fetch public job listings and normalize them to a common schema.
 2. **Hard filters (`src/pipeline/filters.py`)**: age, location/remote, keywords, dedupe.
 3. **Semantic ranker (`src/pipeline/ranker.py`)**: local sentence embeddings (`sentence-transformers`).
-4. **LLM scorer (`src/llm/`)**: scores top candidates against `profile.json` using Ollama (or optionally OpenRouter).
+4. **LLM scorer (`src/llm/`)**: scores top candidates against `profile.json` using Ollama (or optionally OpenRouter), with per-step config inheritance, streaming timeouts, and model lifecycle management.
 5. **Report (`src/report/`)**: Markdown output.
+
+When the profile schema (`CVProfile`) changes, `examples/profile.example.json` must be updated in the same pull request.
 
 ---
 

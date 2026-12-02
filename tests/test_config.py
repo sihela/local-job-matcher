@@ -38,6 +38,109 @@ def test_load_config_example():
     assert cfg.llm.ollama.model == "qwen2.5:3b"
     assert cfg.llm.ollama.num_ctx == 4096
     assert cfg.llm.ollama.num_predict == 1024
+    assert cfg.llm.get_step_config("extract").model == "qwen2.5:1.5b"
+    assert cfg.llm.get_step_config("score").model == "qwen2.5:3b"
     assert cfg.filters.max_age_days == 14
     assert "gitlab" in cfg.ats.greenhouse.companies
     assert "netlify" in cfg.ats.lever.companies
+
+
+def test_per_step_config_inheritance_and_overrides(tmp_path: Path):
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        """
+llm:
+  unload_after_run: false
+  evidence_first: true
+  default:
+    backend: ollama
+    model: default-model:3b
+    host: http://localhost:11434
+    timeout_seconds: 150
+    max_total_seconds: 800
+    num_ctx: 8192
+    num_predict: 512
+    max_job_chars: 5000
+    thinking: false
+    keep_alive: 15m
+  steps:
+    extract:
+      model: small-extract:1.5b
+      timeout_seconds: 90
+    score:
+      backend: openrouter
+      model: custom/cloud-model
+      max_job_chars: 7000
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_file)
+    assert cfg.llm.unload_after_run is False
+    assert cfg.llm.evidence_first is True
+
+    ext = cfg.llm.get_step_config("extract")
+    assert ext.backend == "ollama"
+    assert ext.model == "small-extract:1.5b"
+    assert ext.timeout_seconds == 90
+    # Inherited from default
+    assert ext.max_total_seconds == 800
+    assert ext.num_ctx == 8192
+    assert ext.num_predict == 512
+    assert ext.max_job_chars == 5000
+    assert ext.thinking is False
+    assert ext.keep_alive == "15m"
+
+    scr = cfg.llm.get_step_config("score")
+    assert scr.backend == "openrouter"
+    assert scr.model == "custom/cloud-model"
+    assert scr.max_job_chars == 7000
+    # Inherited from default
+    assert scr.timeout_seconds == 150
+    assert scr.max_total_seconds == 800
+
+
+def test_flat_legacy_config_backward_compatibility(tmp_path: Path):
+    cfg_file = tmp_path / "legacy.yaml"
+    cfg_file.write_text(
+        """
+llm:
+  backend: ollama
+  ollama:
+    host: http://127.0.0.1:11435
+    model: legacy-model:3b
+    num_ctx: 2048
+    num_predict: 768
+    temperature: 0.2
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_file)
+    assert cfg.llm.backend == "ollama"
+    assert cfg.llm.ollama.model == "legacy-model:3b"
+    for step in ("extract", "score"):
+        step_cfg = cfg.llm.get_step_config(step)
+        assert step_cfg.backend == "ollama"
+        assert step_cfg.model == "legacy-model:3b"
+        assert step_cfg.host == "http://127.0.0.1:11435"
+        assert step_cfg.num_ctx == 2048
+        assert step_cfg.num_predict == 768
+        assert step_cfg.temperature == 0.2
+
+
+def test_flat_legacy_openrouter_config(tmp_path: Path):
+    cfg_file = tmp_path / "legacy_or.yaml"
+    cfg_file.write_text(
+        """
+llm:
+  backend: openrouter
+  openrouter:
+    model: synthetic/model-name
+    base_url: https://openrouter.example/api/v1
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_file)
+    scr = cfg.llm.get_step_config("score")
+    assert scr.backend == "openrouter"
+    assert scr.model == "synthetic/model-name"
+    assert scr.base_url == "https://openrouter.example/api/v1"

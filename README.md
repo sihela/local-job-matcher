@@ -33,10 +33,10 @@ flowchart TD
 
 Job Matcher keeps your CV and profile on your device. To be transparent about network activity:
 
-- **Local LLM inference (default):** CV parsing and job scoring run locally through [Ollama](https://ollama.com) (e.g. `qwen2.5:3b`). No CV text, profile data, or scores leave your machine.
+- **Local LLM inference (default):** CV parsing and job scoring run locally through [Ollama](https://ollama.com). No CV text, profile data, or scores leave your machine.
 - **Requests to job sources:** the tool sends HTTP `GET` requests to the official public endpoints of the sources enabled in `config.yaml` (hosts are listed per source in [docs/SOURCES.md](docs/SOURCES.md)).
-- **One-time model download:** on first run, `sentence-transformers` downloads a small embedding model (e.g. `all-MiniLM-L6-v2`, ~80 MB) from Hugging Face Hub and caches it locally. Later runs do not contact Hugging Face.
-- **OpenRouter (optional):** if you configure the OpenRouter backend, your CV text (during `extract-cv`) and your profile plus job descriptions (during `run`) are sent to third-party model providers.
+- **One-time model download:** on first run, `sentence-transformers` downloads a small embedding model (e.g. `all-MiniLM-L6-v2`) from Hugging Face Hub and caches it locally. Later runs do not contact Hugging Face.
+- **OpenRouter (optional):** if you configure the OpenRouter backend, data for that step is sent to third-party model providers. See [Using OpenRouter (third party)](#using-openrouter-third-party) below.
 
 ---
 
@@ -62,8 +62,9 @@ Job Matcher keeps your CV and profile on your device. To be transparent about ne
    curl -fsSL https://ollama.com/install.sh | sh
    ```
 2. Make sure Ollama is running. On Linux it normally starts automatically; check with `ollama list`. If that fails, run `ollama serve` in a separate terminal.
-3. Pull the default model (~1.9 GB):
+3. Pull your configured models (check that a model exists on [ollama.com](https://ollama.com) before pulling):
    ```bash
+   ollama pull qwen2.5:1.5b
    ollama pull qwen2.5:3b
    ```
 
@@ -84,7 +85,7 @@ After installing, the command is `jobmatcher`.
 Only needed for OpenRouter:
 ```bash
 cp .env.example .env
-# then set OPENROUTER_API_KEY in .env
+# then set OPENROUTER_API_KEY in your environment
 ```
 
 ---
@@ -97,11 +98,13 @@ cp .env.example .env
 ```bash
 jobmatcher init
 ```
-This creates `config.yaml` from [config.example.yaml](config.example.yaml). Edit it to set your target companies, filters, and model. Each source's section in [docs/SOURCES.md](docs/SOURCES.md) explains how to find a company's slug (for example, the `<slug>` in `boards.greenhouse.io/<slug>`). See [data/companies.yaml](data/companies.yaml) for example company slugs; these are examples only and may stop working if a company changes its job board.
+This creates `config.yaml` from [config.example.yaml](config.example.yaml). Edit it to set your target companies, filters, and per-step models. Each source's section in [docs/SOURCES.md](docs/SOURCES.md) explains how to find a company's slug (for example, the `<slug>` in `boards.greenhouse.io/<slug>`). See [data/companies.yaml](data/companies.yaml) for example company slugs; these are examples only and may stop working if a company changes its job board.
 
 ### 2. Create your profile from your CV
 
 The matcher doesn't read your CV on every run. It turns your CV into a small file, `profile.json`, once, and uses that file for all matching. This is faster, and it lets you correct any mistakes the model made.
+
+See [examples/profile.example.json](examples/profile.example.json) for what a finished profile looks like.
 
 **Step 1 (optional): check that your CV text extracts correctly.**
 ```bash
@@ -109,30 +112,37 @@ jobmatcher extract-cv path/to/your_cv.pdf --show-text
 ```
 This prints the text read from your PDF and stops. If it looks scrambled (common with two-column layouts) or is empty (scanned PDFs have no text layer), use a `.txt` or `.md` version of your CV instead.
 
-**Step 2: generate the profile.**
+**Step 2: generate the profile (or create a blank template).**
 ```bash
 jobmatcher extract-cv path/to/your_cv.pdf
 ```
-This sends your CV text to the configured model (local Ollama by default) and writes `profile.json`. It won't overwrite an existing file unless you add `--force`. If you use OpenRouter, your CV text is sent to a third party at this step.
+This sends your CV text to the configured `extract` model (local Ollama by default) and writes `profile.json`. It won't overwrite an existing file unless you add `--force`.
+
+If you prefer to write your profile by hand without calling an LLM, `jobmatcher extract-cv --template` writes a blank profile matching the schema (while [examples/profile.example.json](examples/profile.example.json) shows a filled one):
+```bash
+jobmatcher extract-cv --template
+```
 
 **Step 3: review and edit `profile.json`.** Fix anything wrong or missing:
 
-| Field | What it's for |
-|---|---|
-| `target_titles` | Job titles you want; used for ranking and scoring. |
-| `skills` | Skills used for matching jobs and verifying requirements. |
-| `years_experience` | Total years of relevant experience; used to judge level fit. |
-| `seniority` | Target seniority level; used to judge fit with a job's level. |
-| `locations` | Preferred work locations (cities, regions, or countries). |
-| `remote_preference` | Preferred work mode (`remote`, `hybrid`, `onsite`, or `flexible`). |
-| `deal_breakers` | Things to avoid when scoring jobs. |
-| `summary` | Short professional summary used for semantic ranking and scoring. |
+| Field | What it's for | Example |
+|---|---|---|
+| `target_titles` | Job titles you want; used for ranking and scoring. | `["Backend Developer", "Python Software Engineer", "API Developer"]` |
+| `skills` | Skills used for matching jobs and verifying requirements. | `["Python", "SQL", "PostgreSQL", "Docker", "FastAPI", "Git", "Linux"]` |
+| `years_experience` | Total years of relevant experience; used to judge level fit. | `4` |
+| `seniority` | Target seniority level; used to judge fit with a job's level. | `"Mid-Level"` |
+| `locations` | Preferred work locations (cities, regions, or countries). | `["Berlin, Germany", "Remote - Europe"]` |
+| `remote_preference` | Preferred work mode (`remote`, `hybrid`, `onsite`, or `flexible`). | `"hybrid"` |
+| `deal_breakers` | Things to avoid when scoring jobs. | `["No unpaid overtime", "Requires relocation outside Europe"]` |
+| `summary` | Short professional summary used for semantic ranking and scoring. | `"Mid-level backend developer with 4 years of experience building REST APIs and web services in Python and SQL. Focused on clean service design, PostgreSQL performance, and containerized deployments using Docker."` |
+
+The profile has no name or contact fields by design; keep names, emails, and phone numbers out of free-text fields like `summary` and `deal_breakers`, especially if you use OpenRouter.
 
 Small models sometimes miss or misread things, so this review matters. Your edits are used as-is on the next `jobmatcher run`.
 
 ### 3. Verify models and sources
 ```bash
-jobmatcher list-models     # installed Ollama models; shows the configured one
+jobmatcher list-models     # installed Ollama models; shows configured extract/score models
 jobmatcher list-sources    # supported adapters and their TERMS status
 ```
 
@@ -145,6 +155,7 @@ jobmatcher run --days 7        # only jobs from the last 7 days
 jobmatcher run --top 25        # send the top 25 embedding-ranked jobs to the LLM
 jobmatcher run --dry-run       # fetch, filter and rank, but skip LLM scoring
 jobmatcher run --no-cache      # bypass the SQLite cache
+jobmatcher run --timeout 180   # override idle timeout in seconds
 jobmatcher run --verbose       # detailed logging
 ```
 
@@ -152,11 +163,81 @@ Results are saved as a Markdown report in `output/jobs-<timestamp>.md`.
 
 ---
 
+## Choosing models
+
+Job Matcher supports different models per step in `config.yaml` via `llm.default` and `llm.steps`:
+- Use a small model for `steps.extract` (structured extraction from your CV, run once).
+- Use a stronger model for `steps.score` (evaluating job fit).
+- Any omitted key in `steps.extract` or `steps.score` inherits from `llm.default`.
+
+```yaml
+llm:
+  default:
+    backend: ollama
+    model: qwen2.5:3b
+    host: http://localhost:11434
+    timeout_seconds: 120
+    max_total_seconds: 900
+    thinking: false
+    keep_alive: 10m
+  steps:
+    extract:
+      model: qwen2.5:1.5b
+    score:
+      model: qwen2.5:3b
+```
+
+Some Ollama models you can try (check that a model exists on [ollama.com](https://ollama.com) before pulling):
+- `qwen2.5:1.5b`
+- `qwen2.5:3b`
+- `llama3.2:3b`
+- `gemma2:2b`
+- `mistral:7b`
+
+To compare models on your own jobs and measure speed/agreement:
+```bash
+jobmatcher check-speed --model qwen2.5:3b
+jobmatcher compare-models --models qwen2.5:1.5b,qwen2.5:3b --jobs 10 --labels labels.yaml
+```
+Comparison reports are written to `output/compare-<timestamp>.md`. Use [docs/MODELS.md](docs/MODELS.md) to record your own measurements.
+
+---
+
+## Slow hardware
+
+If you run local models on CPU or limited RAM:
+- **Streaming & idle timeouts:** Ollama calls stream tokens so timeouts only trigger when generation stalls (`timeout_seconds`, default `120`s idle) or exceeds the wall-clock cap (`max_total_seconds`, default `900`s). Override the idle timeout per run with `--timeout SECONDS` on `extract-cv`, `run`, and `compare-models`.
+- **No retry on timeout:** Timed-out calls fail immediately rather than retrying. If a call times out, you can:
+  1. Raise the timeout (`--timeout SECONDS` or `timeout_seconds` in `config.yaml`).
+  2. Switch to a smaller model in `config.yaml` (for example under `llm.steps.extract` or `llm.steps.score`).
+  3. Run `jobmatcher extract-cv --template` and fill `profile.json` manually without an LLM.
+- **Model lifecycle & memory:** `keep_alive` (default `"10m"`) keeps the same model warm between jobs in a batch. When switching steps or models, Job Matcher unloads the previous model it loaded, and unloads tool-loaded models at exit (`llm.unload_after_run: true`).
+- **Thinking models:** `thinking: false` is set by default, and any `<think>...</think>` blocks are stripped before JSON parsing.
+- **Measure speed first:** Run `jobmatcher check-speed` to measure token throughput and calibrate time estimates for `compare-models`.
+
+---
+
+## Using OpenRouter (third party)
+
+You can optionally configure `backend: openrouter` per step (for example, keeping `extract` local on Ollama and using OpenRouter for `score`). OpenRouter model names come from `config.yaml`; none are hardcoded.
+
+**What is sent per step:**
+- `extract`: **full CV text** extracted from your CV file.
+- `score`: your **`profile.json` fields** and the **job text** (title, company, location, and truncated description).
+
+**Important privacy notes:**
+- Provider data-retention and training policies vary by model and upstream provider and **must be checked in your OpenRouter settings** before use.
+- **Strong recommendation:** remove your name, email, phone number, and street address from `profile.json` manually before using OpenRouter, and **do not use OpenRouter for CV extraction (`extract-cv`)**.
+- Set your API key via the `OPENROUTER_API_KEY` environment variable only (never stored in `config.yaml` or logged).
+- At runtime, Job Matcher prints a warning naming what will be sent and requires interactive confirmation (or `--yes` / `llm.acknowledge_third_party: true`; non-interactive runs without confirmation fail). Before `score`, Job Matcher scans `profile.json` for email-like, phone-like, and profile URL patterns and requires explicit confirmation if any fields are flagged.
+
+---
+
 ## Limitations
 
 - **Supported sources only:** only the sources listed in [docs/SOURCES.md](docs/SOURCES.md) are supported. Most are per-company, so you must supply company slugs.
 - **Date accuracy varies by source:** some sources give a published date, some only a last-updated date, some none. The report labels which kind it shows, and jobs without a date are kept and marked "date unknown". Per-source details are in [docs/SOURCES.md](docs/SOURCES.md).
-- **Model capacity:** 3B models fit in 8 GB RAM, but small models can misjudge nuanced requirements. Treat scores as a rough guide, not a verdict.
+- **Model capacity:** small local models can misjudge nuanced requirements. Treat scores as a rough guide, not a verdict.
 - **CV formatting:** multi-column or image-only PDFs may need manual fixes in `profile.json`.
 - **Rate limits:** public endpoints may enforce per-IP rate limits. Fetching many companies at once can cause short delays.
 
@@ -168,7 +249,7 @@ Run the full offline test suite:
 ```bash
 mamba run -n jobmatcher env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 pytest
 ```
-The tests use a fake embedder and need no model download.
+The tests use a fake embedder and fake LLM transports and need no model download or network access.
 
 To add a new ATS adapter, schema, or test fixture, see [CONTRIBUTING.md](CONTRIBUTING.md).
 

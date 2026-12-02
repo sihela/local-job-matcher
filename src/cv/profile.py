@@ -73,6 +73,13 @@ CRITICAL INSTRUCTIONS:
 </cv_text>"""
 
 
+def create_blank_profile_template(output_path: str | Path) -> CVProfile:
+    """Write a blank profile.json template conforming to CVProfile schema."""
+    blank = CVProfile()
+    save_profile(blank, output_path)
+    return blank
+
+
 def extract_profile_from_cv(
     cv_file_path: str | Path,
     config: AppConfig,
@@ -83,20 +90,22 @@ def extract_profile_from_cv(
     Extract text from CV, query LLM for structured profile, verify skills against CV text,
     and save profile.json.
     """
+    extract_cfg = config.llm.get_step_config("extract")
+
     # 1. Check OpenRouter privacy warning
-    if config.llm.backend == "openrouter":
-        warn_openrouter_privacy()
+    if extract_cfg.backend == "openrouter":
+        warn_openrouter_privacy(step="extract")
 
     # 2. Extract CV text (raises error if scanned / < 200 chars)
     cv_text = extract_cv_text(cv_file_path)
 
     # 3. Instantiate provider if not passed
-    llm = provider or get_llm_provider(config)
+    llm = provider or get_llm_provider(config, step="extract")
 
     prompt = build_profile_extraction_prompt(cv_text)
     system = "You are an expert technical recruiter analyzing a CV into structured JSON."
 
-    # 4. Call LLM with schema and retry once on invalid output
+    # 4. Call LLM with schema and retry once on invalid output (never retries on timeout)
     raw_output = llm.call_json_with_retry(
         prompt=prompt,
         system=system,

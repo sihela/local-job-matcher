@@ -1,0 +1,480 @@
+"""Model comparison runner, statistics, and Markdown report generator."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import logging
+import math
+from pathlib import Path
+import statistics
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
+import httpx
+import yaml
+
+from src.config import AppConfig
+from src.db import Database
+from src.llm import get_llm_provider
+from src.llm.base import BaseLLMProvider
+from src.llm.lifecycle import ModelLifecycleManager
+from src.llm.progress import LLMProgressTracker
+from src.models import CVProfile, Job, ScoreResult
+from src.report.generator import escape_markdown
+
+logger = logging.getLogger("jobmatcher.llm.compare")
+
+VALID_LABELS = ("good", "maybe", "bad")
+
+
+def assign_average_ranks(values: List[float]) -> List[float]:
+    """Assign 1-based ranks using average ranks for tied values."""
+    n = len(values)
+    indexed = sorted(enumerate(values), key=lambda pair: pair[1])
+    ranks = [0.0] * n
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and indexed[j][1] == indexed[i][1]:
+            j += 1
+        avg_rank = (i + 1 + j) / 2.0
+        for k in range(i, j):
+            ranks[indexed[k][0]] = avg_rank
+        i = j
+    return ranks
+
+
+def spearman_correlation(xs: List[float], ys: List[float]) -> Optional[float]:
+    """
+    Compute Spearman rank correlation in pure Python, properly handling ties
+    via average ranks and Pearson correlation on those ranks.
+    Returns None if fewer than 2 items or either list has zero variance.
+    """
+    if len(xs) != len(ys) or len(xs) < 2:
+        return None
+    rx = assign_average_ranks(xs)
+    ry = assign_average_ranks(ys)
+    mean_x = sum(rx) / len(rx)
+    mean_y = sum(ry) / len(ry)
+    cov = sum((a - mean_x) * (b - mean_y) for a, b in zip(rx, ry))
+    var_x = sum((a - mean_x) ** 2 for a in rx)
+    var_y = sum((b - mean_y) ** 2 for b in ry)
+    denom = math.sqrt(var_x * var_y)
+    if denom == 0.0:
+        return None
+    return cov / denom
+
+
+def load_labels_yaml(path: str | Path) -> Dict[str, str]:
+    """Load YAML mapping job_id -> good|maybe|bad."""
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Labels file not found: {p}")
+    raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict):
+        raise ValueError("Labels YAML must be a mapping of job_id -> good|maybe|bad")
+
+    labels: Dict[str, str] = {}
+    for job_id, label_val in raw.items():
+        norm = str(label_val).strip().lower()
+        if norm not in VALID_LABELS:
+            raise ValueError(
+                f"Invalid label '{label_val}' for job '{job_id}'. Must be one of: {', '.join(VALID_LABELS)}"
+            )
+        labels[str(job_id)] = norm
+    return labels
+
+
+@dataclass
+class ModelRunStats:
+    """Aggregated scoring metrics for one model across the comparison job set."""
+
+    model: str
+    results: Dict[str, ScoreResult] = field(default_factory=dict)
+    total_time_s: float = 0.0
+    uncached_calls: int = 0
+    cached_hits: int = 0
+    failed_count: int = 0
+    dropped_skills_count: int = 0
+    prompt_tok_s_samples: List[float] = field(default_factory=list)
+    gen_tok_s_samples: List[float] = field(default_factory=list)
+
+    @property
+    def avg_time_per_job_s(self) -> float:
+        denom = self.uncached_calls if self.uncached_calls > 0 else len(self.results) + self.failed_count
+        return self.total_time_s / denom if denom > 0 else 0.0
+
+    @property
+    def avg_prompt_tok_s(self) -> Optional[float]:
+        if not self.prompt_tok_s_samples:
+            return None
+        return sum(self.prompt_tok_s_samples) / len(self.prompt_tok_s_samples)
+
+    @property
+    def avg_gen_tok_s(self) -> Optional[float]:
+        if not self.gen_tok_s_samples:
+            return None
+        return sum(self.gen_tok_s_samples) / len(self.gen_tok_s_samples)
+
+    def score_distribution(self) -> Optional[Tuple[int, float, int]]:
+        scores = [r.score for r in self.results.values()]
+        if not scores:
+            return None
+        return min(scores), float(statistics.median(scores)), max(scores)
+
+
+@dataclass
+class PairwiseComparison:
+    """Pairwise agreement statistics between two models."""
+
+    model_a: str
+    model_b: str
+    common_count: int
+    spearman_rho: Optional[float]
+    mean_abs_diff: Optional[float]
+    top_k: int
+    top_k_overlap: int
+
+
+def compute_top_k_ids(jobs: List[Job], results: Dict[str, ScoreResult], k: int = 5) -> List[str]:
+    """Return top k job IDs sorted descending by (score, embedding_score, job.id)."""
+    scored_jobs = [j for j in jobs if j.id in results]
+    scored_jobs.sort(
+        key=lambda j: (
+            results[j.id].score,
+            j.embedding_score if j.embedding_score is not None else -1.0,
+            j.id,
+        ),
+        reverse=True,
+    )
+    return [j.id for j in scored_jobs[:k]]
+
+
+def compute_pairwise_comparisons(
+    jobs: List[Job],
+    model_stats: List[ModelRunStats],
+    top_k: int = 5,
+) -> List[PairwiseComparison]:
+    """Compute pairwise Spearman correlation, MAE, and top-k overlap."""
+    comparisons: List[PairwiseComparison] = []
+    for i in range(len(model_stats)):
+        for j in range(i + 1, len(model_stats)):
+            a = model_stats[i]
+            b = model_stats[j]
+            common_ids = [job.id for job in jobs if job.id in a.results and job.id in b.results]
+            if common_ids:
+                scores_a = [float(a.results[jid].score) for jid in common_ids]
+                scores_b = [float(b.results[jid].score) for jid in common_ids]
+                rho = spearman_correlation(scores_a, scores_b)
+                mae = sum(abs(x - y) for x, y in zip(scores_a, scores_b)) / len(common_ids)
+            else:
+                rho = None
+                mae = None
+
+            k_eff = min(top_k, len(jobs))
+            top_a = set(compute_top_k_ids(jobs, a.results, k=k_eff))
+            top_b = set(compute_top_k_ids(jobs, b.results, k=k_eff))
+            overlap = len(top_a & top_b)
+
+            comparisons.append(
+                PairwiseComparison(
+                    model_a=a.model,
+                    model_b=b.model,
+                    common_count=len(common_ids),
+                    spearman_rho=rho,
+                    mean_abs_diff=mae,
+                    top_k=k_eff,
+                    top_k_overlap=overlap,
+                )
+            )
+    return comparisons
+
+
+def rank_disagreements(
+    jobs: List[Job],
+    model_stats: List[ModelRunStats],
+    limit: int = 5,
+) -> List[Tuple[Job, int]]:
+    """Return top `limit` jobs with the largest score spread across models."""
+    items: List[Tuple[Job, int]] = []
+    for job in jobs:
+        scores = [ms.results[job.id].score for ms in model_stats if job.id in ms.results]
+        if len(scores) >= 2:
+            spread = max(scores) - min(scores)
+            items.append((job, spread))
+
+    items.sort(key=lambda pair: (pair[1], pair[0].id), reverse=True)
+    return items[:limit]
+
+
+def compute_label_agreement(
+    jobs: List[Job],
+    stats: ModelRunStats,
+    labels: Dict[str, str],
+) -> Dict[str, Any]:
+    """Compute per-label average scores and how often 'good' jobs land in the top half."""
+    by_label: Dict[str, List[int]] = {lbl: [] for lbl in VALID_LABELS}
+    for job in jobs:
+        lbl = labels.get(job.id)
+        if lbl in by_label and job.id in stats.results:
+            by_label[lbl].append(stats.results[job.id].score)
+
+    avg_by_label: Dict[str, Optional[float]] = {
+        lbl: (sum(vals) / len(vals) if vals else None)
+        for lbl, vals in by_label.items()
+    }
+
+    scored_jobs = [j for j in jobs if j.id in stats.results]
+    scored_jobs.sort(
+        key=lambda j: (
+            stats.results[j.id].score,
+            j.embedding_score if j.embedding_score is not None else -1.0,
+            j.id,
+        ),
+        reverse=True,
+    )
+    top_half_count = (len(scored_jobs) + 1) // 2 if scored_jobs else 0
+    top_half_ids = {j.id for j in scored_jobs[:top_half_count]}
+
+    good_jobs_in_batch = [j.id for j in jobs if labels.get(j.id) == "good"]
+    good_in_top_half = sum(1 for jid in good_jobs_in_batch if jid in top_half_ids)
+
+    return {
+        "avg_by_label": avg_by_label,
+        "good_total": len(good_jobs_in_batch),
+        "good_in_top_half": good_in_top_half,
+        "good_top_half_rate": (
+            good_in_top_half / len(good_jobs_in_batch) if good_jobs_in_batch else None
+        ),
+    }
+
+
+def estimate_comparison_seconds(
+    models: List[str],
+    num_jobs: int,
+    db: Optional[Database],
+) -> Tuple[Optional[float], Dict[str, Optional[float]]]:
+    """
+    Estimate total comparison runtime using check-speed measurements if stored in SQLite.
+    Returns (total_seconds_or_none, per_model_seconds_per_job).
+    """
+    per_model: Dict[str, Optional[float]] = {}
+    for m in models:
+        rec = db.get_model_speed(m) if db else None
+        per_model[m] = rec["seconds_per_job"] if rec else None
+
+    known = [v for v in per_model.values() if v is not None]
+    if not known:
+        return None, per_model
+    avg_known = sum(known) / len(known)
+    total = sum((v if v is not None else avg_known) * num_jobs for v in per_model.values())
+    return total, per_model
+
+
+def run_model_comparison(
+    models: List[str],
+    jobs: List[Job],
+    profile: CVProfile,
+    config: AppConfig,
+    db: Optional[Database] = None,
+    *,
+    timeout_override: Optional[float] = None,
+    lifecycle: Optional[ModelLifecycleManager] = None,
+    transport: Optional[httpx.BaseTransport] = None,
+    provider_factory: Optional[Callable[[str], BaseLLMProvider]] = None,
+    clock: Callable[[], float] = time.monotonic,
+    is_tty: Optional[bool] = None,
+) -> List[ModelRunStats]:
+    """
+    Score every job with each model sequentially using ModelLifecycleManager.
+    Results use the normal SQLite score cache so interrupted runs resume cleanly.
+    """
+    mgr = lifecycle or ModelLifecycleManager(transport=transport)
+    all_stats: List[ModelRunStats] = []
+    base_score_cfg = config.llm.get_step_config("score")
+
+    try:
+        for model_name in models:
+            stats = ModelRunStats(model=model_name)
+            if provider_factory is not None:
+                provider = provider_factory(model_name)
+            else:
+                updates: Dict[str, Any] = {"model": model_name}
+                if timeout_override is not None:
+                    updates["timeout_seconds"] = float(timeout_override)
+                step_cfg = base_score_cfg.model_copy(update=updates)
+                provider = get_llm_provider(
+                    config,
+                    db,
+                    step="score",
+                    step_config=step_cfg,
+                    lifecycle=mgr,
+                    transport=transport,
+                )
+
+            with LLMProgressTracker(
+                model_name=model_name,
+                total_jobs=len(jobs),
+                description="Comparing",
+                is_tty=is_tty,
+                clock=clock,
+            ) as tracker:
+                provider.progress_tracker = tracker
+
+                for idx, job in enumerate(jobs, 1):
+                    tracker.start_job(idx)
+                    call_start = clock()
+                    try:
+                        res = provider.score(profile, job)
+                        elapsed = max(0.0, clock() - call_start)
+                        stats.results[job.id] = res
+                        stats.dropped_skills_count += res.dropped_skills_count
+
+                        metrics = getattr(provider, "last_metrics", None)
+                        if metrics is not None:
+                            stats.uncached_calls += 1
+                            stats.total_time_s += metrics.elapsed_seconds
+                            if metrics.prompt_tok_s > 0:
+                                stats.prompt_tok_s_samples.append(metrics.prompt_tok_s)
+                            if metrics.gen_tok_s > 0:
+                                stats.gen_tok_s_samples.append(metrics.gen_tok_s)
+                        else:
+                            stats.cached_hits += 1
+                            stats.total_time_s += elapsed
+                    except Exception as exc:
+                        elapsed = max(0.0, clock() - call_start)
+                        stats.total_time_s += elapsed
+                        stats.failed_count += 1
+                        logger.error(
+                            "Compare scoring failed for model=%s job=%s (%s): %s",
+                            model_name,
+                            job.id,
+                            type(exc).__name__,
+                            exc,
+                        )
+                    finally:
+                        tracker.finish_job()
+
+            all_stats.append(stats)
+    finally:
+        if config.llm.unload_after_run:
+            mgr.unload_all()
+
+    return all_stats
+
+
+def generate_compare_report(
+    jobs: List[Job],
+    model_stats: List[ModelRunStats],
+    profile: CVProfile,
+    *,
+    labels: Optional[Dict[str, str]] = None,
+    output_dir: str | Path = "output",
+    timestamp: Optional[datetime] = None,
+) -> Path:
+    """Write model comparison report to output/compare-<timestamp>.md (no descriptions)."""
+    now = timestamp or datetime.now(timezone.utc)
+    ts_str = now.strftime("%Y%m%d-%H%M%S")
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report_file = out_dir / f"compare-{ts_str}.md"
+
+    lines: List[str] = []
+    lines.append("# Model Comparison Report")
+    lines.append("")
+    lines.append(f"- **Run Date**: {now.strftime('%Y-%m-%d %H:%M:%S UTC')}")
+    lines.append(f"- **Jobs Evaluated**: {len(jobs)}")
+    lines.append(f"- **Models Compared**: {', '.join(escape_markdown(ms.model) for ms in model_stats)}")
+    lines.append(f"- **Profile Hash**: `{profile.get_hash()}`")
+    lines.append("")
+    lines.append(
+        "> **Note:** Agreement between models does not prove correctness; "
+        "labels (`--labels`) are the only ground truth."
+    )
+    lines.append("")
+
+    # 1. Per-model summary
+    lines.append("## Per-Model Summary")
+    lines.append("")
+    lines.append(
+        "| Model | Total Time (s) | Avg Time/Job (s) | Prompt tok/s | Gen tok/s | "
+        "Invalid/Failed | Dropped Skills | Score (Min / Median / Max) |"
+    )
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---|")
+    for ms in model_stats:
+        ptok = f"{ms.avg_prompt_tok_s:.1f}" if ms.avg_prompt_tok_s is not None else "cached"
+        gtok = f"{ms.avg_gen_tok_s:.1f}" if ms.avg_gen_tok_s is not None else "cached"
+        dist = ms.score_distribution()
+        dist_str = f"{dist[0]} / {dist[1]:.1f} / {dist[2]}" if dist is not None else "N/A"
+        lines.append(
+            f"| {escape_markdown(ms.model)} | {ms.total_time_s:.2f} | {ms.avg_time_per_job_s:.2f} | "
+            f"{ptok} | {gtok} | {ms.failed_count} | {ms.dropped_skills_count} | {dist_str} |"
+        )
+    lines.append("")
+
+    # 2. Pairwise comparisons
+    comparisons = compute_pairwise_comparisons(jobs, model_stats, top_k=5)
+    if comparisons:
+        lines.append("## Pairwise Agreement")
+        lines.append("")
+        lines.append("| Model A | Model B | Common Jobs | Spearman rho | Mean Abs Diff | Top-5 Overlap |")
+        lines.append("|---|---|---:|---:|---:|---:|")
+        for cmp in comparisons:
+            rho_str = f"{cmp.spearman_rho:.3f}" if cmp.spearman_rho is not None else "N/A"
+            mae_str = f"{cmp.mean_abs_diff:.2f}" if cmp.mean_abs_diff is not None else "N/A"
+            lines.append(
+                f"| {escape_markdown(cmp.model_a)} | {escape_markdown(cmp.model_b)} | "
+                f"{cmp.common_count} | {rho_str} | {mae_str} | {cmp.top_k_overlap}/{cmp.top_k} |"
+            )
+        lines.append("")
+
+    # 3. Labels agreement (if provided)
+    if labels:
+        lines.append("## Agreement with Human Labels")
+        lines.append("")
+        lines.append("| Model | Avg `good` | Avg `maybe` | Avg `bad` | `good` in Top Half |")
+        lines.append("|---|---:|---:|---:|---:|")
+        for ms in model_stats:
+            agr = compute_label_agreement(jobs, ms, labels)
+            avg_lbl = agr["avg_by_label"]
+            g_str = f"{avg_lbl['good']:.1f}" if avg_lbl["good"] is not None else "N/A"
+            m_str = f"{avg_lbl['maybe']:.1f}" if avg_lbl["maybe"] is not None else "N/A"
+            b_str = f"{avg_lbl['bad']:.1f}" if avg_lbl["bad"] is not None else "N/A"
+            rate = agr["good_top_half_rate"]
+            rate_str = (
+                f"{agr['good_in_top_half']}/{agr['good_total']} ({rate * 100:.0f}%)"
+                if rate is not None
+                else "N/A"
+            )
+            lines.append(
+                f"| {escape_markdown(ms.model)} | {g_str} | {m_str} | {b_str} | {rate_str} |"
+            )
+        lines.append("")
+
+    # 4. Top 5 largest disagreements (title, company, link, each model's score and reason; NO descriptions)
+    disagreements = rank_disagreements(jobs, model_stats, limit=5)
+    lines.append("## Top 5 Disagreements")
+    lines.append("")
+    if not disagreements:
+        lines.append("*No multi-model score disagreements to display.*")
+        lines.append("")
+    else:
+        for idx, (job, spread) in enumerate(disagreements, 1):
+            esc_title = escape_markdown(job.title)
+            esc_company = escape_markdown(job.company)
+            lines.append(f"### {idx}. {esc_title} - {esc_company} (spread: {spread})")
+            lines.append(f"- **Link**: [{esc_title}]({job.url})")
+            for ms in model_stats:
+                res = ms.results.get(job.id)
+                if res is not None:
+                    lines.append(
+                        f"- **{escape_markdown(ms.model)}**: {res.score}/100 — "
+                        f"{escape_markdown(res.reason)}"
+                    )
+                else:
+                    lines.append(f"- **{escape_markdown(ms.model)}**: Failed / Unscored")
+            lines.append("")
+
+    report_file.write_text("\n".join(lines), encoding="utf-8")
+    logger.info("Comparison report written to %s", report_file)
+    return report_file

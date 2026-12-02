@@ -6,22 +6,35 @@ import logging
 from pathlib import Path
 import shutil
 import sys
-from typing import List, Optional
+import time
+from typing import Any, Dict, List, Optional
 import httpx
 from rich.console import Console
-from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 import typer
 
 from src.adapters.greenhouse import GreenhouseAdapter
 from src.adapters.lever import LeverAdapter
-from src.config import AppConfig, load_config
+from src.config import AppConfig, LLMStepConfig, load_config
 from src.cv.extractor import extract_cv_text
-from src.cv.profile import extract_profile_from_cv, load_profile
+from src.cv.profile import create_blank_profile_template, extract_profile_from_cv, load_profile
 from src.db import Database
-from src.llm import get_llm_provider
-from src.llm.base import BaseLLMProvider
-from src.llm.openrouter_provider import warn_openrouter_privacy
+from src.llm import (
+    BaseLLMProvider,
+    LLMProgressTracker,
+    LLMTimeoutError,
+    ModelLifecycleManager,
+    OpenRouterConfirmationError,
+    check_ollama_models_available,
+    confirm_openrouter_usage,
+    get_llm_provider,
+)
+from src.llm.compare import (
+    estimate_comparison_seconds,
+    generate_compare_report,
+    load_labels_yaml,
+    run_model_comparison,
+)
 from src.models import CVProfile, Job
 from src.pipeline.filters import apply_filters
 from src.pipeline.ranker import EmbeddingRanker
@@ -44,6 +57,77 @@ def setup_logging(verbose: bool = False) -> None:
     )
 
 
+def fetch_filter_rank_jobs(
+    cfg: AppConfig,
+    db: Optional[Database],
+    *,
+    no_cache: bool = False,
+    funnel: Optional[FunnelStats] = None,
+    allow_db_fallback: bool = False,
+) -> List[Job]:
+    """
+    Shared fetch -> filter -> embedding rank pipeline (reused by `run` and `compare-models`).
+    """
+    has_gh = bool(cfg.ats.greenhouse.companies)
+    has_lever = bool(cfg.ats.lever.companies)
+
+    raw_jobs: List[Job] = []
+
+    if has_gh:
+        try:
+            gh_adapter = GreenhouseAdapter(db=db, use_cache=not no_cache)
+            gh_raw = gh_adapter.fetch(cfg)
+            for item in gh_raw:
+                try:
+                    norm = gh_adapter.normalize(item)
+                    raw_jobs.append(Job.model_validate(norm))
+                except Exception as err:
+                    logger.warning("Failed to normalize Greenhouse job %s: %s", item.get("id"), err)
+            console.print(
+                f"  - Greenhouse: fetched {len(gh_raw)} listings across {len(cfg.ats.greenhouse.companies)} companies"
+            )
+        except Exception as exc:
+            logger.error("Greenhouse adapter failed: %s. Skipping source...", exc)
+
+    if has_lever:
+        try:
+            lever_adapter = LeverAdapter(db=db, use_cache=not no_cache)
+            lever_raw = lever_adapter.fetch(cfg)
+            for item in lever_raw:
+                try:
+                    norm = lever_adapter.normalize(item)
+                    raw_jobs.append(Job.model_validate(norm))
+                except Exception as err:
+                    logger.warning("Failed to normalize Lever posting %s: %s", item.get("id"), err)
+            console.print(
+                f"  - Lever: fetched {len(lever_raw)} listings across {len(cfg.ats.lever.companies)} companies"
+            )
+        except Exception as exc:
+            logger.error("Lever adapter failed: %s. Skipping source...", exc)
+
+    if not raw_jobs and allow_db_fallback and db is not None:
+        cached_rows = db.get_jobs()
+        for row in cached_rows:
+            try:
+                raw_jobs.append(Job.model_validate(row))
+            except Exception:
+                continue
+        if raw_jobs:
+            console.print(f"  - Cache: loaded {len(raw_jobs)} jobs from SQLite cache")
+
+    if funnel is not None:
+        funnel.total_fetched = len(raw_jobs)
+
+    if not raw_jobs:
+        return []
+
+    filtered_jobs = apply_filters(raw_jobs, cfg.filters)
+    if funnel is not None:
+        funnel.passed_filters = len(filtered_jobs)
+
+    return filtered_jobs
+
+
 @app.command()
 def init(
     force: bool = typer.Option(
@@ -64,7 +148,6 @@ def init(
         shutil.copyfile(example, target)
         console.print(f"[green]Created config.yaml from {example.name}[/green]")
     else:
-        # Generate default config YAML
         default_cfg = AppConfig()
         import yaml
 
@@ -75,7 +158,9 @@ def init(
 
 @app.command("extract-cv")
 def extract_cv(
-    cv_path: str = typer.Argument(..., help="Path to your CV (.pdf, .txt, or .md)"),
+    cv_path: Optional[str] = typer.Argument(
+        None, help="Path to your CV (.pdf, .txt, or .md)"
+    ),
     output: Optional[str] = typer.Option(
         None, "--output", "-o", help="Custom output path for profile.json"
     ),
@@ -85,12 +170,47 @@ def extract_cv(
     show_text: bool = typer.Option(
         False, "--show-text", help="Print extracted CV text to stdout and exit."
     ),
+    template: bool = typer.Option(
+        False, "--template", help="Write a blank profile.json template without calling an LLM."
+    ),
+    timeout: Optional[float] = typer.Option(
+        None, "--timeout", help="Override LLM idle timeout in seconds for this command."
+    ),
+    yes: bool = typer.Option(
+        False, "--yes", "-y", help="Skip interactive confirmation prompts (e.g. OpenRouter)."
+    ),
     config_path: Optional[str] = typer.Option(
         None, "--config", "-c", help="Path to configuration file"
     ),
 ) -> None:
     """Extract candidate profile from CV using the configured LLM into profile.json."""
     setup_logging()
+
+    try:
+        cfg = load_config(config_path)
+    except Exception as exc:
+        console.print(f"[red]Config Error:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    out_dest = Path(output or cfg.paths.profile_path)
+
+    if template:
+        if out_dest.exists() and not force:
+            console.print(
+                f"[yellow]Warning:[/yellow] {out_dest} already exists. Use --force to overwrite."
+            )
+            raise typer.Exit(code=1)
+        create_blank_profile_template(out_dest)
+        console.print(
+            f"[green]Created blank profile template at {out_dest}[/green]\n"
+            "[dim]Edit it with your details, or see examples/profile.example.json for a filled example.[/dim]"
+        )
+        return
+
+    if not cv_path:
+        console.print("[red]Error:[/red] Provide a CV path or pass --template to create a blank profile.")
+        raise typer.Exit(code=1)
+
     path = Path(cv_path)
     if not path.exists():
         console.print(f"[red]Error:[/red] CV file not found at: {path}")
@@ -107,49 +227,60 @@ def extract_cv(
         console.print(text)
         return
 
-    try:
-        cfg = load_config(config_path)
-    except Exception as exc:
-        console.print(f"[red]Config Error:[/red] {exc}")
-        raise typer.Exit(code=1)
-
-    out_dest = Path(output or cfg.paths.profile_path)
     if out_dest.exists() and not force:
         console.print(
             f"[yellow]Warning:[/yellow] {out_dest} already exists. Use --force to overwrite."
         )
         raise typer.Exit(code=1)
 
-    if cfg.llm.backend == "openrouter":
-        warn_openrouter_privacy()
+    extract_cfg = cfg.llm.get_step_config("extract")
+    if timeout is not None:
+        extract_cfg = extract_cfg.model_copy(update={"timeout_seconds": float(timeout)})
+
+    if extract_cfg.backend == "openrouter":
+        try:
+            confirm_openrouter_usage("extract", cfg, yes=yes)
+        except OpenRouterConfirmationError as exc:
+            console.print(f"[red]Confirmation Error:[/red] {exc}")
+            raise typer.Exit(code=1)
 
     console.print(
-        f"[bold blue]Analyzing CV with {cfg.llm.backend} ({cfg.llm.ollama.model if cfg.llm.backend == 'ollama' else cfg.llm.openrouter.model})...[/bold blue]"
+        f"[bold blue]Analyzing CV with {extract_cfg.backend} ({extract_cfg.model})...[/bold blue]"
     )
 
-    provider = get_llm_provider(cfg)
+    lifecycle = ModelLifecycleManager()
+    provider = get_llm_provider(cfg, step="extract", step_config=extract_cfg, lifecycle=lifecycle)
     if not provider.check_model_available():
-        console.print(f"[red]Error:[/red] Model is not available.")
+        console.print("[red]Error:[/red] Model is not available.")
         raise typer.Exit(code=1)
 
     try:
-        profile = extract_profile_from_cv(
-            cv_file_path=path,
-            config=cfg,
-            provider=provider,
-            output_path=out_dest,
-        )
-        console.print(
-            f"[green]Successfully generated profile at {out_dest}[/green]"
-        )
+        with LLMProgressTracker(
+            model_name=provider.model_name,
+            description="Extracting profile",
+        ) as tracker:
+            provider.progress_tracker = tracker
+            profile = extract_profile_from_cv(
+                cv_file_path=path,
+                config=cfg,
+                provider=provider,
+                output_path=out_dest,
+            )
+        console.print(f"[green]Successfully generated profile at {out_dest}[/green]")
         console.print(f"Target Titles: {', '.join(profile.target_titles)}")
         console.print(f"Verified Skills ({len(profile.skills)}): {', '.join(profile.skills)}")
         console.print(
             "\n[dim]You can now review or edit profile.json before running job matches.[/dim]"
         )
+    except LLMTimeoutError as exc:
+        console.print(f"[red]Timeout Error:[/red] {exc}")
+        raise typer.Exit(code=1)
     except Exception as exc:
         console.print(f"[red]Failed to extract profile:[/red] {exc}")
         raise typer.Exit(code=1)
+    finally:
+        if cfg.llm.unload_after_run:
+            lifecycle.unload_all()
 
 
 @app.command("list-models")
@@ -160,8 +291,10 @@ def list_models(
 ) -> None:
     """List installed Ollama models and check configured model status."""
     cfg = load_config(config_path)
-    host = cfg.llm.ollama.host.rstrip("/")
-    configured = cfg.llm.ollama.model
+    score_cfg = cfg.llm.get_step_config("score")
+    extract_cfg = cfg.llm.get_step_config("extract")
+    host = score_cfg.host.rstrip("/")
+    configured = score_cfg.model
 
     try:
         with httpx.Client(timeout=4.0) as client:
@@ -190,20 +323,36 @@ def list_models(
     table.add_column("Size", style="green")
     table.add_column("Status", style="magenta")
 
+    needed_ollama = set()
+    if extract_cfg.backend == "ollama":
+        needed_ollama.add(extract_cfg.model)
+    if score_cfg.backend == "ollama":
+        needed_ollama.add(score_cfg.model)
+
     found_configured = False
     for m in models:
         name = m.get("name", "")
         size_bytes = m.get("size", 0)
         size_str = f"{size_bytes / (1024**3):.2f} GB" if size_bytes else "unknown"
 
-        is_current = (
+        is_score = (
             name == configured
             or name == f"{configured}:latest"
             or name.startswith(f"{configured}:")
         )
-        if is_current:
+        is_extract = extract_cfg.backend == "ollama" and (
+            name == extract_cfg.model
+            or name == f"{extract_cfg.model}:latest"
+            or name.startswith(f"{extract_cfg.model}:")
+        )
+        if is_score:
             found_configured = True
-            table.add_row(name, size_str, "[bold green]* Configured[/bold green]")
+            status_label = "[bold green]* Configured[/bold green]"
+            if is_extract and extract_cfg.model != configured:
+                status_label += " (extract/score)"
+            table.add_row(name, size_str, status_label)
+        elif is_extract:
+            table.add_row(name, size_str, "[bold cyan]* Configured (extract)[/bold cyan]")
         else:
             table.add_row(name, size_str, "")
 
@@ -213,6 +362,96 @@ def list_models(
             f"\n[bold yellow]Notice:[/bold yellow] Configured model '{configured}' is not installed."
         )
         console.print(f"Run: [bold]ollama pull {configured}[/bold]\n")
+
+
+@app.command("check-speed")
+def check_speed(
+    config_path: Optional[str] = typer.Option(
+        None, "--config", "-c", help="Path to configuration file"
+    ),
+    model: Optional[str] = typer.Option(
+        None, "--model", "-m", help="Ollama model name to measure (defaults to score step model)"
+    ),
+    timeout: Optional[float] = typer.Option(
+        None, "--timeout", help="Override idle timeout in seconds"
+    ),
+) -> None:
+    """Measure local model token throughput and estimate seconds per job."""
+    setup_logging()
+    try:
+        cfg = load_config(config_path)
+    except Exception as exc:
+        console.print(f"[red]Config Error:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    step_cfg = cfg.llm.get_step_config("score")
+    updates: Dict[str, Any] = {"backend": "ollama"}
+    if model is not None:
+        updates["model"] = model
+    if timeout is not None:
+        updates["timeout_seconds"] = float(timeout)
+    step_cfg = step_cfg.model_copy(update=updates)
+
+    lifecycle = ModelLifecycleManager()
+    db = Database(cfg.paths.db_path)
+    provider = get_llm_provider(cfg, db=db, step="score", step_config=step_cfg, lifecycle=lifecycle)
+    if not provider.check_model_available():
+        console.print("[red]Error:[/red] Configured model is not available.")
+        raise typer.Exit(code=1)
+
+    synthetic_prompt = (
+        'Respond strictly with JSON: {"ok": true, "summary": "Short benchmark check."}'
+    )
+    synthetic_schema = {
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}, "summary": {"type": "string"}},
+        "required": ["ok", "summary"],
+    }
+
+    try:
+        with LLMProgressTracker(
+            model_name=provider.model_name,
+            description="Measuring speed",
+        ) as tracker:
+            provider.progress_tracker = tracker
+            start = time.monotonic()
+            provider.call_json_with_retry(
+                prompt=synthetic_prompt,
+                system="Output valid JSON only.",
+                schema=synthetic_schema,
+            )
+            elapsed = max(0.01, time.monotonic() - start)
+
+        metrics = provider.last_metrics
+        prompt_tok_s = metrics.prompt_tok_s if metrics else 0.0
+        gen_tok_s = metrics.gen_tok_s if metrics else 0.0
+
+        # Estimate seconds per typical scoring job (~1800 prompt tokens, ~140 output tokens)
+        if prompt_tok_s > 0 and gen_tok_s > 0:
+            est_sec_per_job = (1800.0 / prompt_tok_s) + (140.0 / gen_tok_s)
+        else:
+            est_sec_per_job = elapsed
+
+        db.save_model_speed(
+            model=provider.model_name,
+            prompt_tok_s=prompt_tok_s,
+            gen_tok_s=gen_tok_s,
+            seconds_per_job=est_sec_per_job,
+        )
+        console.print(
+            f"[green]Measured {provider.model_name}:[/green] "
+            f"prompt={prompt_tok_s:.1f} tok/s, gen={gen_tok_s:.1f} tok/s, "
+            f"estimated ~{est_sec_per_job:.1f}s per job"
+        )
+    except LLMTimeoutError as exc:
+        console.print(f"[red]Timeout Error:[/red] {exc}")
+        raise typer.Exit(code=1)
+    except Exception as exc:
+        console.print(f"[red]Speed check failed:[/red] {exc}")
+        raise typer.Exit(code=1)
+    finally:
+        if cfg.llm.unload_after_run:
+            lifecycle.unload_all()
 
 
 REGISTERED_SOURCES = [
@@ -275,6 +514,12 @@ def run(
     model: Optional[str] = typer.Option(
         None, "--model", "-m", help="Override LLM model name"
     ),
+    timeout: Optional[float] = typer.Option(
+        None, "--timeout", help="Override LLM idle timeout in seconds for this command."
+    ),
+    yes: bool = typer.Option(
+        False, "--yes", "-y", help="Skip interactive confirmation prompts (e.g. OpenRouter)."
+    ),
 ) -> None:
     """Run full job matching pipeline: fetch -> filter -> rank -> score -> report."""
     setup_logging(verbose)
@@ -290,13 +535,23 @@ def run(
         cfg.filters.max_age_days = days
     if top is not None:
         cfg.embeddings.top_n = top
+
+    score_cfg: LLMStepConfig = cfg.llm.get_step_config("score")
+    step_updates: Dict[str, Any] = {}
     if backend is not None:
-        cfg.llm.backend = backend  # type: ignore
+        cfg.llm.backend = backend  # type: ignore[assignment]
+        step_updates["backend"] = backend
     if model is not None:
-        if cfg.llm.backend == "ollama":
+        step_updates["model"] = model
+        eff_backend = backend or score_cfg.backend
+        if eff_backend == "ollama":
             cfg.llm.ollama.model = model
         else:
             cfg.llm.openrouter.model = model
+    if timeout is not None:
+        step_updates["timeout_seconds"] = float(timeout)
+    if step_updates:
+        score_cfg = score_cfg.model_copy(update=step_updates)
 
     # 2. Preflight: Profile check
     profile_path = cfg.paths.profile_path
@@ -314,12 +569,26 @@ def run(
         console.print(f"[red]Error loading profile:[/red] {exc}")
         raise typer.Exit(code=1)
 
-    # 3. Preflight: Model availability check (if not dry run)
+    # 3. Preflight: OpenRouter safeguard + Model availability check (only score model)
     provider: Optional[BaseLLMProvider] = None
     db = None if no_cache else Database(cfg.paths.db_path)
+    lifecycle = ModelLifecycleManager()
 
     if not dry_run:
-        provider = get_llm_provider(cfg, db)
+        if score_cfg.backend == "openrouter":
+            try:
+                confirm_openrouter_usage("score", cfg, profile=profile, yes=yes)
+            except OpenRouterConfirmationError as exc:
+                console.print(f"[red]Confirmation Error:[/red] {exc}")
+                raise typer.Exit(code=1)
+
+        provider = get_llm_provider(
+            cfg,
+            db,
+            step="score",
+            step_config=score_cfg,
+            lifecycle=lifecycle,
+        )
         if not provider.check_model_available():
             console.print("[red]Preflight Check Failed:[/red] Configured LLM model is not available.")
             raise typer.Exit(code=1)
@@ -335,135 +604,255 @@ def run(
 
     funnel = FunnelStats()
 
-    # Step 1: Fetch
-    console.print("\n[bold cyan]Step 1/5: Fetching jobs from official ATS endpoints...[/bold cyan]")
-    raw_jobs: List[Job] = []
+    try:
+        # Step 1 & 2: Fetch & Hard Filters
+        console.print("\n[bold cyan]Step 1/5: Fetching jobs from official ATS endpoints...[/bold cyan]")
+        console.print("\n[bold cyan]Step 2/5: Applying hard filters and deduplication...[/bold cyan]")
+        filtered_jobs = fetch_filter_rank_jobs(cfg, db, no_cache=no_cache, funnel=funnel)
 
-    if has_gh:
+        if funnel.total_fetched == 0:
+            console.print("[yellow]No jobs fetched. Exiting.[/yellow]")
+            return
+
+        console.print(f"  - Retained [bold green]{len(filtered_jobs)}[/bold green] jobs after filtering.")
+        if not filtered_jobs:
+            console.print("[yellow]No jobs passed hard filters. Exiting.[/yellow]")
+            return
+
+        # Step 3: Embedding Ranking
+        console.print(
+            f"\n[bold cyan]Step 3/5: Semantic ranking via embeddings ({cfg.embeddings.model})...[/bold cyan]"
+        )
+        ranker = EmbeddingRanker(config=cfg.embeddings, db=db)
+        ranked_jobs = ranker.rank(filtered_jobs, profile)
+        funnel.top_ranked = len(ranked_jobs)
+        console.print(
+            f"  - Selected top [bold green]{len(ranked_jobs)}[/bold green] jobs for detailed evaluation."
+        )
+
+        if not ranked_jobs:
+            console.print("[yellow]No jobs met embedding ranking threshold. Exiting.[/yellow]")
+            return
+
+        # Step 4: LLM Scoring
+        scored_jobs: List[Job] = []
+        if dry_run:
+            console.print("\n[yellow]--dry-run enabled: Skipping LLM scoring step.[/yellow]")
+            scored_jobs = ranked_jobs
+        else:
+            assert provider is not None
+            console.print(
+                f"\n[bold cyan]Step 4/5: Scoring candidates with {provider.model_name}...[/bold cyan]"
+            )
+
+            with LLMProgressTracker(
+                model_name=provider.model_name,
+                total_jobs=len(ranked_jobs),
+                description="Evaluating jobs",
+            ) as tracker:
+                provider.progress_tracker = tracker
+
+                for idx, job in enumerate(ranked_jobs, 1):
+                    tracker.start_job(idx)
+                    try:
+                        score_res = provider.score(profile, job)
+                        updated = job.model_copy(
+                            update={"llm_score": score_res.score, "score_result": score_res}
+                        )
+                        scored_jobs.append(updated)
+                    except LLMTimeoutError as exc:
+                        logger.error(
+                            "Timeout scoring job id=%s: %s. Skipping job...",
+                            job.id,
+                            exc,
+                        )
+                        scored_jobs.append(job)
+                    except Exception as exc:
+                        logger.error(
+                            "Error scoring job id=%s (%s): %s. Skipping job...",
+                            job.id,
+                            type(exc).__name__,
+                            exc,
+                        )
+                        scored_jobs.append(job)
+                    finally:
+                        tracker.finish_job()
+
+            successfully_scored = sum(1 for j in scored_jobs if j.llm_score is not None)
+            funnel.successfully_scored = successfully_scored
+            funnel.unscored = len(scored_jobs) - successfully_scored
+
+        # Step 5: Report Generation
+        console.print("\n[bold cyan]Step 5/5: Generating Markdown report...[/bold cyan]")
+        backend_label = "Ollama" if score_cfg.backend == "ollama" else "OpenRouter"
+        model_label = f"{score_cfg.model} ({backend_label})"
+        if dry_run:
+            model_label += " [Dry Run - Embeddings Only]"
+
+        report_path = generate_markdown_report(
+            jobs=scored_jobs,
+            profile=profile,
+            model_name=model_label,
+            funnel=funnel,
+        )
+
+        # Print Funnel Summary Table
+        summary_table = Table(title="Pipeline Funnel Summary")
+        summary_table.add_column("Stage", style="cyan")
+        summary_table.add_column("Count", style="green")
+        summary_table.add_row("Total Raw Jobs Fetched", str(funnel.total_fetched))
+        summary_table.add_row("Passed Hard Filters", str(funnel.passed_filters))
+        summary_table.add_row("Top Embedding Ranked", str(funnel.top_ranked))
+        summary_table.add_row("Successfully Scored by LLM", str(funnel.successfully_scored))
+        summary_table.add_row("Unscored / Failed", str(funnel.unscored))
+        console.print(summary_table)
+
+        console.print(
+            f"\n[bold green]✓ Done![/bold green] Report saved to: [bold underline]{report_path}[/bold underline]\n"
+        )
+    finally:
+        if cfg.llm.unload_after_run:
+            lifecycle.unload_all()
+
+
+@app.command("compare-models")
+def compare_models(
+    models: str = typer.Option(
+        ..., "--models", "-m", help="Comma-separated list of models to compare (e.g. a,b,c)"
+    ),
+    jobs: int = typer.Option(
+        10, "--jobs", "-n", min=1, help="Number of top ranked jobs to evaluate (default 10)"
+    ),
+    timeout: Optional[float] = typer.Option(
+        None, "--timeout", help="Override LLM idle timeout in seconds"
+    ),
+    labels: Optional[str] = typer.Option(
+        None, "--labels", "-l", help="Optional YAML file mapping job_id -> good|maybe|bad"
+    ),
+    config_path: Optional[str] = typer.Option(
+        None, "--config", "-c", help="Path to config.yaml"
+    ),
+    no_cache: bool = typer.Option(
+        False, "--no-cache", help="Bypass HTTP/score cache when fetching jobs"
+    ),
+    yes: bool = typer.Option(
+        False, "--yes", "-y", help="Skip confirmation prompt before starting comparison"
+    ),
+    verbose: bool = typer.Option(
+        False, "--verbose", "-v", help="Enable verbose debug logging."
+    ),
+) -> None:
+    """Compare multiple LLM models on the top ranked jobs and write a comparison report."""
+    setup_logging(verbose)
+
+    model_list = [m.strip() for m in models.split(",") if m.strip()]
+    if not model_list:
+        console.print("[red]Error:[/red] Provide at least one model via --models.")
+        raise typer.Exit(code=1)
+
+    try:
+        cfg = load_config(config_path)
+    except Exception as exc:
+        console.print(f"[red]Config Error:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    parsed_labels: Optional[Dict[str, str]] = None
+    if labels:
         try:
-            gh_adapter = GreenhouseAdapter(db=db, use_cache=not no_cache)
-            gh_raw = gh_adapter.fetch(cfg)
-            for item in gh_raw:
-                try:
-                    norm = gh_adapter.normalize(item)
-                    raw_jobs.append(Job.model_validate(norm))
-                except Exception as err:
-                    logger.warning("Failed to normalize Greenhouse job %s: %s", item.get("id"), err)
-            console.print(f"  - Greenhouse: fetched {len(gh_raw)} listings across {len(cfg.ats.greenhouse.companies)} companies")
+            parsed_labels = load_labels_yaml(labels)
         except Exception as exc:
-            logger.error("Greenhouse adapter failed: %s. Skipping source...", exc)
+            console.print(f"[red]Labels Error:[/red] {exc}")
+            raise typer.Exit(code=1)
 
-    if has_lever:
+    profile_path = cfg.paths.profile_path
+    if not profile_path.exists():
+        console.print(
+            f"[red]Error:[/red] Profile file not found at '{profile_path}'.\n"
+            "Please run: [bold cyan]jobmatcher extract-cv <path-to-cv>[/bold cyan] first."
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        profile = load_profile(profile_path)
+    except Exception as exc:
+        console.print(f"[red]Error loading profile:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    score_cfg = cfg.llm.get_step_config("score")
+    if score_cfg.backend == "openrouter":
         try:
-            lever_adapter = LeverAdapter(db=db, use_cache=not no_cache)
-            lever_raw = lever_adapter.fetch(cfg)
-            for item in lever_raw:
-                try:
-                    norm = lever_adapter.normalize(item)
-                    raw_jobs.append(Job.model_validate(norm))
-                except Exception as err:
-                    logger.warning("Failed to normalize Lever posting %s: %s", item.get("id"), err)
-            console.print(f"  - Lever: fetched {len(lever_raw)} listings across {len(cfg.ats.lever.companies)} companies")
-        except Exception as exc:
-            logger.error("Lever adapter failed: %s. Skipping source...", exc)
+            confirm_openrouter_usage("score", cfg, profile=profile, yes=yes)
+        except OpenRouterConfirmationError as exc:
+            console.print(f"[red]Confirmation Error:[/red] {exc}")
+            raise typer.Exit(code=1)
+    else:
+        ok, _ = check_ollama_models_available(score_cfg.host, model_list)
+        if not ok:
+            console.print("[red]Preflight Check Failed:[/red] One or more models are missing in Ollama.")
+            raise typer.Exit(code=1)
 
-    funnel.total_fetched = len(raw_jobs)
-    if not raw_jobs:
-        console.print("[yellow]No jobs fetched. Exiting.[/yellow]")
-        return
+    db = None if no_cache else Database(cfg.paths.db_path)
 
-    # Step 2: Hard Filters
-    console.print("\n[bold cyan]Step 2/5: Applying hard filters and deduplication...[/bold cyan]")
-    filtered_jobs = apply_filters(raw_jobs, cfg.filters)
-    funnel.passed_filters = len(filtered_jobs)
-    console.print(f"  - Retained [bold green]{len(filtered_jobs)}[/bold green] jobs after filtering.")
-
+    # Fetch, filter, rank (reusing run --dry-run logic + HTTP/DB cache)
+    filtered_jobs = fetch_filter_rank_jobs(
+        cfg,
+        db,
+        no_cache=no_cache,
+        allow_db_fallback=True,
+    )
     if not filtered_jobs:
-        console.print("[yellow]No jobs passed hard filters. Exiting.[/yellow]")
+        console.print("[yellow]No jobs available after fetch/filter. Exiting.[/yellow]")
         return
 
-    # Step 3: Embedding Ranking
-    console.print(f"\n[bold cyan]Step 3/5: Semantic ranking via embeddings ({cfg.embeddings.model})...[/bold cyan]")
     ranker = EmbeddingRanker(config=cfg.embeddings, db=db)
     ranked_jobs = ranker.rank(filtered_jobs, profile)
-    funnel.top_ranked = len(ranked_jobs)
-    console.print(f"  - Selected top [bold green]{len(ranked_jobs)}[/bold green] jobs for detailed evaluation.")
-
-    if not ranked_jobs:
-        console.print("[yellow]No jobs met embedding ranking threshold. Exiting.[/yellow]")
+    target_jobs = ranked_jobs[:jobs]
+    if not target_jobs:
+        console.print("[yellow]No ranked jobs to compare. Exiting.[/yellow]")
         return
 
-    # Step 4: LLM Scoring
-    scored_jobs: List[Job] = []
-    if dry_run:
-        console.print("\n[yellow]--dry-run enabled: Skipping LLM scoring step.[/yellow]")
-        scored_jobs = ranked_jobs
+    # Print time estimate and ask confirmation unless --yes
+    est_total, per_model_est = estimate_comparison_seconds(model_list, len(target_jobs), db)
+    if est_total is not None:
+        console.print(
+            f"[cyan]Estimated time:[/cyan] ~{est_total:.0f}s for {len(target_jobs)} jobs x {len(model_list)} models"
+        )
     else:
-        assert provider is not None
-        console.print(f"\n[bold cyan]Step 4/5: Scoring candidates with {provider.model_name}...[/bold cyan]")
+        console.print(
+            f"[cyan]Comparing {len(model_list)} models on {len(target_jobs)} jobs.[/cyan] "
+            "(Run `jobmatcher check-speed` to calibrate time estimates.)"
+        )
 
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
-            TimeElapsedColumn(),
-            console=console,
-        ) as progress:
-            score_task = progress.add_task("Evaluating jobs...", total=len(ranked_jobs))
+    if not yes:
+        if not sys.stdin.isatty():
+            console.print(
+                "[red]Confirmation required:[/red] Re-run with `--yes` in non-interactive mode."
+            )
+            raise typer.Exit(code=1)
+        if not typer.confirm("Start model comparison?", default=True):
+            console.print("[yellow]Comparison cancelled.[/yellow]")
+            raise typer.Exit(code=1)
 
-            for job in ranked_jobs:
-                try:
-                    score_res = provider.score(profile, job)
-                    updated = job.model_copy(
-                        update={"llm_score": score_res.score, "score_result": score_res}
-                    )
-                    scored_jobs.append(updated)
-                except Exception as exc:
-                    logger.error(
-                        "Error scoring job %s (%s): %s. Skipping job...",
-                        job.id,
-                        job.title,
-                        exc,
-                    )
-                    # Keep unscored in the list with llm_score=None
-                    scored_jobs.append(job)
-                progress.advance(score_task)
-
-        # Count funnel metrics
-        successfully_scored = sum(1 for j in scored_jobs if j.llm_score is not None)
-        funnel.successfully_scored = successfully_scored
-        funnel.unscored = len(scored_jobs) - successfully_scored
-
-    # Step 5: Report Generation
-    console.print("\n[bold cyan]Step 5/5: Generating Markdown report...[/bold cyan]")
-    model_label = (
-        f"{cfg.llm.ollama.model} (Ollama)"
-        if cfg.llm.backend == "ollama"
-        else f"{cfg.llm.openrouter.model} (OpenRouter)"
-    )
-    if dry_run:
-        model_label += " [Dry Run - Embeddings Only]"
-
-    report_path = generate_markdown_report(
-        jobs=scored_jobs,
+    lifecycle = ModelLifecycleManager()
+    model_stats = run_model_comparison(
+        models=model_list,
+        jobs=target_jobs,
         profile=profile,
-        model_name=model_label,
-        funnel=funnel,
+        config=cfg,
+        db=db,
+        timeout_override=timeout,
+        lifecycle=lifecycle,
     )
 
-    # Print Funnel Summary Table
-    summary_table = Table(title="Pipeline Funnel Summary")
-    summary_table.add_column("Stage", style="cyan")
-    summary_table.add_column("Count", style="green")
-    summary_table.add_row("Total Raw Jobs Fetched", str(funnel.total_fetched))
-    summary_table.add_row("Passed Hard Filters", str(funnel.passed_filters))
-    summary_table.add_row("Top Embedding Ranked", str(funnel.top_ranked))
-    summary_table.add_row("Successfully Scored by LLM", str(funnel.successfully_scored))
-    summary_table.add_row("Unscored / Failed", str(funnel.unscored))
-    console.print(summary_table)
-
-    console.print(f"\n[bold green]✓ Done![/bold green] Report saved to: [bold underline]{report_path}[/bold underline]\n")
+    report_path = generate_compare_report(
+        jobs=target_jobs,
+        model_stats=model_stats,
+        profile=profile,
+        labels=parsed_labels,
+    )
+    console.print(
+        f"\n[bold green]✓ Comparison complete![/bold green] Report saved to: [bold underline]{report_path}[/bold underline]\n"
+    )
 
 
 def main() -> None:

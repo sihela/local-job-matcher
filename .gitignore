@@ -26,12 +26,14 @@ ENV/
 cache/
 .cache/
 
-# Sensitive user data, profiles & CVs
+# Sensitive user data, profiles, labels & CVs
 *.pdf
 profile*.json
 cv*.md
 cv*.txt
 resume*
+labels.yaml
+labels*.yaml
 /cv/
 /reports/
 /output/
@@ -63,6 +65,7 @@ ehthumbs.db
 !tests/fixtures/greenhouse_sample.json
 !tests/fixtures/lever_sample.json
 !config.example.yaml
+!examples/profile.example.json
 
 # Local test fixtures and real sample responses (never commit or read in tests)
 tests/fixtures/local/

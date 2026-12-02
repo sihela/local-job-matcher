@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import List
 from src.llm.base import BaseLLMProvider
 from src.models import CVProfile, Job
@@ -19,19 +20,22 @@ def score_jobs(
     Score a list of jobs against a candidate profile using the specified LLM provider.
 
     Fault-tolerant:
-    - If scoring fails for a job, logs warning and skips it; the run continues.
+    - If scoring fails for a job, logs warning/error and skips it; the run continues.
     - Caches successful scores in SQLite.
     - Sorts the final results descending by score in code (never by LLM).
+    - Logs only counts and timings (never job or profile text).
     """
     if not jobs:
         return []
 
+    start_time = time.monotonic()
     logger.info("Scoring %d ranked jobs with model '%s'", len(jobs), provider.model_name)
     scored_jobs: List[Job] = []
 
     for idx, job in enumerate(jobs, 1):
+        job_start = time.monotonic()
         try:
-            logger.info("[%d/%d] Scoring job '%s' (%s at %s)", idx, len(jobs), job.id, job.title, job.company)
+            logger.info("[%d/%d] Scoring job id=%s", idx, len(jobs), job.id)
             score_res = provider.score(profile, job)
             updated_job = job.model_copy(
                 update={
@@ -40,17 +44,28 @@ def score_jobs(
                 }
             )
             scored_jobs.append(updated_job)
+            logger.info(
+                "[%d/%d] Scored job id=%s in %.2fs",
+                idx,
+                len(jobs),
+                job.id,
+                time.monotonic() - job_start,
+            )
         except Exception as exc:
             logger.error(
-                "Failed to score job '%s' (%s): %s. Skipping job and continuing run.",
+                "Failed to score job id=%s (%s): %s. Skipping job and continuing run.",
                 job.id,
-                job.title,
+                type(exc).__name__,
                 exc,
             )
-            # Run continues without caching failed job
             continue
 
     # Sort descending by final score in code
     scored_jobs.sort(key=lambda j: j.llm_score or 0, reverse=True)
-    logger.info("Scoring completed: successfully evaluated %d out of %d jobs", len(scored_jobs), len(jobs))
+    logger.info(
+        "Scoring completed: %d/%d succeeded in %.2fs",
+        len(scored_jobs),
+        len(jobs),
+        time.monotonic() - start_time,
+    )
     return scored_jobs

@@ -1,29 +1,52 @@
-"""Ollama backend provider implementation."""
+"""Ollama backend provider implementation with streaming, timeouts, think handling, and lifecycle."""
 
 from __future__ import annotations
 
 import json
 import logging
-import sys
-from typing import Any, Dict, Optional
+import time
+from typing import Any, Callable, Dict, Optional
 import httpx
-from src.config import AppConfig
+from src.config import AppConfig, LLMStepConfig, check_ollama_context_limit
 from src.db import Database
-from src.llm.base import BaseLLMProvider
+from src.llm.base import (
+    BaseLLMProvider,
+    LLMCallMetrics,
+    LLMTimeoutError,
+    strip_think_blocks,
+)
+from src.llm.lifecycle import ModelLifecycleManager, check_ollama_models_available
 
 logger = logging.getLogger("jobmatcher.llm.ollama")
 
 
 class OllamaProvider(BaseLLMProvider):
-    """Local LLM provider using Ollama API."""
+    """Local LLM provider using Ollama streaming API."""
 
-    def __init__(self, config: AppConfig, db: Optional[Database] = None):
-        super().__init__(config, db)
-        self.host = config.llm.ollama.host.rstrip("/")
-        self._model_name = config.llm.ollama.model
-        self.num_ctx = config.llm.ollama.num_ctx
-        self.num_predict = config.llm.ollama.num_predict
-        self.temperature = config.llm.ollama.temperature
+    def __init__(
+        self,
+        config: AppConfig,
+        db: Optional[Database] = None,
+        step: str = "score",
+        step_config: Optional[LLMStepConfig] = None,
+        lifecycle: Optional[ModelLifecycleManager] = None,
+        transport: Optional[httpx.BaseTransport] = None,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        super().__init__(config, db, step=step, step_config=step_config)
+        self.host = self.step_config.host.rstrip("/")
+        self._model_name = self.step_config.model
+        self.num_ctx = self.step_config.num_ctx
+        self.num_predict = self.step_config.num_predict
+        self.temperature = self.step_config.temperature
+        self.timeout_seconds = float(self.step_config.timeout_seconds)
+        self.max_total_seconds = float(self.step_config.max_total_seconds)
+        self.thinking = bool(self.step_config.thinking)
+        self.keep_alive = self.step_config.keep_alive
+        self.transport = transport
+        self.lifecycle = lifecycle or ModelLifecycleManager(transport=transport)
+        self.clock = clock
+        self._supports_think = True
 
     @property
     def model_name(self) -> str:
@@ -35,44 +58,145 @@ class OllamaProvider(BaseLLMProvider):
 
         Prints 'ollama pull <model>' if missing and returns False.
         """
-        url = f"{self.host}/api/tags"
+        ok, _ = check_ollama_models_available(
+            self.host,
+            [self.model_name],
+            transport=self.transport,
+        )
+        if ok:
+            logger.info("Ollama model '%s' is verified and ready.", self.model_name)
+        return ok
+
+    def _stream_generate_once(
+        self,
+        url: str,
+        payload: Dict[str, Any],
+        include_think: bool,
+    ) -> tuple[Optional[Dict[str, Any]], bool]:
+        """
+        Execute a single streaming /api/generate call.
+
+        Returns (parsed_json_or_none, think_rejected).
+        Raises LLMTimeoutError on idle or total timeout.
+        """
+        req_payload = dict(payload)
+        if include_think and self._supports_think:
+            req_payload["think"] = bool(self.thinking)
+        else:
+            req_payload.pop("think", None)
+
+        timeout_cfg = httpx.Timeout(
+            connect=10.0,
+            read=self.timeout_seconds,
+            write=30.0,
+            pool=10.0,
+        )
+        client_kwargs: Dict[str, Any] = {"timeout": timeout_cfg}
+        if self.transport is not None:
+            client_kwargs["transport"] = self.transport
+
+        call_start = self.clock()
+        last_token_time = call_start
+        tokens_generated = 0
+        response_parts = []
+        final_data: Dict[str, Any] = {}
+
         try:
-            with httpx.Client(timeout=5.0) as client:
-                resp = client.get(url)
-                if resp.status_code != 200:
-                    logger.error("Failed to connect to Ollama at %s (HTTP %d)", self.host, resp.status_code)
-                    return False
+            with httpx.Client(**client_kwargs) as client:
+                with client.stream("POST", url, json=req_payload) as resp:
+                    if resp.status_code in (400, 422) and "think" in req_payload:
+                        return None, True
+                    resp.raise_for_status()
 
-                data = resp.json()
-                models = [m.get("name", "") for m in data.get("models", [])]
-                # Match name or name:latest
-                configured = self.model_name
-                configured_alt = f"{configured}:latest" if ":" not in configured else configured
+                    # Model is now loaded by this tool
+                    self.lifecycle.mark_loaded(self.host, self.model_name, self.keep_alive)
 
-                is_present = any(
-                    m == configured or m == configured_alt or m.startswith(f"{configured}:")
-                    for m in models
-                )
-                if not is_present:
-                    msg = (
-                        f"\n[ERROR] Configured Ollama model '{configured}' is not installed.\n"
-                        f"Please run the following command to pull it:\n\n"
-                        f"    ollama pull {configured}\n"
-                    )
-                    sys.stderr.write(msg)
-                    logger.error("Ollama model '%s' not installed.", configured)
-                    return False
+                    for line in resp.iter_lines():
+                        now = self.clock()
+                        if now - call_start > self.max_total_seconds:
+                            raise LLMTimeoutError(
+                                "Ollama generation exceeded total timeout",
+                                timeout_seconds=self.max_total_seconds,
+                                kind="total",
+                            )
+                        if now - last_token_time > self.timeout_seconds:
+                            raise LLMTimeoutError(
+                                "Ollama stream stalled with no new tokens",
+                                timeout_seconds=self.timeout_seconds,
+                                kind="idle",
+                            )
 
-                logger.info("Ollama model '%s' is verified and ready.", configured)
-                return True
-        except Exception as exc:
-            msg = (
-                f"\n[ERROR] Could not connect to Ollama daemon at {self.host}: {exc}\n"
-                f"Ensure Ollama is running (`ollama serve`).\n"
-            )
-            sys.stderr.write(msg)
-            logger.error("Ollama connection failed: %s", exc)
-            return False
+                        if not line:
+                            continue
+                        stripped = line.strip()
+                        if not stripped:
+                            continue
+
+                        chunk = json.loads(stripped)
+                        if chunk.get("error"):
+                            raise RuntimeError(f"Ollama API error: {chunk['error']}")
+
+                        piece = chunk.get("response", "")
+                        thinking_piece = chunk.get("thinking", "")
+
+                        if piece:
+                            response_parts.append(piece)
+
+                        if piece or thinking_piece:
+                            tokens_generated += 1
+                            last_token_time = self.clock()
+                            if self.progress_tracker is not None:
+                                self.progress_tracker.on_token(tokens_generated)
+
+                        if chunk.get("done"):
+                            final_data = chunk
+                            last_token_time = self.clock()
+        except httpx.TimeoutException as exc:
+            raise LLMTimeoutError(
+                "Ollama request timed out waiting for tokens",
+                timeout_seconds=self.timeout_seconds,
+                kind="idle",
+            ) from exc
+
+        elapsed = max(1e-6, self.clock() - call_start)
+        prompt_eval_count = int(final_data.get("prompt_eval_count", 0) or 0)
+        eval_count = int(final_data.get("eval_count", tokens_generated) or tokens_generated)
+        prompt_eval_dur_ns = float(final_data.get("prompt_eval_duration", 0) or 0)
+        eval_dur_ns = float(final_data.get("eval_duration", 0) or 0)
+
+        prompt_tok_s = (
+            prompt_eval_count / (prompt_eval_dur_ns / 1e9)
+            if prompt_eval_dur_ns > 0
+            else (prompt_eval_count / elapsed if prompt_eval_count > 0 else 0.0)
+        )
+        gen_tok_s = (
+            eval_count / (eval_dur_ns / 1e9)
+            if eval_dur_ns > 0
+            else (eval_count / elapsed if eval_count > 0 else 0.0)
+        )
+
+        self.last_metrics = LLMCallMetrics(
+            prompt_tokens=prompt_eval_count,
+            gen_tokens=eval_count,
+            prompt_tok_s=prompt_tok_s,
+            gen_tok_s=gen_tok_s,
+            elapsed_seconds=elapsed,
+        )
+        logger.info(
+            "Ollama generation (%s): prompt=%d tok (%.1f tok/s), gen=%d tok (%.1f tok/s), elapsed=%.2fs",
+            self.model_name,
+            prompt_eval_count,
+            prompt_tok_s,
+            eval_count,
+            gen_tok_s,
+            elapsed,
+        )
+
+        check_ollama_context_limit(prompt_eval_count, self.num_ctx)
+
+        raw_response = "".join(response_parts)
+        cleaned = strip_think_blocks(raw_response)
+        return json.loads(cleaned), False
 
     def _call_ollama_generate(
         self,
@@ -80,13 +204,17 @@ class OllamaProvider(BaseLLMProvider):
         system: str,
         schema: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Send generation request to Ollama /api/generate endpoint."""
+        """Send streaming generation request to Ollama /api/generate endpoint."""
+        # Ensure previous different model loaded by this tool is unloaded first
+        self.lifecycle.before_model_use(self.host, self.model_name)
+
         url = f"{self.host}/api/generate"
         payload: Dict[str, Any] = {
             "model": self.model_name,
             "prompt": prompt,
             "system": system,
-            "stream": False,
+            "stream": True,
+            "keep_alive": self.keep_alive,
             "options": {
                 "temperature": 0.0,
                 "num_ctx": self.num_ctx,
@@ -96,17 +224,19 @@ class OllamaProvider(BaseLLMProvider):
         if schema:
             payload["format"] = schema
 
-        with httpx.Client(timeout=60.0) as client:
-            resp = client.post(url, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
+        parsed, think_rejected = self._stream_generate_once(
+            url, payload, include_think=self._supports_think
+        )
+        if think_rejected:
+            logger.warning(
+                "Ollama server rejected 'think' parameter; retrying without it."
+            )
+            self._supports_think = False
+            parsed, _ = self._stream_generate_once(url, payload, include_think=False)
 
-            # Context budget check: warn if prompt_eval_count is within 10% of num_ctx
-            prompt_eval_count = data.get("prompt_eval_count", 0)
-            self.config.llm.ollama.verify_context_budget(prompt_eval_count)
-
-            raw_response = data.get("response", "")
-            return json.loads(raw_response)
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Expected dict JSON response from Ollama, got {type(parsed)}")
+        return parsed
 
     def call_json_with_retry(
         self,
@@ -114,7 +244,7 @@ class OllamaProvider(BaseLLMProvider):
         system: str,
         schema: Dict[str, Any],
     ) -> Dict[str, Any]:
-        """Execute request and retry once on JSON parsing or validation error."""
+        """Execute request and retry once on JSON parsing/validation error (never on timeout)."""
         last_err: Optional[Exception] = None
         for attempt in (1, 2):
             try:
@@ -122,13 +252,16 @@ class OllamaProvider(BaseLLMProvider):
                 if isinstance(result, dict):
                     return result
                 raise ValueError(f"Expected dict response from Ollama, got {type(result)}")
+            except LLMTimeoutError:
+                # Never retry on timeout
+                raise
             except Exception as exc:
                 last_err = exc
                 logger.warning(
-                    "Ollama call attempt %d failed: %s. %s",
+                    "Ollama call attempt %d failed (%s). %s",
                     attempt,
-                    exc,
+                    type(exc).__name__,
                     "Retrying..." if attempt == 1 else "No more retries.",
                 )
 
-        raise RuntimeError(f"Ollama generation failed after retry: {last_err}") from last_err
+        raise RuntimeError(f"Ollama generation failed after retry: {type(last_err).__name__}: {last_err}") from last_err

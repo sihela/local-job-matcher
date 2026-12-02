@@ -4,24 +4,62 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, Field
+from typing import List, Literal, Optional, Union
+from pydantic import BaseModel, Field, field_validator
+
+
+RatingLevel = Literal["low", "medium", "high"]
 
 
 class LLMSubRatings(BaseModel):
     """Sub-ratings provided by the LLM evaluation."""
-    skills_match: float = Field(default=0.0, ge=0.0, le=10.0)
-    seniority_match: float = Field(default=0.0, ge=0.0, le=10.0)
-    location_ok: bool = True
+
+    skills_match: Union[RatingLevel, float] = Field(default="low")
+    seniority_match: Union[RatingLevel, float] = Field(default="low")
+    location_ok: Union[RatingLevel, bool] = Field(default="medium")
+
+    @field_validator("skills_match", "seniority_match", mode="before")
+    @classmethod
+    def _validate_match_rating(cls, v: object) -> Union[RatingLevel, float]:
+        if isinstance(v, str):
+            norm = v.strip().lower()
+            if norm in ("low", "medium", "high"):
+                return norm  # type: ignore[return-value]
+            raise ValueError(f"Invalid rating level '{v}'; expected low, medium, or high")
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            val = float(v)
+            if 0.0 <= val <= 10.0:
+                return val
+            raise ValueError(f"Numeric rating {val} out of range [0.0, 10.0]")
+        raise ValueError(f"Unsupported rating type: {type(v)}")
+
+    @field_validator("location_ok", mode="before")
+    @classmethod
+    def _validate_location_rating(cls, v: object) -> Union[RatingLevel, bool]:
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, str):
+            norm = v.strip().lower()
+            if norm in ("low", "medium", "high"):
+                return norm  # type: ignore[return-value]
+            if norm in ("true", "yes"):
+                return True
+            if norm in ("false", "no"):
+                return False
+            raise ValueError(f"Invalid location_ok rating '{v}'; expected low, medium, or high")
+        raise ValueError(f"Unsupported location_ok type: {type(v)}")
 
 
 class ScoreResult(BaseModel):
     """Scoring result with sub-ratings and verified skills."""
+
     score: int = Field(ge=0, le=100)
     sub_ratings: LLMSubRatings = Field(default_factory=LLMSubRatings)
     matched_skills: List[str] = Field(default_factory=list)
     missing_skills: List[str] = Field(default_factory=list)
+    evidence: str = ""
     reason: str = ""
+    dropped_skills_count: int = 0
 
 
 # Alias for legacy references
@@ -48,6 +86,7 @@ class Job(BaseModel):
     llm_score: Final 0-100 score computed from LLM evaluation
     score_result: Detailed evaluation result from LLM scorer
     """
+
     id: str
     title: str
     company: str
@@ -67,6 +106,7 @@ class Job(BaseModel):
 
 class CVProfile(BaseModel):
     """Structured user profile extracted from CV or manually edited."""
+
     model_config = {"populate_by_name": True}
 
     target_titles: List[str] = Field(default_factory=list, alias="target_roles")
