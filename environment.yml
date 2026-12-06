@@ -1,0 +1,16 @@
+name: jobmatcher
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - pytest
+  - pip:
+      - httpx
+      - pydantic>=2.0
+      - pyyaml
+      - pdfplumber
+      - sentence-transformers
+      - typer
+      - rich
+      - numpy
