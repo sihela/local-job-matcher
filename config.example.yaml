@@ -34,10 +34,6 @@ filters:
     - "VP"
     - "Manager"
   exclude_in_description: false # If true, exclude keywords matched anywhere in the description
-  target_roles:               # Highlighted target job titles
-    - "Software Engineer"
-    - "Backend Engineer"
-    - "Python Developer"
 
 # Large Language Model (LLM) Configuration
 # Supports per-step overrides with inheritance from `default`.
@@ -54,11 +50,11 @@ llm:
     base_url: "https://openrouter.ai/api/v1"
     timeout_seconds: 120      # Idle timeout: fail (no retry) if no new token arrives for this many seconds
     max_total_seconds: 900    # Hard wall-clock cap per LLM call
-    num_ctx: 4096             # Context window size (explicitly set to avoid silent truncation)
+    num_ctx: 4096             # Context window size (Ollama; explicitly set to avoid silent truncation)
     num_predict: 1024         # Max output tokens per call
     max_job_chars: 6000       # Max job description characters sent to scoring (~1,500 tokens)
-    temperature: 0.1
-    thinking: false           # Disable model reasoning blocks by default; <think> blocks are also stripped
+    temperature: 0.0          # 0.0 gives repeatable results; try 0.1-0.2 only if a small model gets stuck repeating itself.
+    thinking: false           # Disable Ollama reasoning blocks by default; <think> blocks are also stripped
     keep_alive: "10m"         # Keep same Ollama model warm across consecutive jobs in a run
 
   steps:
@@ -77,6 +73,5 @@ embeddings:
 # Local Storage Paths
 paths:
   db_path: "jobmatcher.db"    # SQLite cache for HTTP responses, embeddings, and scores
-  cv_path: "cv.pdf"           # Path to your CV document (.pdf, .txt, or .md)
+  cv_path: "cv.pdf"           # Default CV path (.pdf, .txt, or .md) if extract-cv path argument is omitted
   profile_path: "profile.json"# Extracted structured profile JSON (editable by user)
-  report_path: "job_matches.md" # Default output markdown report destination

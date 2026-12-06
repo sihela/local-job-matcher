@@ -71,6 +71,39 @@ def test_cli_extract_cv_show_text(tmp_path: Path):
     assert "John Doe" in result.output
 
 
+def test_cli_extract_cv_uses_configured_cv_path_fallback(tmp_path: Path):
+    cv_file = tmp_path / "configured_cv.txt"
+    cv_file.write_text(
+        "Example Candidate\nBackend Engineer with Python and SQL.\n" + ("B" * 200),
+        encoding="utf-8",
+    )
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        f"""
+paths:
+  cv_path: "{cv_file}"
+""",
+        encoding="utf-8",
+    )
+
+    result = runner.invoke(app, ["extract-cv", "--config", str(cfg_file), "--show-text"])
+    assert result.exit_code == 0
+    assert "Example Candidate" in result.output
+
+    # Missing configured cv_path fails cleanly with clear message
+    cfg_missing = tmp_path / "missing_cv_config.yaml"
+    cfg_missing.write_text(
+        f"""
+paths:
+  cv_path: "{tmp_path / 'does_not_exist.pdf'}"
+""",
+        encoding="utf-8",
+    )
+    res_missing = runner.invoke(app, ["extract-cv", "--config", str(cfg_missing)])
+    assert res_missing.exit_code != 0
+    assert "paths.cv_path" in res_missing.output
+
+
 def test_cli_extract_cv_no_overwrite(tmp_path: Path):
     cv_file = tmp_path / "my_cv.txt"
     cv_file.write_text("Alice Smith\n" + ("Skills and experience..." * 20), encoding="utf-8")

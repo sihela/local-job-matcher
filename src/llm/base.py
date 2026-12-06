@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import abc
 from dataclasses import dataclass
+import hashlib
+import json
 import logging
 import re
 from typing import Any, Dict, List, Optional
@@ -32,6 +34,25 @@ _ENUM_TO_NUMERIC: Dict[str, float] = {
     "medium": 6.0,
     "high": 10.0,
 }
+
+
+def compute_settings_hash(step_config: LLMStepConfig) -> str:
+    """
+    Compute a deterministic hash of LLM generation settings that affect output:
+    temperature, num_ctx, num_predict, max_job_chars, thinking.
+    Excludes operational keys like timeouts, keep_alive, and host.
+    """
+    payload = json.dumps(
+        {
+            "temperature": float(step_config.temperature),
+            "num_ctx": int(step_config.num_ctx),
+            "num_predict": int(step_config.num_predict),
+            "max_job_chars": int(step_config.max_job_chars),
+            "thinking": bool(step_config.thinking),
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 class LLMTimeoutError(TimeoutError):
@@ -202,6 +223,7 @@ class BaseLLMProvider(abc.ABC):
         self.step_config = step_config or config.llm.get_step_config(step)
         self.evidence_first = bool(getattr(config.llm, "evidence_first", False))
         self.prompt_version = compute_prompt_version(evidence_first=self.evidence_first)
+        self.settings_hash = compute_settings_hash(self.step_config)
         self.last_metrics: Optional[LLMCallMetrics] = None
         self.progress_tracker: Optional[LLMProgressTracker] = None
 
@@ -245,6 +267,7 @@ class BaseLLMProvider(abc.ABC):
                 profile_hash=profile_hash,
                 model=self.model_name,
                 prompt_version=self.prompt_version,
+                settings_hash=self.settings_hash,
             )
             if cached:
                 logger.debug("Cache hit for job %s score", job.id)
@@ -324,6 +347,7 @@ class BaseLLMProvider(abc.ABC):
                 profile_hash=profile_hash,
                 model=self.model_name,
                 prompt_version=self.prompt_version,
+                settings_hash=self.settings_hash,
                 score=result.score,
                 matched_skills=result.matched_skills,
                 missing_skills=result.missing_skills,

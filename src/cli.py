@@ -207,13 +207,15 @@ def extract_cv(
         )
         return
 
-    if not cv_path:
-        console.print("[red]Error:[/red] Provide a CV path or pass --template to create a blank profile.")
-        raise typer.Exit(code=1)
-
-    path = Path(cv_path)
+    path = Path(cv_path) if cv_path else cfg.paths.cv_path
     if not path.exists():
-        console.print(f"[red]Error:[/red] CV file not found at: {path}")
+        if cv_path:
+            console.print(f"[red]Error:[/red] CV file not found at: {path}")
+        else:
+            console.print(
+                f"[red]Error:[/red] CV file not found at configured paths.cv_path ('{path}'). "
+                "Provide a CV path argument or pass --template to create a blank profile."
+            )
         raise typer.Exit(code=1)
 
     try:

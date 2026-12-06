@@ -12,6 +12,7 @@ from src.llm.base import (
     BaseLLMProvider,
     build_scoring_prompt,
     compute_final_score,
+    compute_settings_hash,
     prepare_untrusted_job_text,
 )
 from src.llm.ollama_provider import OllamaProvider
@@ -192,6 +193,70 @@ def test_prompt_version_changes_and_invalidates_cache(temp_db: Database, monkeyp
     p2 = DummyProvider(cfg2, temp_db, payload)
     p2.score(profile, job)
     assert p2.call_count == 1  # cache miss because prompt_version changed!
+
+
+def test_settings_hash_invalidation_and_operational_fields_hit_cache(temp_db: Database):
+    profile = CVProfile(target_titles=["Backend Engineer"], skills=["Python"], summary="Dev")
+    job = Job(
+        id="j-settings-hash",
+        title="Backend Engineer",
+        company="Example Corp",
+        description="Python backend role",
+        url="https://example.com/settings",
+        source="greenhouse",
+    )
+    payload = {
+        "skills_match": "high",
+        "seniority_match": "high",
+        "location_ok": "high",
+        "evidence": "Python matches.",
+        "matched_skills": ["Python"],
+        "missing_skills": [],
+        "reason": "Good fit.",
+    }
+
+    base_cfg = AppConfig()
+    base_hash = compute_settings_hash(base_cfg.llm.get_step_config("score"))
+
+    # Operational keys must NOT change settings_hash and MUST hit cache
+    for op_updates in [
+        {"timeout_seconds": 300.0},
+        {"max_total_seconds": 1800.0},
+        {"keep_alive": "30m"},
+        {"host": "http://127.0.0.1:11435"},
+    ]:
+        op_cfg = AppConfig.model_validate({"llm": {"default": op_updates}})
+        assert compute_settings_hash(op_cfg.llm.get_step_config("score")) == base_hash
+
+    p_base = DummyProvider(base_cfg, temp_db, payload)
+    p_base.score(profile, job)
+    assert p_base.call_count == 1
+
+    # Changing timeout_seconds and keep_alive still hits cache
+    cfg_op_changed = AppConfig.model_validate(
+        {"llm": {"default": {"timeout_seconds": 45.0, "keep_alive": "0"}}}
+    )
+    p_op = DummyProvider(cfg_op_changed, temp_db, payload)
+    p_op.score(profile, job)
+    assert p_op.call_count == 0  # cache hit!
+
+    # Changing any of temperature, num_ctx, num_predict, max_job_chars, thinking MUST miss cache
+    seen_hashes = {base_hash}
+    for gen_updates in [
+        {"temperature": 0.2},
+        {"num_ctx": 8192},
+        {"num_predict": 512},
+        {"max_job_chars": 4000},
+        {"thinking": True},
+    ]:
+        mod_cfg = AppConfig.model_validate({"llm": {"default": gen_updates}})
+        mod_hash = compute_settings_hash(mod_cfg.llm.get_step_config("score"))
+        assert mod_hash not in seen_hashes
+        seen_hashes.add(mod_hash)
+
+        p_mod = DummyProvider(mod_cfg, temp_db, payload)
+        p_mod.score(profile, job)
+        assert p_mod.call_count == 1  # cache miss!
 
 
 def test_llm_score_and_caching(temp_db: Database):

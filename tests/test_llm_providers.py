@@ -31,6 +31,59 @@ def _ndjson_stream(chunks: List[Dict[str, Any]]) -> bytes:
     return ("\n".join(json.dumps(c) for c in chunks) + "\n").encode("utf-8")
 
 
+def test_ollama_payload_sends_configured_temperature():
+    seen_payloads: List[Dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        return httpx.Response(
+            200,
+            content=_ndjson_stream(
+                [
+                    {"response": '{"ok": true}', "done": False},
+                    {
+                        "response": "",
+                        "done": True,
+                        "prompt_eval_count": 10,
+                        "prompt_eval_duration": 100_000_000,
+                        "eval_count": 5,
+                        "eval_duration": 100_000_000,
+                    },
+                ]
+            ),
+        )
+
+    transport = httpx.MockTransport(handler)
+
+    # 1. Default temperature must be 0.0
+    cfg_default = AppConfig()
+    p_default = OllamaProvider(cfg_default, transport=transport)
+    p_default.call_json_with_retry("p1", "sys", {"type": "object"})
+    assert seen_payloads[-1]["options"]["temperature"] == 0.0
+
+    # 2. Step-level inheritance & override
+    cfg_steps = AppConfig.model_validate(
+        {
+            "llm": {
+                "default": {"backend": "ollama", "model": "qwen2.5:3b", "temperature": 0.15},
+                "steps": {
+                    "extract": {},  # inherits 0.15
+                    "score": {"temperature": 0.35},
+                },
+            }
+        }
+    )
+    p_extract = OllamaProvider(cfg_steps, step="extract", transport=transport)
+    p_score = OllamaProvider(cfg_steps, step="score", transport=transport)
+
+    p_extract.call_json_with_retry("p2", "sys", {"type": "object"})
+    assert seen_payloads[-1]["options"]["temperature"] == 0.15
+
+    p_score.call_json_with_retry("p3", "sys", {"type": "object"})
+    assert seen_payloads[-1]["options"]["temperature"] == 0.35
+
+
 def test_model_lifecycle_single_model_no_unload_and_switch_unloads():
     recorded_calls: List[Dict[str, Any]] = []
 

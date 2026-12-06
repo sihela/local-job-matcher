@@ -178,6 +178,7 @@ llm:
     host: http://localhost:11434
     timeout_seconds: 120
     max_total_seconds: 900
+    temperature: 0.0          # 0.0 gives repeatable results; try 0.1-0.2 only if a small model gets stuck repeating itself.
     thinking: false
     keep_alive: 10m
   steps:
@@ -199,7 +200,7 @@ To compare models on your own jobs and measure speed/agreement:
 jobmatcher check-speed --model qwen2.5:3b
 jobmatcher compare-models --models qwen2.5:1.5b,qwen2.5:3b --jobs 10 --labels labels.yaml
 ```
-Comparison reports are written to `output/compare-<timestamp>.md`. Use [docs/MODELS.md](docs/MODELS.md) to record your own measurements.
+Comparison reports are written to `output/compare-<timestamp>.md`.
 
 ---
 

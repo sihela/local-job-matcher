@@ -3,14 +3,29 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Union
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 import yaml
 
 logger = logging.getLogger("jobmatcher.config")
+
+
+def _validate_temperature_range(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("temperature must be a number between 0.0 and 2.0")
+    try:
+        val = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("temperature must be a number between 0.0 and 2.0") from exc
+    if not math.isfinite(val) or val < 0.0 or val > 2.0:
+        raise ValueError(f"temperature must be between 0.0 and 2.0 (got {val})")
+    return val
 
 
 def check_ollama_context_limit(
@@ -54,7 +69,6 @@ class FilterConfig(BaseModel):
     remote_only: bool = Field(default=False)
     allowed_locations: List[str] = Field(default_factory=list)
     excluded_keywords: List[str] = Field(default_factory=list)
-    target_roles: List[str] = Field(default_factory=list)
     pass_unknown_remote: bool = Field(default=True)
     pass_unknown_location: bool = Field(default=True)
     exclude_in_description: bool = Field(default=False)
@@ -66,14 +80,20 @@ class OllamaConfig(BaseModel):
     # Always set num_ctx and num_predict explicitly (defaults truncate silently)
     num_ctx: int = Field(default=4096, ge=512)
     num_predict: int = Field(default=1024, ge=64)
-    temperature: float = Field(default=0.1, ge=0.0, le=1.0)
+    temperature: float = Field(default=0.0)
+
+    @field_validator("temperature", mode="before")
+    @classmethod
+    def _check_temperature(cls, v: Any) -> float:
+        res = _validate_temperature_range(v)
+        assert res is not None
+        return res
 
     def verify_context_budget(self, prompt_eval_count: int) -> bool:
         return check_ollama_context_limit(prompt_eval_count, self.num_ctx)
 
 
 class OpenRouterConfig(BaseModel):
-    api_key: str = Field(default="")
     model: str = Field(default="qwen/qwen-2.5-7b-instruct")
     base_url: str = Field(default="https://openrouter.ai/api/v1")
 
@@ -90,9 +110,16 @@ class LLMStepConfig(BaseModel):
     num_ctx: int = Field(default=4096, ge=512)
     num_predict: int = Field(default=1024, ge=64)
     max_job_chars: int = Field(default=6000, ge=200)
-    temperature: float = Field(default=0.1, ge=0.0, le=1.0)
+    temperature: float = Field(default=0.0)
     thinking: bool = Field(default=False)
     keep_alive: Union[str, int] = Field(default="10m")
+
+    @field_validator("temperature", mode="before")
+    @classmethod
+    def _check_temperature(cls, v: Any) -> float:
+        res = _validate_temperature_range(v)
+        assert res is not None
+        return res
 
     def verify_context_budget(self, prompt_eval_count: int) -> bool:
         return check_ollama_context_limit(prompt_eval_count, self.num_ctx)
@@ -110,9 +137,14 @@ class LLMStepOverride(BaseModel):
     num_ctx: Optional[int] = Field(default=None, ge=512)
     num_predict: Optional[int] = Field(default=None, ge=64)
     max_job_chars: Optional[int] = Field(default=None, ge=200)
-    temperature: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    temperature: Optional[float] = None
     thinking: Optional[bool] = None
     keep_alive: Optional[Union[str, int]] = None
+
+    @field_validator("temperature", mode="before")
+    @classmethod
+    def _check_temperature(cls, v: Any) -> Optional[float]:
+        return _validate_temperature_range(v)
 
 
 class LLMStepsConfig(BaseModel):
@@ -307,7 +339,6 @@ class PathsConfig(BaseModel):
     db_path: Path = Field(default=Path("jobmatcher.db"))
     cv_path: Path = Field(default=Path("cv.pdf"))
     profile_path: Path = Field(default=Path("profile.json"))
-    report_path: Path = Field(default=Path("job_matches.md"))
 
 
 class AppConfig(BaseModel):

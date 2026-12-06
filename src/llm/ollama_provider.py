@@ -38,7 +38,7 @@ class OllamaProvider(BaseLLMProvider):
         self._model_name = self.step_config.model
         self.num_ctx = self.step_config.num_ctx
         self.num_predict = self.step_config.num_predict
-        self.temperature = self.step_config.temperature
+        self.temperature = float(self.step_config.temperature)
         self.timeout_seconds = float(self.step_config.timeout_seconds)
         self.max_total_seconds = float(self.step_config.max_total_seconds)
         self.thinking = bool(self.step_config.thinking)
@@ -216,7 +216,7 @@ class OllamaProvider(BaseLLMProvider):
             "stream": True,
             "keep_alive": self.keep_alive,
             "options": {
-                "temperature": 0.0,
+                "temperature": self.temperature,
                 "num_ctx": self.num_ctx,
                 "num_predict": self.num_predict,
             },

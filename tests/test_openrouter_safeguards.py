@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import List
+from typing import Any, Dict, List
 import httpx
 import pytest
 
@@ -138,3 +138,57 @@ def test_openrouter_key_from_env_only_and_never_logged(monkeypatch, caplog):
     assert seen_auth == [f"Bearer {secret_key}"]
     assert secret_key not in caplog.text
     assert "SECRET_PROMPT_BODY" not in caplog.text
+
+
+def test_openrouter_payload_sends_configured_temperature_and_max_tokens(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-key")
+    seen_payloads: List[Dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": json.dumps({"ok": True})}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+
+    # 1. Default temperature (0.0) and default num_predict (1024)
+    cfg_default = AppConfig.model_validate(
+        {"llm": {"default": {"backend": "openrouter", "model": "org/synthetic-default"}}}
+    )
+    p_default = OpenRouterProvider(cfg_default, transport=transport)
+    p_default.call_json_with_retry("p1", "sys", {"type": "object"})
+    assert seen_payloads[-1]["temperature"] == 0.0
+    assert seen_payloads[-1]["max_tokens"] == 1024
+
+    # 2. Step-level override vs inherited default
+    cfg_steps = AppConfig.model_validate(
+        {
+            "llm": {
+                "default": {
+                    "backend": "openrouter",
+                    "model": "org/synthetic-model",
+                    "temperature": 0.25,
+                    "num_predict": 512,
+                },
+                "steps": {
+                    "extract": {},  # inherits 0.25
+                    "score": {"temperature": 0.7, "num_predict": 256},
+                },
+            }
+        }
+    )
+    p_extract = OpenRouterProvider(cfg_steps, step="extract", transport=transport)
+    p_score = OpenRouterProvider(cfg_steps, step="score", transport=transport)
+
+    p_extract.call_json_with_retry("p2", "sys", {"type": "object"})
+    assert seen_payloads[-1]["temperature"] == 0.25
+    assert seen_payloads[-1]["max_tokens"] == 512
+
+    p_score.call_json_with_retry("p3", "sys", {"type": "object"})
+    assert seen_payloads[-1]["temperature"] == 0.7
+    assert seen_payloads[-1]["max_tokens"] == 256

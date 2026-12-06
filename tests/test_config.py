@@ -2,9 +2,12 @@
 
 import logging
 from pathlib import Path
+from pydantic import ValidationError
 import pytest
 from src.config import (
     AppConfig,
+    LLMStepConfig,
+    OllamaConfig,
     check_ollama_context_limit,
     load_config,
 )
@@ -38,8 +41,12 @@ def test_load_config_example():
     assert cfg.llm.ollama.model == "qwen2.5:3b"
     assert cfg.llm.ollama.num_ctx == 4096
     assert cfg.llm.ollama.num_predict == 1024
+    assert cfg.llm.ollama.temperature == 0.0
+    assert cfg.llm.default.temperature == 0.0
     assert cfg.llm.get_step_config("extract").model == "qwen2.5:1.5b"
+    assert cfg.llm.get_step_config("extract").temperature == 0.0
     assert cfg.llm.get_step_config("score").model == "qwen2.5:3b"
+    assert cfg.llm.get_step_config("score").temperature == 0.0
     assert cfg.filters.max_age_days == 14
     assert "gitlab" in cfg.ats.greenhouse.companies
     assert "netlify" in cfg.ats.lever.companies
@@ -61,6 +68,7 @@ llm:
     num_ctx: 8192
     num_predict: 512
     max_job_chars: 5000
+    temperature: 0.15
     thinking: false
     keep_alive: 15m
   steps:
@@ -71,6 +79,7 @@ llm:
       backend: openrouter
       model: custom/cloud-model
       max_job_chars: 7000
+      temperature: 0.4
 """,
         encoding="utf-8",
     )
@@ -87,6 +96,7 @@ llm:
     assert ext.num_ctx == 8192
     assert ext.num_predict == 512
     assert ext.max_job_chars == 5000
+    assert ext.temperature == 0.15
     assert ext.thinking is False
     assert ext.keep_alive == "15m"
 
@@ -94,9 +104,41 @@ llm:
     assert scr.backend == "openrouter"
     assert scr.model == "custom/cloud-model"
     assert scr.max_job_chars == 7000
+    assert scr.temperature == 0.4
     # Inherited from default
     assert scr.timeout_seconds == 150
     assert scr.max_total_seconds == 800
+
+
+def test_temperature_defaults_and_range_validation():
+    # Defaults must be 0.0
+    assert OllamaConfig().temperature == 0.0
+    assert LLMStepConfig().temperature == 0.0
+    default_app = AppConfig()
+    assert default_app.llm.default.temperature == 0.0
+    assert default_app.llm.get_step_config("extract").temperature == 0.0
+    assert default_app.llm.get_step_config("score").temperature == 0.0
+
+    # Valid boundaries 0.0 and 2.0
+    cfg_bounds = AppConfig.model_validate(
+        {
+            "llm": {
+                "default": {"temperature": 0.0},
+                "steps": {"score": {"temperature": 2.0}},
+            }
+        }
+    )
+    assert cfg_bounds.llm.get_step_config("extract").temperature == 0.0
+    assert cfg_bounds.llm.get_step_config("score").temperature == 2.0
+
+    # Out-of-range values fail with clear error messages
+    for bad_val in (-0.1, 2.1, True):
+        with pytest.raises(ValidationError, match="between 0.0 and 2.0"):
+            AppConfig.model_validate({"llm": {"default": {"temperature": bad_val}}})
+        with pytest.raises(ValidationError, match="between 0.0 and 2.0"):
+            AppConfig.model_validate({"llm": {"steps": {"score": {"temperature": bad_val}}}})
+        with pytest.raises(ValidationError, match="between 0.0 and 2.0"):
+            AppConfig.model_validate({"llm": {"ollama": {"temperature": bad_val}}})
 
 
 def test_flat_legacy_config_backward_compatibility(tmp_path: Path):

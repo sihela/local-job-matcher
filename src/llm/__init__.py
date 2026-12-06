@@ -4,7 +4,14 @@ from typing import Optional
 import httpx
 from src.config import AppConfig, LLMStepConfig
 from src.db import Database
-from src.llm.base import BaseLLMProvider, LLMCallMetrics, LLMTimeoutError, ScoreResult, strip_think_blocks
+from src.llm.base import (
+    BaseLLMProvider,
+    LLMCallMetrics,
+    LLMTimeoutError,
+    ScoreResult,
+    compute_settings_hash,
+    strip_think_blocks,
+)
 from src.llm.lifecycle import ModelLifecycleManager, check_ollama_models_available
 from src.llm.ollama_provider import OllamaProvider
 from src.llm.openrouter_provider import (
@@ -64,6 +71,7 @@ __all__ = [
     "OllamaProvider",
     "OpenRouterProvider",
     "check_ollama_models_available",
+    "compute_settings_hash",
     "confirm_openrouter_usage",
     "get_llm_provider",
     "scan_profile_for_pii",

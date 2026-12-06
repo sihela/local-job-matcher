@@ -173,6 +173,8 @@ class OpenRouterProvider(BaseLLMProvider):
         self.api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
         self.base_url = self.step_config.base_url.rstrip("/")
         self._model_name = self.step_config.model
+        self.temperature = float(self.step_config.temperature)
+        self.num_predict = int(self.step_config.num_predict)
         self.timeout_seconds = float(self.step_config.timeout_seconds)
         self.max_total_seconds = float(self.step_config.max_total_seconds)
         self.transport = transport
@@ -222,7 +224,8 @@ class OpenRouterProvider(BaseLLMProvider):
         payload: Dict[str, Any] = {
             "model": self.model_name,
             "messages": messages,
-            "temperature": 0.0,
+            "temperature": self.temperature,
+            "max_tokens": self.num_predict,
             "response_format": {"type": "json_object"},
         }
 

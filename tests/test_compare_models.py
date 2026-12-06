@@ -252,6 +252,40 @@ def test_compare_models_resumes_from_cache_and_lifecycle(tmp_path: Path):
     assert len(gen_calls_2) == 2
     assert all(r["model"] == "m3" for r in gen_calls_2)
 
+    # Changing operational timeout/keep_alive still hits cache for m1
+    recorded_requests.clear()
+    cfg_op = AppConfig.model_validate(
+        {"llm": {"default": {"timeout_seconds": 300.0, "keep_alive": "20m"}}}
+    )
+    stats_op = run_model_comparison(
+        models=["m1"],
+        jobs=jobs,
+        profile=profile,
+        config=cfg_op,
+        db=db,
+        transport=transport,
+        is_tty=False,
+    )
+    assert stats_op[0].cached_hits == 2
+    assert [r for r in recorded_requests if "prompt" in r] == []
+
+    # Changing temperature (or other settings_hash field) MUST miss cache for m1
+    recorded_requests.clear()
+    cfg_temp = AppConfig.model_validate({"llm": {"steps": {"score": {"temperature": 0.3}}}})
+    stats_temp = run_model_comparison(
+        models=["m1"],
+        jobs=jobs,
+        profile=profile,
+        config=cfg_temp,
+        db=db,
+        transport=transport,
+        is_tty=False,
+    )
+    assert stats_temp[0].uncached_calls == 2
+    gen_calls_temp = [r for r in recorded_requests if "prompt" in r]
+    assert len(gen_calls_temp) == 2
+    assert all(r["options"]["temperature"] == 0.3 for r in gen_calls_temp)
+
 
 def test_cli_compare_models_startup_check_and_estimate(tmp_path: Path):
     profile_path = tmp_path / "profile.json"

@@ -12,6 +12,8 @@ import numpy as np
 
 logger = logging.getLogger("jobmatcher.db")
 
+LEGACY_SETTINGS_HASH = "__legacy_no_settings__"
+
 
 class Database:
     """Manages SQLite cache for HTTP requests, raw jobs, embeddings, and LLM scores."""
@@ -80,15 +82,15 @@ class Database:
             )
 
             # 4. LLM Scores Cache
-            # Keyed by (source, job_id, profile_hash, model, prompt_version)
-            conn.execute(
-                """
+            # Keyed by (source, job_id, profile_hash, model, prompt_version, settings_hash)
+            llm_scores_ddl = """
                 CREATE TABLE IF NOT EXISTS llm_scores (
                     source TEXT NOT NULL,
                     job_id TEXT NOT NULL,
                     profile_hash TEXT NOT NULL,
                     model TEXT NOT NULL,
                     prompt_version TEXT NOT NULL,
+                    settings_hash TEXT NOT NULL DEFAULT '',
                     score INTEGER NOT NULL,
                     sub_ratings TEXT,              -- JSON string
                     matched_skills TEXT NOT NULL,   -- JSON string list
@@ -97,23 +99,47 @@ class Database:
                     evidence TEXT NOT NULL DEFAULT '',
                     dropped_skills_count INTEGER NOT NULL DEFAULT 0,
                     scored_at TEXT NOT NULL,
-                    PRIMARY KEY (source, job_id, profile_hash, model, prompt_version)
+                    PRIMARY KEY (source, job_id, profile_hash, model, prompt_version, settings_hash)
                 );
-                """
-            )
-            # Safe schema migration for existing DBs
-            existing_cols = {
-                row["name"]
-                for row in conn.execute("PRAGMA table_info(llm_scores);").fetchall()
-            }
-            if "evidence" not in existing_cols:
-                conn.execute(
-                    "ALTER TABLE llm_scores ADD COLUMN evidence TEXT NOT NULL DEFAULT '';"
-                )
-            if "dropped_skills_count" not in existing_cols:
-                conn.execute(
-                    "ALTER TABLE llm_scores ADD COLUMN dropped_skills_count INTEGER NOT NULL DEFAULT 0;"
-                )
+            """
+            existing_table = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='llm_scores';"
+            ).fetchone()
+
+            if not existing_table:
+                conn.execute(llm_scores_ddl)
+            else:
+                existing_cols = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(llm_scores);").fetchall()
+                }
+                if "settings_hash" not in existing_cols:
+                    # Migrate old-format table without deleting DB; tag old rows so lookups ignore them
+                    logger.info("Migrating llm_scores table to include settings_hash in primary key.")
+                    conn.execute("ALTER TABLE llm_scores RENAME TO llm_scores_legacy;")
+                    conn.execute(llm_scores_ddl)
+                    ev_expr = "COALESCE(evidence, '')" if "evidence" in existing_cols else "''"
+                    drop_expr = (
+                        "COALESCE(dropped_skills_count, 0)"
+                        if "dropped_skills_count" in existing_cols
+                        else "0"
+                    )
+                    conn.execute(
+                        f"""
+                        INSERT INTO llm_scores (
+                            source, job_id, profile_hash, model, prompt_version, settings_hash,
+                            score, sub_ratings, matched_skills, missing_skills, reason,
+                            evidence, dropped_skills_count, scored_at
+                        )
+                        SELECT
+                            source, job_id, profile_hash, model, prompt_version, ?,
+                            score, sub_ratings, matched_skills, missing_skills, reason,
+                            {ev_expr}, {drop_expr}, scored_at
+                        FROM llm_scores_legacy;
+                        """,
+                        (LEGACY_SETTINGS_HASH,),
+                    )
+                    conn.execute("DROP TABLE llm_scores_legacy;")
 
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_llm_scores_lookup ON llm_scores(source, job_id, profile_hash);"
@@ -325,17 +351,19 @@ class Database:
         profile_hash: str,
         model: str,
         prompt_version: str,
+        settings_hash: str = "",
     ) -> Optional[Dict[str, Any]]:
-        """Retrieve cached LLM score for (source, job_id, profile_hash, model, prompt_version)."""
+        """Retrieve cached LLM score for (source, job_id, profile_hash, model, prompt_version, settings_hash)."""
         with self._get_connection() as conn:
             cursor = conn.execute(
                 """
                 SELECT score, sub_ratings, matched_skills, missing_skills, reason,
                        evidence, dropped_skills_count, scored_at
                 FROM llm_scores
-                WHERE source = ? AND job_id = ? AND profile_hash = ? AND model = ? AND prompt_version = ?;
+                WHERE source = ? AND job_id = ? AND profile_hash = ?
+                  AND model = ? AND prompt_version = ? AND settings_hash = ?;
                 """,
-                (source, job_id, profile_hash, model, prompt_version),
+                (source, job_id, profile_hash, model, prompt_version, settings_hash),
             )
             row = cursor.fetchone()
             if not row:
@@ -373,6 +401,7 @@ class Database:
         sub_ratings: Optional[Dict[str, Any]] = None,
         evidence: str = "",
         dropped_skills_count: int = 0,
+        settings_hash: str = "",
     ) -> None:
         """Store or update LLM score result. Never call on failed runs."""
         now = datetime.now(timezone.utc).isoformat()
@@ -381,12 +410,12 @@ class Database:
             conn.execute(
                 """
                 INSERT INTO llm_scores (
-                    source, job_id, profile_hash, model, prompt_version,
+                    source, job_id, profile_hash, model, prompt_version, settings_hash,
                     score, sub_ratings, matched_skills, missing_skills, reason,
                     evidence, dropped_skills_count, scored_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(source, job_id, profile_hash, model, prompt_version) DO UPDATE SET
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source, job_id, profile_hash, model, prompt_version, settings_hash) DO UPDATE SET
                     score = excluded.score,
                     sub_ratings = excluded.sub_ratings,
                     matched_skills = excluded.matched_skills,
@@ -402,6 +431,7 @@ class Database:
                     profile_hash,
                     model,
                     prompt_version,
+                    settings_hash,
                     score,
                     sub_ratings_json,
                     json.dumps(matched_skills),
