@@ -78,7 +78,7 @@ class Job(BaseModel):
     description: Plain-text clean job description
     url: Direct URL to the job posting
     posted_at: ISO 8601 timestamp string or None
-    source: Originating ATS source (e.g., 'greenhouse', 'lever')
+    source: Originating job source (e.g., 'greenhouse', 'lever')
     date_kind: Type of date used ('published' or 'updated') or None
     department: Department name(s) or None
     date_unknown: True if posted_at was missing or could not be parsed

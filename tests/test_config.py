@@ -48,8 +48,60 @@ def test_load_config_example():
     assert cfg.llm.get_step_config("score").model == "qwen2.5:3b"
     assert cfg.llm.get_step_config("score").temperature == 0.0
     assert cfg.filters.max_age_days == 14
-    assert "gitlab" in cfg.ats.greenhouse.companies
-    assert "netlify" in cfg.ats.lever.companies
+    assert "gitlab" in cfg.sources.greenhouse.companies
+    assert "netlify" in cfg.sources.lever.companies
+
+
+def test_load_sources_config_and_data_companies_yaml(tmp_path: Path):
+    companies_path = Path("data/companies.yaml")
+    assert companies_path.exists(), "data/companies.yaml must exist"
+
+    companies_cfg = load_config(companies_path)
+    assert "gitlab" in companies_cfg.sources.greenhouse.companies
+    assert "netlify" in companies_cfg.sources.lever.companies
+
+    custom_cfg_path = tmp_path / "sources_config.yaml"
+    custom_cfg_path.write_text(
+        """
+sources:
+  greenhouse:
+    companies:
+      - example-gh
+  lever:
+    companies:
+      - example-lever
+""",
+        encoding="utf-8",
+    )
+    custom_cfg = load_config(custom_cfg_path)
+    assert custom_cfg.sources.greenhouse.companies == ["example-gh"]
+    assert custom_cfg.sources.lever.companies == ["example-lever"]
+
+
+def test_legacy_ats_key_fails_with_clear_migration_error(tmp_path: Path):
+    old_cfg_path = tmp_path / "old_config.yaml"
+    secret_slug = "private-company-slug-should-not-leak"
+    old_cfg_path.write_text(
+        f"""
+ats:
+  greenhouse:
+    companies:
+      - {secret_slug}
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError) as exc_info:
+        load_config(old_cfg_path)
+
+    msg = str(exc_info.value)
+    assert f"The config key `ats` was renamed to `sources`. Please rename it in {old_cfg_path}." in msg
+    assert secret_slug not in msg
+
+    with pytest.raises(ValidationError) as val_exc:
+        AppConfig.model_validate({"ats": {"greenhouse": {"companies": [secret_slug]}}})
+    assert "The config key `ats` was renamed to `sources`." in str(val_exc.value)
+    assert secret_slug not in str(val_exc.value)
 
 
 def test_per_step_config_inheritance_and_overrides(tmp_path: Path):

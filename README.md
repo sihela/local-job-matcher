@@ -98,7 +98,17 @@ cp .env.example .env
 ```bash
 jobmatcher init
 ```
-This creates `config.yaml` from [config.example.yaml](config.example.yaml). Edit it to set your target companies, filters, and per-step models. Each source's section in [docs/SOURCES.md](docs/SOURCES.md) explains how to find a company's slug (for example, the `<slug>` in `boards.greenhouse.io/<slug>`). See [data/companies.yaml](data/companies.yaml) for example company slugs; these are examples only and may stop working if a company changes its job board.
+This creates `config.yaml` from [config.example.yaml](config.example.yaml). Edit `sources:` to set your target companies, along with filters and per-step models:
+```yaml
+sources:
+  greenhouse:
+    companies:
+      - gitlab
+  lever:
+    companies:
+      - netlify
+```
+Each source's section in [docs/SOURCES.md](docs/SOURCES.md) explains how to find a company's slug (for example, the `<slug>` in `boards.greenhouse.io/<slug>`). See [data/companies.yaml](data/companies.yaml) for example company slugs; these are examples only and may stop working if a company changes its job board.
 
 ### 2. Create your profile from your CV
 
@@ -143,7 +153,7 @@ Small models sometimes miss or misread things, so this review matters. Your edit
 ### 3. Verify models and sources
 ```bash
 jobmatcher list-models     # installed Ollama models; shows configured extract/score models
-jobmatcher list-sources    # supported adapters and their TERMS status
+jobmatcher list-sources    # supported job sources and their TERMS status
 ```
 
 ### 4. Run the pipeline
@@ -252,7 +262,7 @@ mamba run -n jobmatcher env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 pytest
 ```
 The tests use a fake embedder and fake LLM transports and need no model download or network access.
 
-To add a new ATS adapter, schema, or test fixture, see [CONTRIBUTING.md](CONTRIBUTING.md).
+To add a new job source adapter, schema, or test fixture, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 

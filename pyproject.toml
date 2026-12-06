@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "jobmatcher"
 version = "0.1.0"
-description = "Local-only ATS job matching and CV ranking tool."
+description = "Local-only job matching and CV ranking tool."
 authors = [{ name = "Sihela" }]
 readme = "README.md"
 requires-python = ">=3.10"

@@ -339,7 +339,7 @@ def test_cli_timeout_override_on_extract_cv_and_run(tmp_path: Path):
     cfg_file = tmp_path / "config.yaml"
     cfg_file.write_text(
         f"""
-ats:
+sources:
   greenhouse:
     companies: ["example"]
 llm:

@@ -51,7 +51,7 @@ def test_full_pipeline_e2e(tmp_path: Path):
     out_dir.mkdir(parents=True, exist_ok=True)
 
     config_dict = {
-        "ats": {
+        "sources": {
             "greenhouse": {"companies": ["example_corp"]},
             "lever": {"companies": ["example-corp"]},
         },

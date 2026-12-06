@@ -68,8 +68,8 @@ def fetch_filter_rank_jobs(
     """
     Shared fetch -> filter -> embedding rank pipeline (reused by `run` and `compare-models`).
     """
-    has_gh = bool(cfg.ats.greenhouse.companies)
-    has_lever = bool(cfg.ats.lever.companies)
+    has_gh = bool(cfg.sources.greenhouse.companies)
+    has_lever = bool(cfg.sources.lever.companies)
 
     raw_jobs: List[Job] = []
 
@@ -84,7 +84,7 @@ def fetch_filter_rank_jobs(
                 except Exception as err:
                     logger.warning("Failed to normalize Greenhouse job %s: %s", item.get("id"), err)
             console.print(
-                f"  - Greenhouse: fetched {len(gh_raw)} listings across {len(cfg.ats.greenhouse.companies)} companies"
+                f"  - Greenhouse: fetched {len(gh_raw)} listings across {len(cfg.sources.greenhouse.companies)} companies"
             )
         except Exception as exc:
             logger.error("Greenhouse adapter failed: %s. Skipping source...", exc)
@@ -100,7 +100,7 @@ def fetch_filter_rank_jobs(
                 except Exception as err:
                     logger.warning("Failed to normalize Lever posting %s: %s", item.get("id"), err)
             console.print(
-                f"  - Lever: fetched {len(lever_raw)} listings across {len(cfg.ats.lever.companies)} companies"
+                f"  - Lever: fetched {len(lever_raw)} listings across {len(cfg.sources.lever.companies)} companies"
             )
         except Exception as exc:
             logger.error("Lever adapter failed: %s. Skipping source...", exc)
@@ -152,7 +152,7 @@ def init(
         import yaml
 
         with open(target, "w", encoding="utf-8") as f:
-            yaml.dump(default_cfg.model_dump(), f)
+            yaml.safe_dump(default_cfg.model_dump(mode="json"), f)
         console.print("[green]Created starter config.yaml[/green]")
 
 
@@ -460,14 +460,14 @@ REGISTERED_SOURCES = [
     {
         "slug": "greenhouse",
         "name": "Greenhouse",
-        "type": "ATS Job Board",
+        "type": "Job Board API",
         "terms_path": Path("src/adapters/greenhouse/TERMS.md"),
         "url": "https://developers.greenhouse.io/job-board.html",
     },
     {
         "slug": "lever",
         "name": "Lever",
-        "type": "ATS Postings API",
+        "type": "Postings API",
         "terms_path": Path("src/adapters/lever/TERMS.md"),
         "url": "https://github.com/lever/postings-api",
     },
@@ -476,8 +476,8 @@ REGISTERED_SOURCES = [
 
 @app.command("list-sources")
 def list_sources() -> None:
-    """List supported ATS adapters and their TERMS documentation status."""
-    table = Table(title="ATS & Job Source Adapters")
+    """List supported job source adapters and their TERMS documentation status."""
+    table = Table(title="Job Source Adapters")
     table.add_column("Source", style="cyan")
     table.add_column("Type", style="green")
     table.add_column("Terms Documented", style="yellow")
@@ -596,11 +596,11 @@ def run(
             raise typer.Exit(code=1)
 
     # 4. Preflight: Source configuration
-    has_gh = bool(cfg.ats.greenhouse.companies)
-    has_lever = bool(cfg.ats.lever.companies)
+    has_gh = bool(cfg.sources.greenhouse.companies)
+    has_lever = bool(cfg.sources.lever.companies)
     if not has_gh and not has_lever:
         console.print(
-            "[red]Error:[/red] No ATS companies configured under 'ats.greenhouse' or 'ats.lever' in config.yaml."
+            "[red]Error:[/red] No job source companies configured under 'sources.greenhouse' or 'sources.lever' in config.yaml."
         )
         raise typer.Exit(code=1)
 
@@ -608,7 +608,7 @@ def run(
 
     try:
         # Step 1 & 2: Fetch & Hard Filters
-        console.print("\n[bold cyan]Step 1/5: Fetching jobs from official ATS endpoints...[/bold cyan]")
+        console.print("\n[bold cyan]Step 1/5: Fetching jobs from official public job-board APIs...[/bold cyan]")
         console.print("\n[bold cyan]Step 2/5: Applying hard filters and deduplication...[/bold cyan]")
         filtered_jobs = fetch_filter_rank_jobs(cfg, db, no_cache=no_cache, funnel=funnel)
 

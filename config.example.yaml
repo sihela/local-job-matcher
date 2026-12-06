@@ -5,8 +5,8 @@
 # Environment variables using ${VAR_NAME} or $VAR_NAME syntax will be expanded.
 # ==============================================================================
 
-# ATS Job Sources
-ats:
+# Job Sources
+sources:
   greenhouse:
     # Greenhouse board tokens (e.g., https://boards.greenhouse.io/{board_token})
     companies:

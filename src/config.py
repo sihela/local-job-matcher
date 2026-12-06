@@ -59,7 +59,7 @@ class LeverConfig(BaseModel):
     companies: List[str] = Field(default_factory=list)
 
 
-class ATSConfig(BaseModel):
+class SourcesConfig(BaseModel):
     greenhouse: GreenhouseConfig = Field(default_factory=GreenhouseConfig)
     lever: LeverConfig = Field(default_factory=LeverConfig)
 
@@ -342,11 +342,20 @@ class PathsConfig(BaseModel):
 
 
 class AppConfig(BaseModel):
-    ats: ATSConfig = Field(default_factory=ATSConfig)
+    sources: SourcesConfig = Field(default_factory=SourcesConfig)
     filters: FilterConfig = Field(default_factory=FilterConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     embeddings: EmbeddingsConfig = Field(default_factory=EmbeddingsConfig)
     paths: PathsConfig = Field(default_factory=PathsConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_legacy_ats_key(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "ats" in data:
+            raise ValueError(
+                "The config key `ats` was renamed to `sources`. Please rename it in your config."
+            )
+        return data
 
 
 def _expand_env_vars(data: Any) -> Any:
@@ -398,6 +407,11 @@ def load_config(config_path: Optional[str | Path] = None) -> AppConfig:
     logger.info("Loading configuration from %s", target)
     with open(target, "r", encoding="utf-8") as f:
         raw_data = yaml.safe_load(f) or {}
+
+    if isinstance(raw_data, dict) and "ats" in raw_data:
+        raise ValueError(
+            f"The config key `ats` was renamed to `sources`. Please rename it in {target}."
+        )
 
     expanded_data = _expand_env_vars(raw_data)
     return AppConfig.model_validate(expanded_data)

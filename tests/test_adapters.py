@@ -1,4 +1,4 @@
-"""Unit tests for ATS adapters (Greenhouse & Lever) and common schema normalization."""
+"""Unit tests for job source adapters (Greenhouse & Lever) and common schema normalization."""
 
 import json
 from pathlib import Path

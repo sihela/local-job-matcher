@@ -78,7 +78,7 @@ def clean_html(raw_html: Optional[str], escaped: bool = True) -> str:
 
 
 class BaseAdapter(abc.ABC):
-    """Abstract base class for all ATS and RSS adapters."""
+    """Abstract base class for all job source adapters."""
 
     @abc.abstractmethod
     def fetch(self, config: Any) -> List[Dict[str, Any]]:

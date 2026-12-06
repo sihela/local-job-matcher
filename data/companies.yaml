@@ -1,7 +1,7 @@
-# Pre-configured target companies for ATS sources.
+# Pre-configured target companies for job sources.
 # You can copy company slugs/tokens from here into your config.yaml
 
-ats:
+sources:
   greenhouse:
     # Greenhouse board tokens (e.g., https://boards.greenhouse.io/{board_token})
     companies:

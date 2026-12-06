@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 from typer.testing import CliRunner
 from src.cli import app
+from src.config import load_config
 
 runner = CliRunner()
 
@@ -13,10 +14,15 @@ def test_cli_init_command(tmp_path: Path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     config_file = tmp_path / "config.yaml"
 
-    # First init: creates file
+    # First init: creates file using `sources:` (when copying fallback or example)
     result = runner.invoke(app, ["init"])
     assert result.exit_code == 0
     assert config_file.exists()
+    content = config_file.read_text(encoding="utf-8")
+    assert "sources:" in content
+    assert "\nats:" not in content
+    loaded = load_config(config_file)
+    assert hasattr(loaded, "sources")
 
     # Second init without --force: must refuse to overwrite
     result_refuse = runner.invoke(app, ["init"])
@@ -28,11 +34,28 @@ def test_cli_init_command(tmp_path: Path, monkeypatch):
     assert result_force.exit_code == 0
 
 
+def test_cli_init_command_copies_example_with_sources(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    example = tmp_path / "config.example.yaml"
+    example.write_text("sources:\n  greenhouse:\n    companies: [gitlab]\n", encoding="utf-8")
+
+    result = runner.invoke(app, ["init"])
+    assert result.exit_code == 0
+    config_file = tmp_path / "config.yaml"
+    assert "sources:" in config_file.read_text(encoding="utf-8")
+    loaded = load_config(config_file)
+    assert loaded.sources.greenhouse.companies == ["gitlab"]
+
+
 def test_cli_list_sources():
     result = runner.invoke(app, ["list-sources"])
     assert result.exit_code == 0
+    assert "Job Source Adapters" in result.output
     assert "Greenhouse" in result.output
     assert "Lever" in result.output
+    assert "Job Board API" in result.output
+    assert "Postings API" in result.output
+    assert "ATS" not in result.output
 
 
 def test_cli_list_models():

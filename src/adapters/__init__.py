@@ -1,4 +1,4 @@
-"""Job board and ATS adapters."""
+"""Job board and source adapters."""
 
 from src.adapters.base import BaseAdapter, clean_html
 from src.adapters.greenhouse import GreenhouseAdapter

@@ -1,4 +1,4 @@
-"""Shared HTTP retry, caching, throttling, and slug validation helpers for ATS adapters."""
+"""Shared HTTP retry, caching, throttling, and slug validation helpers for job source adapters."""
 
 from __future__ import annotations
 
@@ -15,10 +15,10 @@ SLUG_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 RETRYABLE_STATUS_CODES = (429, 500, 502, 503, 504)
 
 
-def extract_companies(config: Any, ats_key: str) -> List[Any]:
+def extract_companies(config: Any, source_key: str) -> List[Any]:
     """Extract configured company slugs from AppConfig, sub-config, list, or dict."""
-    if hasattr(config, "ats") and hasattr(config.ats, ats_key):
-        return list(getattr(config.ats, ats_key).companies)
+    if hasattr(config, "sources") and hasattr(config.sources, source_key):
+        return list(getattr(config.sources, source_key).companies)
     if hasattr(config, "companies"):
         return list(config.companies)
     if isinstance(config, list):
@@ -85,7 +85,7 @@ def get_with_retry(
     url: str,
     sleep: Callable[[float], None],
     logger: logging.Logger,
-    source_name: str = "ATS",
+    source_name: str = "job source",
     max_retries: int = 3,
 ) -> Optional[httpx.Response]:
     """
