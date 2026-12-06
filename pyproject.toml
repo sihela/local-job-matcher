@@ -20,6 +20,11 @@ dependencies = [
     "numpy",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "pytest",
+]
+
 [project.urls]
 Homepage = "https://github.com/sihela/local-job-matcher"
 Repository = "https://github.com/sihela/local-job-matcher"
@@ -33,4 +38,6 @@ include = ["src*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
-testpaths = ["tests"]
+testpaths = [
+    "tests",
+]

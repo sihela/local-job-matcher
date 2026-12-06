@@ -91,6 +91,7 @@ Add a section for the new source to [docs/SOURCES.md](docs/SOURCES.md) using the
 ## Running Tests
 
 ```bash
+pip install -e ".[dev]"
 mamba run -n jobmatcher pytest
 # strict offline check:
 mamba run -n jobmatcher env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 pytest

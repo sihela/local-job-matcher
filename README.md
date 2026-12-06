@@ -256,6 +256,11 @@ You can optionally configure `backend: openrouter` per step (for example, keepin
 
 ## Development & Testing
 
+Install the package with test dependencies:
+```bash
+pip install -e ".[dev]"
+```
+
 Run the full offline test suite:
 ```bash
 mamba run -n jobmatcher env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 pytest
