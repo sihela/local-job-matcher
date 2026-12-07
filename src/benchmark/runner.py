@@ -1,0 +1,186 @@
+"""Execution orchestrators for `jobmatcher benchmark` (LLM and --ranker modes)."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
+import httpx
+
+from src.benchmark.loader import BenchmarkSplit, ExpectedCase, load_benchmark_dataset
+from src.benchmark.metrics import (
+    ModelBenchmarkEvaluation,
+    RankerBenchmarkEvaluation,
+    evaluate_model_benchmark,
+    evaluate_ranker_benchmark,
+)
+from src.benchmark.report import (
+    generate_benchmark_report,
+    generate_ranker_benchmark_report,
+)
+from src.benchmark.state import DEFAULT_FINAL_STATE_PATH, check_and_record_final_split
+from src.benchmark.variants import VariantMode, build_benchmark_jobs
+from src.config import AppConfig
+from src.db import Database
+from src.llm.base import BaseLLMProvider
+from src.llm.compare import run_model_comparison
+from src.llm.lifecycle import ModelLifecycleManager
+from src.llm.prompts.scoring_v2 import compute_prompt_version
+from src.models import Job
+from src.pipeline.ranker import EmbeddingRanker
+
+
+def prepare_benchmark_cases(
+    config: AppConfig,
+    *,
+    benchmarks_dir: Path = Path("benchmarks"),
+    split: BenchmarkSplit = "dev",
+    variants: VariantMode = "both",
+    seed: Optional[int] = None,
+):
+    """Load benchmark profile, clean jobs, expected labels, and expand requested variants."""
+    eff_seed = config.benchmark.variant_seed if seed is None else seed
+    score_cfg = config.llm.get_step_config("score")
+    profile, base_jobs, expected_map = load_benchmark_dataset(
+        benchmarks_dir=benchmarks_dir,
+        split=split,
+    )
+    bench_jobs = build_benchmark_jobs(
+        base_jobs,
+        variants=variants,
+        seed=eff_seed,
+        max_job_chars=score_cfg.max_job_chars,
+    )
+    return profile, bench_jobs, expected_map, eff_seed
+
+
+def run_llm_benchmark(
+    models: List[str],
+    config: AppConfig,
+    db: Optional[Database] = None,
+    *,
+    benchmarks_dir: Path = Path("benchmarks"),
+    split: BenchmarkSplit = "dev",
+    variants: VariantMode = "both",
+    seed: Optional[int] = None,
+    timeout_override: Optional[float] = None,
+    lifecycle: Optional[ModelLifecycleManager] = None,
+    transport: Optional[httpx.BaseTransport] = None,
+    provider_factory: Optional[Callable[[str], BaseLLMProvider]] = None,
+    clock: Callable[[], float] = time.monotonic,
+    is_tty: Optional[bool] = None,
+    output_dir: str | Path = "output",
+    final_state_path: Path = DEFAULT_FINAL_STATE_PATH,
+    timestamp: Optional[datetime] = None,
+    preloaded_data: Optional[Tuple[Any, List[Job], Dict[str, ExpectedCase], int]] = None,
+) -> Tuple[List[ModelBenchmarkEvaluation], Path, Optional[str]]:
+    """
+    Execute the synthetic LLM benchmark across `models`, check thresholds, track `--split final`
+    held-out state, and write `output/benchmark-<timestamp>.md`.
+    """
+    if preloaded_data is not None:
+        profile, bench_jobs, expected_map, eff_seed = preloaded_data
+    else:
+        profile, bench_jobs, expected_map, eff_seed = prepare_benchmark_cases(
+            config,
+            benchmarks_dir=benchmarks_dir,
+            split=split,
+            variants=variants,
+            seed=seed,
+        )
+
+    prompt_version = compute_prompt_version(evidence_first=bool(config.llm.evidence_first))
+    final_warning: Optional[str] = None
+    if split in ("final", "all"):
+        final_warning = check_and_record_final_split(
+            prompt_version=prompt_version,
+            models=models,
+            state_path=final_state_path,
+            now=timestamp,
+        )
+
+    model_stats = run_model_comparison(
+        models=models,
+        jobs=bench_jobs,
+        profile=profile,
+        config=config,
+        db=db,
+        timeout_override=timeout_override,
+        lifecycle=lifecycle,
+        transport=transport,
+        provider_factory=provider_factory,
+        clock=clock,
+        is_tty=is_tty,
+    )
+
+    evaluations = [
+        evaluate_model_benchmark(
+            stats=ms,
+            jobs=bench_jobs,
+            expected_map=expected_map,
+            bench_cfg=config.benchmark,
+            variants_mode=variants,
+        )
+        for ms in model_stats
+    ]
+
+    report_path = generate_benchmark_report(
+        evaluations,
+        split=split,
+        variants=variants,
+        prompt_version=prompt_version,
+        job_count=len(bench_jobs),
+        seed=eff_seed,
+        final_warning=final_warning,
+        output_dir=output_dir,
+        timestamp=timestamp,
+    )
+
+    return evaluations, report_path, final_warning
+
+
+def run_ranker_benchmark(
+    config: AppConfig,
+    *,
+    benchmarks_dir: Path = Path("benchmarks"),
+    split: BenchmarkSplit = "dev",
+    variants: VariantMode = "clean",
+    seed: Optional[int] = None,
+    model_instance: Any = None,
+    output_dir: str | Path = "output",
+    timestamp: Optional[datetime] = None,
+) -> Tuple[RankerBenchmarkEvaluation, Path]:
+    """
+    Evaluate `EmbeddingRanker` alone on the synthetic benchmark dataset (no LLM calls)
+    and write `output/benchmark-<timestamp>.md`.
+    """
+    profile, bench_jobs, expected_map, eff_seed = prepare_benchmark_cases(
+        config,
+        benchmarks_dir=benchmarks_dir,
+        split=split,
+        variants=variants,
+        seed=seed,
+    )
+
+    ranker_cfg = config.embeddings.model_copy(
+        update={"min_score": -1.0, "top_n": max(20, min(200, len(bench_jobs)))}
+    )
+    # Note: EmbeddingRanker caches embeddings by job_id; pass db=None so variant texts stay independent
+    ranker = EmbeddingRanker(config=ranker_cfg, db=None, model_instance=model_instance)
+    ranked = ranker.rank(bench_jobs, profile)
+
+    evaluation = evaluate_ranker_benchmark(
+        ranked_jobs=ranked,
+        expected_map=expected_map,
+        model_name=ranker_cfg.model,
+    )
+    report_path = generate_ranker_benchmark_report(
+        evaluation,
+        split=split,
+        variants=variants,
+        seed=eff_seed,
+        output_dir=output_dir,
+        timestamp=timestamp,
+    )
+    return evaluation, report_path

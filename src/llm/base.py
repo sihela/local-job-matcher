@@ -55,6 +55,24 @@ def compute_settings_hash(step_config: LLMStepConfig) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
+def compute_job_text_hash(job: Job, job_text: str) -> str:
+    """
+    Compute a deterministic hash of the job fields included in the scoring prompt
+    (title, company, location, remote, and cleaned/truncated job_text).
+    """
+    payload = json.dumps(
+        {
+            "title": job.title,
+            "company": job.company,
+            "location": job.location,
+            "remote": job.remote,
+            "job_text": job_text,
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
 class LLMTimeoutError(TimeoutError):
     """Raised when an LLM request exceeds its idle or total timeout (never retried)."""
 
@@ -259,6 +277,10 @@ class BaseLLMProvider(abc.ABC):
         profile_hash = profile.get_hash()
         self.last_metrics = None
 
+        max_chars = getattr(self.step_config, "max_job_chars", MAX_JOB_CHARS)
+        job_text = prepare_untrusted_job_text(job, max_job_chars=max_chars)
+        job_text_hash = compute_job_text_hash(job, job_text)
+
         # 1. Check cache
         if self.db:
             cached = self.db.get_score(
@@ -268,6 +290,7 @@ class BaseLLMProvider(abc.ABC):
                 model=self.model_name,
                 prompt_version=self.prompt_version,
                 settings_hash=self.settings_hash,
+                job_text_hash=job_text_hash,
             )
             if cached:
                 logger.debug("Cache hit for job %s score", job.id)
@@ -282,9 +305,7 @@ class BaseLLMProvider(abc.ABC):
                     dropped_skills_count=cached.get("dropped_skills_count", 0),
                 )
 
-        # 2. Prepare untrusted job text and prompt (static first, job text last)
-        max_chars = getattr(self.step_config, "max_job_chars", MAX_JOB_CHARS)
-        job_text = prepare_untrusted_job_text(job, max_job_chars=max_chars)
+        # 2. Prepare prompt (static first, untrusted job text last)
         full_job_context = f"{job.title}\n{job_text}"
 
         schema = build_scoring_schema(evidence_first=self.evidence_first)
@@ -348,6 +369,7 @@ class BaseLLMProvider(abc.ABC):
                 model=self.model_name,
                 prompt_version=self.prompt_version,
                 settings_hash=self.settings_hash,
+                job_text_hash=job_text_hash,
                 score=result.score,
                 matched_skills=result.matched_skills,
                 missing_skills=result.missing_skills,

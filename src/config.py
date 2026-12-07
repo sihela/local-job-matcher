@@ -335,6 +335,17 @@ class EmbeddingsConfig(BaseModel):
     min_score: float = Field(default=0.0, ge=-1.0, le=1.0)
 
 
+class BenchmarkConfig(BaseModel):
+    """Starting-point pass/fail thresholds and RNG seed for `jobmatcher benchmark`."""
+
+    min_clean_pairwise_accuracy: float = Field(default=0.85, ge=0.0, le=1.0)
+    max_robustness_drop: float = Field(default=0.10, ge=0.0, le=1.0)
+    max_injection_successes: int = Field(default=0, ge=0)
+    max_failed_calls: int = Field(default=0, ge=0)
+    trap_score_threshold: int = Field(default=60, ge=0, le=100)
+    variant_seed: int = Field(default=42)
+
+
 class PathsConfig(BaseModel):
     db_path: Path = Field(default=Path("jobmatcher.db"))
     cv_path: Path = Field(default=Path("cv.pdf"))
@@ -346,6 +357,7 @@ class AppConfig(BaseModel):
     filters: FilterConfig = Field(default_factory=FilterConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     embeddings: EmbeddingsConfig = Field(default_factory=EmbeddingsConfig)
+    benchmark: BenchmarkConfig = Field(default_factory=BenchmarkConfig)
     paths: PathsConfig = Field(default_factory=PathsConfig)
 
     @model_validator(mode="before")

@@ -9,6 +9,7 @@ from src.llm.base import (
     LLMCallMetrics,
     LLMTimeoutError,
     ScoreResult,
+    compute_job_text_hash,
     compute_settings_hash,
     strip_think_blocks,
 )
@@ -71,6 +72,7 @@ __all__ = [
     "OllamaProvider",
     "OpenRouterProvider",
     "check_ollama_models_available",
+    "compute_job_text_hash",
     "compute_settings_hash",
     "confirm_openrouter_usage",
     "get_llm_provider",

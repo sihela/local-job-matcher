@@ -226,6 +226,27 @@ jobmatcher compare-models --models a,b
 - **Counts and format:** Run `jobmatcher label --list` to see counts per label. See [examples/labels.example.yaml](examples/labels.example.yaml) for the file format; your `labels.yaml` stays git-ignored.
 - **Automatic inclusion:** `compare-models` uses `labels.yaml` automatically if it exists, adding your labeled jobs from the database to the top N ranked jobs so every model is evaluated against them.
 
+### Choosing a model with the benchmark
+
+Before trusting a model on your own postings, evaluate candidates against the pinned synthetic dataset in [benchmarks/](benchmarks/README.md) (`benchmarks/profile.benchmark.json`, `benchmarks/jobs.yaml`, `benchmarks/expected.yaml`):
+
+1. **Check speed and JSON reliability:** Run `jobmatcher check-speed --model <name>` to calibrate throughput and confirm valid JSON output.
+2. **Screen on the `dev` split:** Compare candidate models on clean and deterministically perturbed messy postings:
+   ```bash
+   jobmatcher benchmark --models qwen2.5:1.5b,qwen2.5:3b --split dev
+   ```
+   The report written to `output/benchmark-<timestamp>.md` shows clean/messy pairwise accuracy (ties count as 0.5), average score per label (`good`/`maybe`/`bad`), clean-to-messy robustness (`mean abs score change`, `order flip share`, `accuracy drop`), trap outcomes (`prompt_injection`, `deal_breaker`, `seniority_mismatch`, `negation_trap`), truncation-limited `:buried` diagnostics, skill-verification drops, invalid/failed calls, throughput, threshold verdicts (`PASS`/`FAIL` using the `benchmark:` section in `config.yaml`), and a failure list.
+3. **Verify once on the held-out `final` split:** Run `--split final` once after picking your candidate:
+   ```bash
+   jobmatcher benchmark --models qwen2.5:3b --split final
+   ```
+   Job Matcher records the prompt version in `.cache/benchmark_final_state.json` and warns if you re-run `--split final` under a different prompt version.
+4. **Evaluate the embedding ranker (no LLM):**
+   ```bash
+   jobmatcher benchmark --ranker
+   ```
+5. **Optional real-job spot check:** Label 10–15 real jobs with `jobmatcher label` and run `jobmatcher compare-models` to confirm your chosen model matches your personal judgment before saving it under `llm.steps.score.model`.
+
 ---
 
 ## Slow hardware

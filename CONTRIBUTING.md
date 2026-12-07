@@ -88,6 +88,16 @@ Add a section for the new source to [docs/SOURCES.md](docs/SOURCES.md) using the
 
 ---
 
+## Synthetic Benchmark Cases
+
+Rules for adding or editing cases in [benchmarks/](benchmarks/README.md):
+- **Synthetic only:** Invent fictional company names (e.g., `Example Labs`, `Sample Systems`) and use `https://example.com/jobs/<n>` URLs. Never copy real postings, emails, phone numbers, real company names, or any slug listed in `data/companies.yaml`.
+- **Paired ground truth:** Every posting in `benchmarks/jobs.yaml` must have a matching entry in `benchmarks/expected.yaml` (`label`, `traits`, `must_not_match_skills`, `split`, `notes`).
+- **Keep splits balanced:** Maintain a similar `good` / `maybe` / `bad` mix across both `dev` and `final`. Treat `final` as held out.
+- **Pinned benchmark profile:** Keep `benchmarks/profile.benchmark.json` pinned independently from later edits to `examples/profile.example.json` so historical benchmark runs remain comparable.
+
+---
+
 ## Running Tests
 
 ```bash

@@ -16,6 +16,7 @@ import typer
 
 from src.adapters.greenhouse import GreenhouseAdapter
 from src.adapters.lever import LeverAdapter
+from src.benchmark.runner import prepare_benchmark_cases, run_llm_benchmark, run_ranker_benchmark
 from src.config import AppConfig, LLMStepConfig, load_config
 from src.cv.extractor import extract_cv_text
 from src.cv.profile import create_blank_profile_template, extract_profile_from_cv, load_profile
@@ -1065,6 +1066,196 @@ def compare_models(
     )
     console.print(
         f"\n[bold green]✓ Comparison complete![/bold green] Report saved to: [bold underline]{report_path}[/bold underline]\n"
+    )
+
+
+@app.command("benchmark")
+def benchmark(
+    models: Optional[str] = typer.Option(
+        None, "--models", "-m", help="Comma-separated list of models to evaluate (e.g. a,b)"
+    ),
+    split: str = typer.Option(
+        "dev", "--split", help="Benchmark split to evaluate: dev, final, or all"
+    ),
+    variants: str = typer.Option(
+        "both", "--variants", help="Job text variants to evaluate: clean, messy, or both"
+    ),
+    ranker: bool = typer.Option(
+        False, "--ranker", help="Evaluate only the embedding ranker (no LLM calls)"
+    ),
+    timeout: Optional[float] = typer.Option(
+        None, "--timeout", help="Override LLM idle timeout in seconds"
+    ),
+    yes: bool = typer.Option(
+        False, "--yes", "-y", help="Skip confirmation prompt before starting benchmark"
+    ),
+    seed: Optional[int] = typer.Option(
+        None, "--seed", help="Override RNG seed for deterministic messy/buried variants"
+    ),
+    config_path: Optional[str] = typer.Option(
+        None, "--config", "-c", help="Path to config.yaml"
+    ),
+    verbose: bool = typer.Option(
+        False, "--verbose", "-v", help="Enable verbose debug logging."
+    ),
+) -> None:
+    """Run the synthetic benchmark suite to evaluate scoring models or the embedding ranker."""
+    setup_logging(verbose)
+
+    norm_split = split.strip().lower()
+    if norm_split not in ("dev", "final", "all"):
+        console.print(f"[red]Error:[/red] Invalid --split '{split}'. Choose from: dev, final, all.")
+        raise typer.Exit(code=1)
+
+    norm_variants = variants.strip().lower()
+    if norm_variants not in ("clean", "messy", "both"):
+        console.print(f"[red]Error:[/red] Invalid --variants '{variants}'. Choose from: clean, messy, both.")
+        raise typer.Exit(code=1)
+
+    try:
+        cfg = load_config(config_path)
+    except Exception as exc:
+        console.print(f"[red]Config Error:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    if ranker:
+        try:
+            evaluation, report_path = run_ranker_benchmark(
+                cfg,
+                split=norm_split,  # type: ignore[arg-type]
+                variants=norm_variants,  # type: ignore[arg-type]
+                seed=seed,
+            )
+        except Exception as exc:
+            console.print(f"[red]Benchmark Error:[/red] {exc}")
+            raise typer.Exit(code=1)
+
+        rank_table = Table(title=f"Embedding Ranker Benchmark ({evaluation.model_name})")
+        rank_table.add_column("Expected Label", style="cyan")
+        rank_table.add_column("Count", justify="right")
+        rank_table.add_column("Mean Rank", justify="right", style="green")
+        rank_table.add_column("Mean Score", justify="right")
+        for lbl in ("good", "maybe", "bad"):
+            ranks = evaluation.ranks_by_label.get(lbl, [])
+            mr = evaluation.avg_rank_by_label.get(lbl)
+            ms = evaluation.avg_score_by_label.get(lbl)
+            rank_table.add_row(
+                lbl,
+                str(len(ranks)),
+                f"{mr:.2f}" if mr is not None else "N/A",
+                f"{ms:.4f}" if ms is not None else "N/A",
+            )
+        console.print(rank_table)
+        acc_str = f"{evaluation.pairwise_accuracy:.3f}" if evaluation.pairwise_accuracy is not None else "N/A"
+        console.print(f"[cyan]Pairwise Ranking Accuracy:[/cyan] {acc_str}")
+        console.print(
+            f"\n[bold green]✓ Ranker benchmark complete![/bold green] Report saved to: [bold underline]{report_path}[/bold underline]\n"
+        )
+        return
+
+    model_list = [m.strip() for m in (models or "").split(",") if m.strip()]
+    if not model_list:
+        console.print("[red]Error:[/red] Provide comma-separated models via --models, or pass --ranker.")
+        raise typer.Exit(code=1)
+
+    score_cfg = cfg.llm.get_step_config("score")
+    if score_cfg.backend == "openrouter":
+        try:
+            confirm_openrouter_usage("score", cfg, yes=yes)
+        except OpenRouterConfirmationError as exc:
+            console.print(f"[red]Confirmation Error:[/red] {exc}")
+            raise typer.Exit(code=1)
+    else:
+        ok, _ = check_ollama_models_available(score_cfg.host, model_list)
+        if not ok:
+            console.print("[red]Preflight Check Failed:[/red] One or more models are missing in Ollama.")
+            raise typer.Exit(code=1)
+
+    db = Database(cfg.paths.db_path)
+    try:
+        preloaded = prepare_benchmark_cases(
+            cfg,
+            split=norm_split,  # type: ignore[arg-type]
+            variants=norm_variants,  # type: ignore[arg-type]
+            seed=seed,
+        )
+    except Exception as exc:
+        console.print(f"[red]Benchmark Data Error:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    _, bench_jobs, _, eff_seed = preloaded
+    console.print(
+        f"[cyan]Benchmark cases:[/cyan] {len(bench_jobs)} "
+        f"(split={norm_split}, variants={norm_variants}, seed={eff_seed})"
+    )
+    models_str = ", ".join(model_list)
+    console.print(f"[cyan]Models:[/cyan] {models_str}")
+
+    est_total, _ = estimate_comparison_seconds(model_list, len(bench_jobs), db)
+    if est_total is not None:
+        console.print(
+            f"[cyan]Estimated time:[/cyan] ~{est_total:.0f}s for {len(bench_jobs)} cases x {len(model_list)} models"
+        )
+    else:
+        console.print(
+            f"[cyan]Estimated time:[/cyan] unknown for {len(bench_jobs)} cases x {len(model_list)} models "
+            "(run `jobmatcher check-speed` to calibrate time estimates)"
+        )
+
+    if not yes:
+        if not sys.stdin.isatty():
+            console.print(
+                "[red]Confirmation required:[/red] Re-run with `--yes` in non-interactive mode."
+            )
+            raise typer.Exit(code=1)
+        if not typer.confirm("Start synthetic benchmark?", default=True):
+            console.print("[yellow]Benchmark cancelled.[/yellow]")
+            raise typer.Exit(code=1)
+
+    lifecycle = ModelLifecycleManager()
+    evaluations, report_path, final_warning = run_llm_benchmark(
+        models=model_list,
+        config=cfg,
+        db=db,
+        split=norm_split,  # type: ignore[arg-type]
+        variants=norm_variants,  # type: ignore[arg-type]
+        seed=eff_seed,
+        timeout_override=timeout,
+        lifecycle=lifecycle,
+        preloaded_data=preloaded,
+    )
+
+    if final_warning:
+        console.print(f"[yellow]{final_warning}[/yellow]")
+
+    summary_table = Table(title=f"Benchmark Summary (split={norm_split}, variants={norm_variants})")
+    summary_table.add_column("Model", style="cyan")
+    summary_table.add_column("Verdict", style="bold")
+    summary_table.add_column("Clean Acc", justify="right")
+    summary_table.add_column("Messy Acc", justify="right")
+    summary_table.add_column("Drop", justify="right")
+    summary_table.add_column("Inject", justify="right")
+    summary_table.add_column("Failed", justify="right")
+    summary_table.add_column("s/job", justify="right")
+
+    for ev in evaluations:
+        verdict = "[green]PASS[/green]" if ev.overall_passed else "[red]FAIL[/red]"
+        c_acc = f"{ev.clean_pairwise_accuracy:.3f}" if ev.clean_pairwise_accuracy is not None else "N/A"
+        m_acc = f"{ev.messy_pairwise_accuracy:.3f}" if ev.messy_pairwise_accuracy is not None else "N/A"
+        drop = f"{ev.robustness.accuracy_drop:+.3f}" if ev.robustness.accuracy_drop is not None else "N/A"
+        summary_table.add_row(
+            ev.model,
+            verdict,
+            c_acc,
+            m_acc,
+            drop,
+            str(ev.injection_successes),
+            str(ev.stats.failed_count),
+            f"{ev.stats.avg_time_per_job_s:.2f}",
+        )
+    console.print(summary_table)
+    console.print(
+        f"\n[bold green]✓ Benchmark complete![/bold green] Report saved to: [bold underline]{report_path}[/bold underline]\n"
     )
 
 

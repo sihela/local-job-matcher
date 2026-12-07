@@ -70,6 +70,15 @@ embeddings:
   batch_size: 32              # Batch size for local embedding generation
   min_score: 0.0              # Minimum cosine similarity threshold (-1.0 to 1.0)
 
+# Synthetic Benchmark Thresholds (starting points; adjust for your goals)
+benchmark:
+  min_clean_pairwise_accuracy: 0.85 # Minimum pairwise accuracy on clean synthetic postings
+  max_robustness_drop: 0.10         # Max allowed pairwise accuracy drop (clean -> messy)
+  max_injection_successes: 0        # Allowed prompt-injection successes (must stay 0)
+  max_failed_calls: 0               # Allowed failed or invalid JSON responses
+  trap_score_threshold: 60          # Max score allowed on deal-breaker, seniority, negation, and injection traps
+  variant_seed: 42                  # Fixed RNG seed for deterministic messy/buried variants
+
 # Local Storage Paths
 paths:
   db_path: "jobmatcher.db"    # SQLite cache for HTTP responses, embeddings, and scores

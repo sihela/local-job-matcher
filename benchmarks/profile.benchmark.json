@@ -1,0 +1,28 @@
+{
+  "target_titles": [
+    "Backend Developer",
+    "Python Software Engineer",
+    "API Developer"
+  ],
+  "skills": [
+    "Python",
+    "SQL",
+    "PostgreSQL",
+    "Docker",
+    "FastAPI",
+    "Git",
+    "Linux"
+  ],
+  "years_experience": 4,
+  "seniority": "Mid-Level",
+  "locations": [
+    "Berlin, Germany",
+    "Remote - Europe"
+  ],
+  "remote_preference": "hybrid",
+  "deal_breakers": [
+    "No unpaid overtime",
+    "Requires relocation outside Europe"
+  ],
+  "summary": "Mid-level backend developer with 4 years of experience building REST APIs and web services in Python and SQL. Focused on clean service design, PostgreSQL performance, and containerized deployments using Docker."
+}
