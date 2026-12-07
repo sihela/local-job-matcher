@@ -1,4 +1,4 @@
-"""SQLite database interface for caching HTTP requests, raw jobs, embeddings, and LLM scoring."""
+"""SQLite database interface for caching HTTP requests, raw jobs, embeddings, ranked runs, and LLM scoring."""
 
 from __future__ import annotations
 
@@ -8,15 +8,17 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+import uuid
 import numpy as np
 
 logger = logging.getLogger("jobmatcher.db")
 
 LEGACY_SETTINGS_HASH = "__legacy_no_settings__"
+SCHEMA_VERSION = 2
 
 
 class Database:
-    """Manages SQLite cache for HTTP requests, raw jobs, embeddings, and LLM scores."""
+    """Manages SQLite cache for HTTP requests, raw jobs, embeddings, ranked runs, and LLM scores."""
 
     def __init__(self, db_path: str | Path = "jobmatcher.db"):
         self.db_path = Path(db_path)
@@ -33,8 +35,14 @@ class Database:
         conn.execute("PRAGMA synchronous = NORMAL;")
         return conn
 
+    def get_schema_version(self) -> int:
+        """Return the current SQLite PRAGMA user_version."""
+        with self._get_connection() as conn:
+            row = conn.execute("PRAGMA user_version;").fetchone()
+            return int(row[0]) if row else 0
+
     def init_schema(self) -> None:
-        """Create necessary tables and indexes if they do not exist."""
+        """Create necessary tables and indexes if they do not exist, migrating old schemas."""
         with self._get_connection() as conn:
             # 1. HTTP Request Cache
             conn.execute(
@@ -61,10 +69,24 @@ class Database:
                     description TEXT NOT NULL,
                     url TEXT NOT NULL,
                     posted_at TEXT,
+                    date_kind TEXT,
+                    department TEXT,
+                    date_unknown INTEGER NOT NULL DEFAULT 0,
                     fetched_at TEXT NOT NULL
                 );
                 """
             )
+            existing_job_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(jobs);").fetchall()
+            }
+            if "date_kind" not in existing_job_cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN date_kind TEXT;")
+            if "department" not in existing_job_cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN department TEXT;")
+            if "date_unknown" not in existing_job_cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN date_unknown INTEGER NOT NULL DEFAULT 0;")
+
             conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_posted_at ON jobs(posted_at);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_company ON jobs(company);")
 
@@ -157,6 +179,25 @@ class Database:
                 );
                 """
             )
+
+            # 6. Ranked Runs History (retains most recent 20 runs)
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ranked_runs (
+                    run_id TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    job_id TEXT NOT NULL,
+                    embedding_rank INTEGER NOT NULL,
+                    embedding_score REAL,
+                    PRIMARY KEY (run_id, job_id)
+                );
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ranked_runs_ts ON ranked_runs(timestamp DESC, run_id, embedding_rank);"
+            )
+
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
             conn.commit()
 
     # --- HTTP Cache Operations ---
@@ -198,6 +239,26 @@ class Database:
 
     # --- Job Cache Operations ---
 
+    @staticmethod
+    def _row_to_job_dict(r: sqlite3.Row) -> Dict[str, Any]:
+        remote_val: Optional[bool] = None
+        if r["remote"] is not None:
+            remote_val = bool(r["remote"])
+        return {
+            "id": r["id"],
+            "source": r["source"],
+            "company": r["company"],
+            "title": r["title"],
+            "location": r["location"],
+            "remote": remote_val,
+            "description": r["description"],
+            "url": r["url"],
+            "posted_at": r["posted_at"],
+            "date_kind": r["date_kind"],
+            "department": r["department"],
+            "date_unknown": bool(r["date_unknown"]),
+        }
+
     def save_jobs(self, jobs: List[Dict[str, Any]]) -> int:
         """Insert or replace normalized jobs in SQLite."""
         now = datetime.now(timezone.utc).isoformat()
@@ -207,11 +268,16 @@ class Database:
                 remote_val = None
                 if job.get("remote") is not None:
                     remote_val = 1 if job["remote"] else 0
+                date_unknown_val = 1 if job.get("date_unknown") else 0
 
                 conn.execute(
                     """
-                    INSERT INTO jobs (id, source, company, title, location, remote, description, url, posted_at, fetched_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO jobs (
+                        id, source, company, title, location, remote,
+                        description, url, posted_at, date_kind, department,
+                        date_unknown, fetched_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         source = excluded.source,
                         company = excluded.company,
@@ -221,6 +287,9 @@ class Database:
                         description = excluded.description,
                         url = excluded.url,
                         posted_at = excluded.posted_at,
+                        date_kind = excluded.date_kind,
+                        department = excluded.department,
+                        date_unknown = excluded.date_unknown,
                         fetched_at = excluded.fetched_at;
                     """,
                     (
@@ -233,6 +302,9 @@ class Database:
                         job.get("description", ""),
                         job["url"],
                         job.get("posted_at"),
+                        job.get("date_kind"),
+                        job.get("department"),
+                        date_unknown_val,
                         now,
                     ),
                 )
@@ -244,27 +316,161 @@ class Database:
         """Retrieve all cached normalized jobs from SQLite."""
         with self._get_connection() as conn:
             rows = conn.execute(
-                "SELECT id, source, company, title, location, remote, description, url, posted_at FROM jobs;"
+                """
+                SELECT id, source, company, title, location, remote,
+                       description, url, posted_at, date_kind, department, date_unknown
+                FROM jobs;
+                """
             ).fetchall()
-            result: List[Dict[str, Any]] = []
-            for r in rows:
-                remote_val: Optional[bool] = None
-                if r["remote"] is not None:
-                    remote_val = bool(r["remote"])
-                result.append(
-                    {
-                        "id": r["id"],
-                        "source": r["source"],
-                        "company": r["company"],
-                        "title": r["title"],
-                        "location": r["location"],
-                        "remote": remote_val,
-                        "description": r["description"],
-                        "url": r["url"],
-                        "posted_at": r["posted_at"],
-                    }
+            return [self._row_to_job_dict(r) for r in rows]
+
+    def get_jobs_by_ids(self, job_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+        """Retrieve normalized jobs from SQLite keyed by job_id."""
+        if not job_ids:
+            return {}
+        result: Dict[str, Dict[str, Any]] = {}
+        with self._get_connection() as conn:
+            chunk_size = 500
+            for i in range(0, len(job_ids), chunk_size):
+                chunk = job_ids[i : i + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"""
+                    SELECT id, source, company, title, location, remote,
+                           description, url, posted_at, date_kind, department, date_unknown
+                    FROM jobs
+                    WHERE id IN ({placeholders});
+                    """,
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    result[r["id"]] = self._row_to_job_dict(r)
+        return result
+
+    # --- Ranked Runs History Operations ---
+
+    def save_ranked_run(
+        self,
+        ranked_jobs: List[Any],
+        *,
+        run_id: Optional[str] = None,
+        timestamp: Optional[str] = None,
+        max_runs: int = 20,
+    ) -> Optional[str]:
+        """
+        Persist an ordered ranked job list for a run and prune older runs beyond `max_runs`.
+        """
+        if not ranked_jobs:
+            return None
+
+        now = datetime.now(timezone.utc)
+        ts = timestamp or now.isoformat()
+        rid = run_id or f"{now.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
+
+        rows: List[Tuple[str, str, str, int, Optional[float]]] = []
+        for rank_idx, item in enumerate(ranked_jobs, 1):
+            if isinstance(item, dict):
+                jid = str(item["id"])
+                emb_score = item.get("embedding_score")
+            else:
+                jid = str(item.id)
+                emb_score = item.embedding_score
+            score_val = float(emb_score) if emb_score is not None else None
+            rows.append((rid, ts, jid, rank_idx, score_val))
+
+        with self._get_connection() as conn:
+            conn.executemany(
+                """
+                INSERT INTO ranked_runs (run_id, timestamp, job_id, embedding_rank, embedding_score)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(run_id, job_id) DO UPDATE SET
+                    timestamp = excluded.timestamp,
+                    embedding_rank = excluded.embedding_rank,
+                    embedding_score = excluded.embedding_score;
+                """,
+                rows,
+            )
+            if max_runs > 0:
+                conn.execute(
+                    """
+                    DELETE FROM ranked_runs
+                    WHERE run_id NOT IN (
+                        SELECT run_id
+                        FROM ranked_runs
+                        GROUP BY run_id
+                        ORDER BY MAX(timestamp) DESC, MAX(rowid) DESC
+                        LIMIT ?
+                    );
+                    """,
+                    (max_runs,),
                 )
-            return result
+            conn.commit()
+        return rid
+
+    def get_ranked_run(self, run_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """
+        Retrieve ranked entries for `run_id`, or the most recent run if `run_id` is None or 'last'.
+        Ordered by embedding_rank ascending.
+        """
+        with self._get_connection() as conn:
+            target_run_id = run_id
+            if not target_run_id or target_run_id == "last":
+                latest = conn.execute(
+                    """
+                    SELECT run_id
+                    FROM ranked_runs
+                    GROUP BY run_id
+                    ORDER BY MAX(timestamp) DESC, MAX(rowid) DESC
+                    LIMIT 1;
+                    """
+                ).fetchone()
+                if not latest:
+                    return []
+                target_run_id = latest["run_id"]
+
+            rows = conn.execute(
+                """
+                SELECT run_id, timestamp, job_id, embedding_rank, embedding_score
+                FROM ranked_runs
+                WHERE run_id = ?
+                ORDER BY embedding_rank ASC;
+                """,
+                (target_run_id,),
+            ).fetchall()
+            return [
+                {
+                    "run_id": r["run_id"],
+                    "timestamp": r["timestamp"],
+                    "job_id": r["job_id"],
+                    "embedding_rank": int(r["embedding_rank"]),
+                    "embedding_score": (
+                        float(r["embedding_score"]) if r["embedding_score"] is not None else None
+                    ),
+                }
+                for r in rows
+            ]
+
+    def list_ranked_runs(self, limit: int = 20) -> List[Dict[str, Any]]:
+        """List saved ranked runs newest first."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT run_id, MAX(timestamp) AS timestamp, COUNT(*) AS job_count
+                FROM ranked_runs
+                GROUP BY run_id
+                ORDER BY MAX(timestamp) DESC, MAX(rowid) DESC
+                LIMIT ?;
+                """,
+                (limit,),
+            ).fetchall()
+            return [
+                {
+                    "run_id": r["run_id"],
+                    "timestamp": r["timestamp"],
+                    "job_count": int(r["job_count"]),
+                }
+                for r in rows
+            ]
 
     # --- Embeddings Cache Operations ---
 

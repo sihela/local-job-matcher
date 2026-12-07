@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import logging
 from pathlib import Path
 import shutil
@@ -19,6 +20,13 @@ from src.config import AppConfig, LLMStepConfig, load_config
 from src.cv.extractor import extract_cv_text
 from src.cv.profile import create_blank_profile_template, extract_profile_from_cv, load_profile
 from src.db import Database
+from src.labels import (
+    LABEL_KEY_MAP,
+    load_labels_yaml,
+    sample_label_candidates,
+    save_labels_yaml,
+    summarize_labels,
+)
 from src.llm import (
     BaseLLMProvider,
     LLMProgressTracker,
@@ -32,13 +40,12 @@ from src.llm import (
 from src.llm.compare import (
     estimate_comparison_seconds,
     generate_compare_report,
-    load_labels_yaml,
     run_model_comparison,
 )
 from src.models import CVProfile, Job
 from src.pipeline.filters import apply_filters
 from src.pipeline.ranker import EmbeddingRanker
-from src.report.generator import FunnelStats, generate_markdown_report
+from src.report.generator import FunnelStats, format_posted_date, generate_markdown_report
 
 app = typer.Typer(
     help="Local Job Matcher - Privacy-first, local job search and ranking tool.",
@@ -104,6 +111,9 @@ def fetch_filter_rank_jobs(
             )
         except Exception as exc:
             logger.error("Lever adapter failed: %s. Skipping source...", exc)
+
+    if db is not None and raw_jobs:
+        db.save_jobs([j.model_dump() for j in raw_jobs])
 
     if not raw_jobs and allow_db_fallback and db is not None:
         cached_rows = db.get_jobs()
@@ -612,7 +622,7 @@ def run(
         console.print("\n[bold cyan]Step 2/5: Applying hard filters and deduplication...[/bold cyan]")
         filtered_jobs = fetch_filter_rank_jobs(cfg, db, no_cache=no_cache, funnel=funnel)
 
-        if funnel.total_fetched == 0:
+        if funnel.total_fetched == 0 and not filtered_jobs:
             console.print("[yellow]No jobs fetched. Exiting.[/yellow]")
             return
 
@@ -635,6 +645,11 @@ def run(
         if not ranked_jobs:
             console.print("[yellow]No jobs met embedding ranking threshold. Exiting.[/yellow]")
             return
+
+        # Persist jobs and ranked list (last 20 runs retained) for both `run` and `run --dry-run`
+        state_db = db if db is not None else Database(cfg.paths.db_path)
+        state_db.save_jobs([j.model_dump() for j in ranked_jobs])
+        state_db.save_ranked_run(ranked_jobs)
 
         # Step 4: LLM Scoring
         scored_jobs: List[Job] = []
@@ -717,6 +732,150 @@ def run(
             lifecycle.unload_all()
 
 
+@app.command("label")
+def label_jobs(
+    count: int = typer.Option(
+        15, "--count", "-n", min=1, help="Number of jobs to sample for blind labeling."
+    ),
+    file: Path = typer.Option(
+        Path("labels.yaml"), "--file", "-f", help="Path to labels YAML file."
+    ),
+    run_ref: str = typer.Option(
+        "last", "--run", "-r", help="Saved ranked run ID to sample from (default: 'last')."
+    ),
+    seed: Optional[int] = typer.Option(
+        None, "--seed", help="Fixed random seed for repeatable candidate sampling."
+    ),
+    list_only: bool = typer.Option(
+        False, "--list", help="Print label counts per category and total, then exit."
+    ),
+    config_path: Optional[str] = typer.Option(
+        None, "--config", "-c", help="Path to config.yaml"
+    ),
+) -> None:
+    """Interactively label jobs (good/maybe/bad) from a saved ranked run without seeing scores."""
+    setup_logging()
+
+    if list_only:
+        existing: Dict[str, str] = {}
+        if file.exists():
+            try:
+                existing = load_labels_yaml(file)
+            except Exception as exc:
+                console.print(f"[red]Labels Error:[/red] {exc}")
+                raise typer.Exit(code=1)
+        else:
+            console.print(f"[dim]No labels file found at {file}.[/dim]")
+
+        summary = summarize_labels(existing)
+        counts = summary["counts"]
+        console.print(f"good:  {counts['good']}")
+        console.print(f"maybe: {counts['maybe']}")
+        console.print(f"bad:   {counts['bad']}")
+        console.print(f"total: {summary['total']}")
+
+        if summary["total"] < 10:
+            console.print(
+                f"[yellow]Warning:[/yellow] Fewer than 10 jobs labeled ({summary['total']}). "
+                "Label 10-15 jobs for a more reliable comparison."
+            )
+        if summary["distinct"] < 2:
+            console.print(
+                f"[yellow]Warning:[/yellow] Fewer than 2 distinct labels exist ({summary['distinct']}). "
+                "Include a mix of good, maybe, and bad jobs."
+            )
+        return
+
+    try:
+        cfg = load_config(config_path)
+    except Exception as exc:
+        console.print(f"[red]Config Error:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    labels: Dict[str, str] = {}
+    if file.exists():
+        try:
+            labels = load_labels_yaml(file)
+        except Exception as exc:
+            console.print(f"[red]Labels Error:[/red] {exc}")
+            raise typer.Exit(code=1)
+
+    db = Database(cfg.paths.db_path)
+    target_run_id = None if run_ref == "last" else run_ref
+    ranked_rows = db.get_ranked_run(target_run_id)
+    if not ranked_rows:
+        if target_run_id is not None and db.list_ranked_runs(limit=1):
+            console.print(
+                f"[red]Error:[/red] Ranked run '{target_run_id}' not found. "
+                "Run `jobmatcher run --dry-run` first."
+            )
+        else:
+            console.print("[red]Error:[/red] No ranked list found. Run `jobmatcher run --dry-run` first.")
+        raise typer.Exit(code=1)
+
+    job_ids = [r["job_id"] for r in ranked_rows]
+    jobs_by_id = db.get_jobs_by_ids(job_ids)
+    ordered_jobs: List[Job] = []
+    for r in ranked_rows:
+        row = jobs_by_id.get(r["job_id"])
+        if row is not None:
+            ordered_jobs.append(Job.model_validate(row))
+
+    candidates = sample_label_candidates(ordered_jobs, labels, count=count, seed=seed)
+    if not candidates:
+        console.print("[yellow]All jobs in this ranked list are already labeled.[/yellow]")
+        return
+
+    console.print(f"[bold cyan]Blind labeling {len(candidates)} job(s) -> {file}[/bold cyan]")
+    console.print("[dim]Keys: g = good, m = maybe, b = bad, s = skip, q = quit[/dim]")
+
+    now = datetime.now(timezone.utc)
+    labeled_this_session = 0
+
+    for idx, job in enumerate(candidates, 1):
+        remote_str = "Yes" if job.remote is True else "No" if job.remote is False else "Unknown"
+        date_str = format_posted_date(job, now)
+
+        console.print(f"\n[bold cyan]Job {idx}/{len(candidates)}[/bold cyan]")
+        console.print(f"  Title:      {job.title}", markup=False, soft_wrap=True)
+        console.print(f"  Company:    {job.company}", markup=False, soft_wrap=True)
+        console.print(f"  Location:   {job.location or 'Not specified'}", markup=False, soft_wrap=True)
+        console.print(f"  Remote:     {remote_str}", markup=False)
+        console.print(f"  Department: {job.department or 'Not specified'}", markup=False, soft_wrap=True)
+        console.print(f"  Date:       {date_str}", markup=False)
+        console.print(f"  URL:        {job.url}", markup=False, soft_wrap=True)
+
+        while True:
+            try:
+                raw_choice = input("Label [g=good, m=maybe, b=bad, s=skip, q=quit]: ")
+            except (EOFError, KeyboardInterrupt):
+                console.print("\n[yellow]Stopped labeling. Saved answers are preserved.[/yellow]")
+                return
+
+            choice = raw_choice.strip().lower()
+            if choice in LABEL_KEY_MAP:
+                label_val = LABEL_KEY_MAP[choice]
+                labels[job.id] = label_val
+                save_labels_yaml(file, labels)
+                labeled_this_session += 1
+                console.print(f"[green]Saved '{label_val}' ({len(labels)} total labeled).[/green]")
+                break
+            if choice == "s":
+                console.print("[dim]Skipped.[/dim]")
+                break
+            if choice == "q":
+                console.print(
+                    f"[yellow]Quit. Saved {labeled_this_session} new label(s) ({len(labels)} total).[/yellow]"
+                )
+                return
+            console.print("[yellow]Invalid key. Press g, m, b, s, or q.[/yellow]")
+
+    console.print(
+        f"\n[bold green]Done labeling![/bold green] Saved {labeled_this_session} new label(s) "
+        f"({len(labels)} total in {file})."
+    )
+
+
 @app.command("compare-models")
 def compare_models(
     models: str = typer.Option(
@@ -729,7 +888,10 @@ def compare_models(
         None, "--timeout", help="Override LLM idle timeout in seconds"
     ),
     labels: Optional[str] = typer.Option(
-        None, "--labels", "-l", help="Optional YAML file mapping job_id -> good|maybe|bad"
+        None,
+        "--labels",
+        "-l",
+        help="Optional YAML file mapping job_id -> good|maybe|bad (defaults to labels.yaml if present)",
     ),
     config_path: Optional[str] = typer.Option(
         None, "--config", "-c", help="Path to config.yaml"
@@ -758,10 +920,17 @@ def compare_models(
         console.print(f"[red]Config Error:[/red] {exc}")
         raise typer.Exit(code=1)
 
-    parsed_labels: Optional[Dict[str, str]] = None
+    labels_path: Optional[Path] = None
     if labels:
+        labels_path = Path(labels)
+    elif Path("labels.yaml").exists():
+        labels_path = Path("labels.yaml")
+        console.print("[dim]Using labels from labels.yaml[/dim]")
+
+    parsed_labels: Optional[Dict[str, str]] = None
+    if labels_path is not None:
         try:
-            parsed_labels = load_labels_yaml(labels)
+            parsed_labels = load_labels_yaml(labels_path)
         except Exception as exc:
             console.print(f"[red]Labels Error:[/red] {exc}")
             raise typer.Exit(code=1)
@@ -802,27 +971,69 @@ def compare_models(
         no_cache=no_cache,
         allow_db_fallback=True,
     )
-    if not filtered_jobs:
-        console.print("[yellow]No jobs available after fetch/filter. Exiting.[/yellow]")
-        return
 
-    ranker = EmbeddingRanker(config=cfg.embeddings, db=db)
-    ranked_jobs = ranker.rank(filtered_jobs, profile)
-    target_jobs = ranked_jobs[:jobs]
+    ranked_jobs: List[Job] = []
+    if filtered_jobs:
+        ranker = EmbeddingRanker(config=cfg.embeddings, db=db)
+        ranked_jobs = ranker.rank(filtered_jobs, profile)
+
+    top_ranked = ranked_jobs[:jobs]
+    target_jobs: List[Job] = list(top_ranked)
+    seen_ids = {j.id for j in target_jobs}
+    ranked_by_id = {j.id: j for j in ranked_jobs}
+    filtered_by_id = {j.id: j for j in filtered_jobs}
+
+    labeled_added = 0
+    missing_label_ids: List[str] = []
+
+    if parsed_labels:
+        jobs_db = db if db is not None else Database(cfg.paths.db_path)
+        db_jobs_map = jobs_db.get_jobs_by_ids(list(parsed_labels.keys()))
+        for jid in parsed_labels:
+            if jid in seen_ids:
+                continue
+            if jid in ranked_by_id:
+                target_jobs.append(ranked_by_id[jid])
+                seen_ids.add(jid)
+                labeled_added += 1
+            elif jid in db_jobs_map:
+                target_jobs.append(Job.model_validate(db_jobs_map[jid]))
+                seen_ids.add(jid)
+                labeled_added += 1
+            elif jid in filtered_by_id:
+                target_jobs.append(filtered_by_id[jid])
+                seen_ids.add(jid)
+                labeled_added += 1
+            else:
+                missing_label_ids.append(jid)
+
+    if missing_label_ids:
+        console.print(
+            f"[yellow]Warning:[/yellow] {len(missing_label_ids)} labeled job id(s) "
+            "not found in database (ignored):"
+        )
+        for mid in missing_label_ids:
+            console.print(f"  - {mid}", markup=False)
+
     if not target_jobs:
-        console.print("[yellow]No ranked jobs to compare. Exiting.[/yellow]")
+        console.print("[yellow]No ranked or labeled jobs available to compare. Exiting.[/yellow]")
         return
 
-    # Print time estimate and ask confirmation unless --yes
-    est_total, per_model_est = estimate_comparison_seconds(model_list, len(target_jobs), db)
+    # Print job counts, models, and time estimate; ask confirmation unless --yes
+    console.print(
+        f"[cyan]Jobs to score:[/cyan] {len(top_ranked)} from ranking + "
+        f"{labeled_added} labeled added = {len(target_jobs)} total"
+    )
+    console.print(f"[cyan]Models:[/cyan] {', '.join(model_list)}")
+    est_total, _ = estimate_comparison_seconds(model_list, len(target_jobs), db)
     if est_total is not None:
         console.print(
             f"[cyan]Estimated time:[/cyan] ~{est_total:.0f}s for {len(target_jobs)} jobs x {len(model_list)} models"
         )
     else:
         console.print(
-            f"[cyan]Comparing {len(model_list)} models on {len(target_jobs)} jobs.[/cyan] "
-            "(Run `jobmatcher check-speed` to calibrate time estimates.)"
+            f"[cyan]Estimated time:[/cyan] unknown for {len(target_jobs)} jobs x {len(model_list)} models "
+            "(run `jobmatcher check-speed` to calibrate time estimates)"
         )
 
     if not yes:

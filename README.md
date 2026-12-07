@@ -212,6 +212,20 @@ jobmatcher compare-models --models qwen2.5:1.5b,qwen2.5:3b --jobs 10 --labels la
 ```
 Comparison reports are written to `output/compare-<timestamp>.md`.
 
+### Labeling jobs to compare models
+
+Two models agreeing does not prove either one is right — human labels are the only ground truth. Label 10–15 jobs across `good`, `maybe`, and `bad`:
+
+```bash
+jobmatcher run --dry-run
+jobmatcher label
+jobmatcher compare-models --models a,b
+```
+
+- **Blind labeling:** `jobmatcher label` samples a mix from the top, middle, and bottom of your saved embedding ranking and shows only the title, company, location, remote status, department, date label, and URL (no descriptions, ranks, or scores). Answers are saved to `labels.yaml` after every key (`g` good, `m` maybe, `b` bad, `s` skip, `q` quit), so you can stop and resume anytime.
+- **Counts and format:** Run `jobmatcher label --list` to see counts per label. See [examples/labels.example.yaml](examples/labels.example.yaml) for the file format; your `labels.yaml` stays git-ignored.
+- **Automatic inclusion:** `compare-models` uses `labels.yaml` automatically if it exists, adding your labeled jobs from the database to the top N ranked jobs so every model is evaluated against them.
+
 ---
 
 ## Slow hardware

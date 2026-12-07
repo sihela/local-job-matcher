@@ -33,7 +33,7 @@ cv*.md
 cv*.txt
 resume*
 labels.yaml
-labels*.yaml
+/labels*.yaml
 /cv/
 /reports/
 /output/

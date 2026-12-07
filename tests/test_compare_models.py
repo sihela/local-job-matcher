@@ -287,7 +287,10 @@ def test_compare_models_resumes_from_cache_and_lifecycle(tmp_path: Path):
     assert all(r["options"]["temperature"] == 0.3 for r in gen_calls_temp)
 
 
-def test_cli_compare_models_startup_check_and_estimate(tmp_path: Path):
+def test_cli_compare_models_startup_check_and_estimate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.chdir(tmp_path)
     profile_path = tmp_path / "profile.json"
     profile_path.write_text(
         json.dumps({"target_titles": ["Backend Engineer"], "skills": ["Python"], "summary": "Dev"}),

@@ -145,6 +145,7 @@ def generate_markdown_report(
         esc_company = escape_markdown(job.company)
         esc_location = escape_markdown(job.location or "Not specified")
         posted_str = format_posted_date(job, now)
+        safe_id = job.id.replace("`", "")
 
         lines.append(f"### {idx}. [Score: {score_val}/100] {esc_title} - {esc_company}")
         lines.append(f"- **Company**: {esc_company}")
@@ -152,7 +153,7 @@ def generate_markdown_report(
         lines.append(f"- **Remote**: {'Yes' if job.remote is True else 'No' if job.remote is False else 'Unknown'}")
         lines.append(f"- **Source**: {escape_markdown(job.source)}")
         lines.append(f"- **Posted Date**: {posted_str}")
-        lines.append(f"- **URL**: [{esc_title}]({job.url})")
+        lines.append(f"- **URL**: [{esc_title}]({job.url}) (ID: `{safe_id}`)")
 
         if job.score_result:
             # Matched skills
@@ -188,12 +189,13 @@ def generate_markdown_report(
             esc_company = escape_markdown(job.company)
             esc_location = escape_markdown(job.location or "Not specified")
             posted_str = format_posted_date(job, now)
+            safe_id = job.id.replace("`", "")
 
             lines.append(f"### {idx}. {esc_title} - {esc_company}")
             lines.append(f"- **Location**: {esc_location}")
             lines.append(f"- **Source**: {escape_markdown(job.source)}")
             lines.append(f"- **Posted Date**: {posted_str}")
-            lines.append(f"- **URL**: [{esc_title}]({job.url})")
+            lines.append(f"- **URL**: [{esc_title}]({job.url}) (ID: `{safe_id}`)")
             if job.embedding_score is not None:
                 lines.append(f"- **Embedding Score**: {job.embedding_score:.4f}")
             lines.append("")

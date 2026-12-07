@@ -11,10 +11,10 @@ import statistics
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import httpx
-import yaml
 
 from src.config import AppConfig
 from src.db import Database
+from src.labels import VALID_LABELS, load_labels_yaml, summarize_labels
 from src.llm import get_llm_provider
 from src.llm.base import BaseLLMProvider
 from src.llm.lifecycle import ModelLifecycleManager
@@ -24,7 +24,21 @@ from src.report.generator import escape_markdown
 
 logger = logging.getLogger("jobmatcher.llm.compare")
 
-VALID_LABELS = ("good", "maybe", "bad")
+__all__ = [
+    "VALID_LABELS",
+    "load_labels_yaml",
+    "ModelRunStats",
+    "PairwiseComparison",
+    "assign_average_ranks",
+    "spearman_correlation",
+    "compute_top_k_ids",
+    "compute_pairwise_comparisons",
+    "rank_disagreements",
+    "compute_label_agreement",
+    "estimate_comparison_seconds",
+    "run_model_comparison",
+    "generate_compare_report",
+]
 
 
 def assign_average_ranks(values: List[float]) -> List[float]:
@@ -63,26 +77,6 @@ def spearman_correlation(xs: List[float], ys: List[float]) -> Optional[float]:
     if denom == 0.0:
         return None
     return cov / denom
-
-
-def load_labels_yaml(path: str | Path) -> Dict[str, str]:
-    """Load YAML mapping job_id -> good|maybe|bad."""
-    p = Path(path)
-    if not p.exists():
-        raise FileNotFoundError(f"Labels file not found: {p}")
-    raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
-    if not isinstance(raw, dict):
-        raise ValueError("Labels YAML must be a mapping of job_id -> good|maybe|bad")
-
-    labels: Dict[str, str] = {}
-    for job_id, label_val in raw.items():
-        norm = str(label_val).strip().lower()
-        if norm not in VALID_LABELS:
-            raise ValueError(
-                f"Invalid label '{label_val}' for job '{job_id}'. Must be one of: {', '.join(VALID_LABELS)}"
-            )
-        labels[str(job_id)] = norm
-    return labels
 
 
 @dataclass
@@ -430,28 +424,44 @@ def generate_compare_report(
 
     # 3. Labels agreement (if provided)
     if labels:
+        used_labels = {j.id: labels[j.id] for j in jobs if j.id in labels}
+        lbl_summary = summarize_labels(used_labels)
+        counts = lbl_summary["counts"]
+
         lines.append("## Agreement with Human Labels")
         lines.append("")
-        lines.append("| Model | Avg `good` | Avg `maybe` | Avg `bad` | `good` in Top Half |")
-        lines.append("|---|---:|---:|---:|---:|")
-        for ms in model_stats:
-            agr = compute_label_agreement(jobs, ms, labels)
-            avg_lbl = agr["avg_by_label"]
-            g_str = f"{avg_lbl['good']:.1f}" if avg_lbl["good"] is not None else "N/A"
-            m_str = f"{avg_lbl['maybe']:.1f}" if avg_lbl["maybe"] is not None else "N/A"
-            b_str = f"{avg_lbl['bad']:.1f}" if avg_lbl["bad"] is not None else "N/A"
-            rate = agr["good_top_half_rate"]
-            rate_str = (
-                f"{agr['good_in_top_half']}/{agr['good_total']} ({rate * 100:.0f}%)"
-                if rate is not None
-                else "N/A"
-            )
-            lines.append(
-                f"| {escape_markdown(ms.model)} | {g_str} | {m_str} | {b_str} | {rate_str} |"
-            )
+        lines.append(
+            f"- **Labels used**: {lbl_summary['total']} "
+            f"(good: {counts['good']}, maybe: {counts['maybe']}, bad: {counts['bad']})"
+        )
+        lines.append("")
+        lines.append("> Labels are the only ground truth.")
         lines.append("")
 
-    # 4. Top 5 largest disagreements (title, company, link, each model's score and reason; NO descriptions)
+        if lbl_summary["total"] < 5 or lbl_summary["distinct"] < 2:
+            lines.append("not enough labels for a meaningful comparison")
+            lines.append("")
+        else:
+            lines.append("| Model | Avg `good` | Avg `maybe` | Avg `bad` | `good` in Top Half |")
+            lines.append("|---|---:|---:|---:|---:|")
+            for ms in model_stats:
+                agr = compute_label_agreement(jobs, ms, used_labels)
+                avg_lbl = agr["avg_by_label"]
+                g_str = f"{avg_lbl['good']:.1f}" if avg_lbl["good"] is not None else "N/A"
+                m_str = f"{avg_lbl['maybe']:.1f}" if avg_lbl["maybe"] is not None else "N/A"
+                b_str = f"{avg_lbl['bad']:.1f}" if avg_lbl["bad"] is not None else "N/A"
+                rate = agr["good_top_half_rate"]
+                rate_str = (
+                    f"{agr['good_in_top_half']}/{agr['good_total']} ({rate * 100:.0f}%)"
+                    if rate is not None
+                    else "N/A"
+                )
+                lines.append(
+                    f"| {escape_markdown(ms.model)} | {g_str} | {m_str} | {b_str} | {rate_str} |"
+                )
+            lines.append("")
+
+    # 4. Top 5 largest disagreements (title, company, link, job ID, each model's score and reason; NO descriptions)
     disagreements = rank_disagreements(jobs, model_stats, limit=5)
     lines.append("## Top 5 Disagreements")
     lines.append("")
@@ -462,8 +472,9 @@ def generate_compare_report(
         for idx, (job, spread) in enumerate(disagreements, 1):
             esc_title = escape_markdown(job.title)
             esc_company = escape_markdown(job.company)
+            safe_id = job.id.replace("`", "")
             lines.append(f"### {idx}. {esc_title} - {esc_company} (spread: {spread})")
-            lines.append(f"- **Link**: [{esc_title}]({job.url})")
+            lines.append(f"- **Link**: [{esc_title}]({job.url}) (ID: `{safe_id}`)")
             for ms in model_stats:
                 res = ms.results.get(job.id)
                 if res is not None:
