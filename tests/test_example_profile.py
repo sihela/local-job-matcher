@@ -10,6 +10,7 @@ import pytest
 from typer.testing import CliRunner
 
 from src.cli import app
+from src.cv.profile import PROFILE_JSON_SCHEMA
 from src.db import Database
 from src.llm import ModelLifecycleManager, get_llm_provider
 from src.llm.openrouter_provider import scan_profile_for_pii
@@ -35,6 +36,28 @@ def test_example_profile_validates_has_all_schema_fields_and_no_pii():
 
     # Must pass PII scan with zero findings
     assert scan_profile_for_pii(profile) == []
+
+
+def test_profile_files_and_schema_use_noun_phrase_deal_breakers():
+    # Schema descriptions must explain the noun-phrase convention
+    model_desc = (CVProfile.model_fields["deal_breakers"].description or "").lower()
+    json_schema_desc = PROFILE_JSON_SCHEMA["properties"]["deal_breakers"]["description"].lower()
+    for desc in (model_desc, json_schema_desc):
+        assert "refuses" in desc
+        assert "unpaid overtime" in desc
+
+    # Both committed profile files must validate and use noun-phrase deal-breakers
+    for path_str in ("examples/profile.example.json", "benchmarks/profile.benchmark.json"):
+        p = Path(path_str)
+        assert p.exists(), f"{path_str} must exist"
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        profile = CVProfile.model_validate(raw)
+        assert len(profile.deal_breakers) >= 1
+        for entry in profile.deal_breakers:
+            stripped = entry.strip()
+            assert stripped != ""
+            assert not stripped.startswith("No "), f"{path_str} entry should be noun-phrase: {entry!r}"
+            assert not stripped.startswith("Requires "), f"{path_str} entry should be noun-phrase: {entry!r}"
 
 
 def test_extract_cv_template_creates_blank_valid_profile(tmp_path: Path):

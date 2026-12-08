@@ -49,7 +49,11 @@ PROFILE_JSON_SCHEMA: Dict[str, Any] = {
         "deal_breakers": {
             "type": "array",
             "items": {"type": "string"},
-            "description": "Any strict deal breakers (e.g., requires visa sponsorship, no relocation, etc.)",
+            "description": (
+                "Things the candidate refuses, written as the thing to avoid rather than as a rule "
+                "(e.g. 'unpaid overtime', 'relocation outside Europe', 'on-call rotation', "
+                "not 'no unpaid overtime')."
+            ),
         },
         "summary": {
             "type": "string",

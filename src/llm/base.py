@@ -109,6 +109,7 @@ class LLMCallMetrics:
     elapsed_seconds: float = 0.0
     prompt_eval_seconds: float = 0.0
     gen_eval_seconds: float = 0.0
+    load_seconds: float = 0.0
 
 
 def strip_think_blocks(text: str) -> str:
@@ -362,6 +363,8 @@ class BaseLLMProvider(abc.ABC):
         )
         self.settings_hash = compute_settings_hash(self.step_config)
         self.last_metrics: Optional[LLMCallMetrics] = None
+        self.last_raw_output: Optional[Dict[str, Any]] = None
+        self.last_prompt: Optional[str] = None
         self.progress_tracker: Optional[LLMProgressTracker] = None
 
     @property
@@ -395,6 +398,8 @@ class BaseLLMProvider(abc.ABC):
         """
         profile_hash = profile.get_hash()
         self.last_metrics = None
+        self.last_raw_output = None
+        self.last_prompt = None
 
         max_chars = getattr(self.step_config, "max_job_chars", MAX_JOB_CHARS)
         job_text = prepare_untrusted_job_text(job, max_job_chars=max_chars)
@@ -451,6 +456,7 @@ class BaseLLMProvider(abc.ABC):
             job_text,
             evidence_first=self.evidence_first,
         )
+        self.last_prompt = prompt
 
         # 3. Call LLM (retries once on invalid JSON, never on timeout)
         raw_output = self.call_json_with_retry(
@@ -458,6 +464,7 @@ class BaseLLMProvider(abc.ABC):
             system=SYSTEM_INSTRUCTION,
             schema=schema,
         )
+        self.last_raw_output = raw_output
 
         safety_limit_hit = _check_safety_limits_reached(raw_output, self.safety_limits)
 

@@ -163,8 +163,10 @@ class OllamaProvider(BaseLLMProvider):
         eval_count = int(final_data.get("eval_count", tokens_generated) or tokens_generated)
         prompt_eval_dur_ns = float(final_data.get("prompt_eval_duration", 0) or 0)
         eval_dur_ns = float(final_data.get("eval_duration", 0) or 0)
+        load_dur_ns = float(final_data.get("load_duration", 0) or 0)
         prompt_eval_seconds = prompt_eval_dur_ns / 1e9 if prompt_eval_dur_ns > 0 else 0.0
         gen_eval_seconds = eval_dur_ns / 1e9 if eval_dur_ns > 0 else 0.0
+        load_seconds = load_dur_ns / 1e9 if load_dur_ns > 0 else 0.0
 
         prompt_tok_s = (
             prompt_eval_count / prompt_eval_seconds
@@ -185,16 +187,19 @@ class OllamaProvider(BaseLLMProvider):
             elapsed_seconds=elapsed,
             prompt_eval_seconds=prompt_eval_seconds,
             gen_eval_seconds=gen_eval_seconds,
+            load_seconds=load_seconds,
         )
         logger.info(
-            "Ollama generation (%s): prompt=%d tok (%.1f tok/s, %.2fs), gen=%d tok (%.1f tok/s, %.2fs), elapsed=%.2fs",
+            "Ollama generation (%s): prompt=%d tok (prompt_eval_count=%d, %.1f tok/s, %.2fs), gen=%d tok (%.1f tok/s, %.2fs), load=%.2fs, elapsed=%.2fs",
             self.model_name,
+            prompt_eval_count,
             prompt_eval_count,
             prompt_tok_s,
             prompt_eval_seconds,
             eval_count,
             gen_tok_s,
             gen_eval_seconds,
+            load_seconds,
             elapsed,
         )
 

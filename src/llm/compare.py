@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import logging
 import math
+import os
 from pathlib import Path
 import statistics
 import time
@@ -17,7 +18,8 @@ from src.db import Database
 from src.labels import VALID_LABELS, load_labels_yaml, summarize_labels
 from src.llm import get_llm_provider
 from src.llm.base import BaseLLMProvider
-from src.llm.lifecycle import ModelLifecycleManager
+from src.llm.lifecycle import ModelLifecycleManager, get_ollama_running_model_info
+from src.llm.ollama_provider import OllamaProvider
 from src.llm.progress import LLMProgressTracker
 from src.models import CVProfile, Job, ScoreResult
 from src.report.generator import escape_markdown
@@ -36,9 +38,36 @@ __all__ = [
     "rank_disagreements",
     "compute_label_agreement",
     "estimate_comparison_seconds",
+    "extract_prompt_section_order",
+    "shared_prefix_length",
     "run_model_comparison",
     "generate_compare_report",
 ]
+
+
+def extract_prompt_section_order(prompt: str) -> List[str]:
+    """Return ordered list of prompt section names detected in `prompt` (never returns text)."""
+    markers = [
+        ("INSTRUCTIONS:", "instructions", False),
+        ("ILLUSTRATIVE EXAMPLES", "examples", False),
+        ("CANDIDATE PROFILE:", "profile", False),
+        ("JOB DETAILS", "job details", False),
+        ("\n<job_description>", "job text", True),
+    ]
+    found: List[Tuple[int, str]] = []
+    for marker, label, use_rfind in markers:
+        pos = prompt.rfind(marker) if use_rfind else prompt.find(marker)
+        if pos < 0 and label == "job text":
+            pos = prompt.rfind("<job_description>")
+        if pos >= 0:
+            found.append((pos, label))
+    found.sort(key=lambda pair: pair[0])
+    return [label for _, label in found]
+
+
+def shared_prefix_length(prompt_a: str, prompt_b: str) -> int:
+    """Return the character length of the identical leading substring shared by two prompts."""
+    return len(os.path.commonprefix([prompt_a, prompt_b]))
 
 
 def assign_average_ranks(values: List[float]) -> List[float]:
@@ -99,6 +128,15 @@ class ModelRunStats:
     gen_tokens_samples: List[int] = field(default_factory=list)
     prompt_eval_seconds_samples: List[float] = field(default_factory=list)
     gen_eval_seconds_samples: List[float] = field(default_factory=list)
+    load_seconds_samples: List[float] = field(default_factory=list)
+    # In-memory benchmark diagnostics only (never logged or written outside benchmark reports)
+    raw_outputs: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    unverified_deal_breaker_quotes: Dict[str, str] = field(default_factory=dict)
+    prompt_sections_order: List[str] = field(default_factory=list)
+    consecutive_shared_prefix_chars: List[int] = field(default_factory=list)
+    common_prefix_all_chars: Optional[int] = None
+    model_size_bytes: Optional[int] = None
+    model_vram_bytes: Optional[int] = None
 
     @property
     def avg_time_per_job_s(self) -> float:
@@ -140,6 +178,24 @@ class ModelRunStats:
         if not self.gen_eval_seconds_samples:
             return None
         return sum(self.gen_eval_seconds_samples) / len(self.gen_eval_seconds_samples)
+
+    @property
+    def avg_load_seconds(self) -> Optional[float]:
+        if not self.load_seconds_samples:
+            return None
+        return sum(self.load_seconds_samples) / len(self.load_seconds_samples)
+
+    @property
+    def avg_other_overhead_seconds(self) -> Optional[float]:
+        p_s = self.avg_prompt_eval_seconds
+        g_s = self.avg_gen_eval_seconds
+        l_s = self.avg_load_seconds
+        if p_s is None and g_s is None and l_s is None:
+            return None
+        rem = self.avg_time_per_job_s - ((p_s or 0.0) + (g_s or 0.0) + (l_s or 0.0))
+        if -1e-9 < rem < 0.0:
+            return 0.0
+        return rem
 
     @property
     def first_job_prompt_tokens(self) -> Optional[float]:
@@ -348,7 +404,10 @@ def run_model_comparison(
                     step_config=step_cfg,
                     lifecycle=mgr,
                     transport=transport,
+                    clock=clock,
                 )
+
+            seen_prompts: List[str] = []
 
             with LLMProgressTracker(
                 model_name=model_name,
@@ -374,6 +433,18 @@ def run_model_comparison(
                         if getattr(res, "safety_limit_hit", False) is True:
                             stats.safety_limit_hits += 1
 
+                        raw_out = getattr(provider, "last_raw_output", None)
+                        if isinstance(raw_out, dict):
+                            stats.raw_outputs[job.id] = raw_out
+                            if getattr(res, "unverified_deal_breaker", False) is True:
+                                stats.unverified_deal_breaker_quotes[job.id] = str(
+                                    raw_out.get("deal_breaker_quote", "") or ""
+                                ).strip()
+
+                        last_prompt = getattr(provider, "last_prompt", None)
+                        if isinstance(last_prompt, str) and last_prompt:
+                            seen_prompts.append(last_prompt)
+
                         metrics = getattr(provider, "last_metrics", None)
                         if metrics is not None:
                             stats.uncached_calls += 1
@@ -390,6 +461,9 @@ def run_model_comparison(
                                 stats.prompt_eval_seconds_samples.append(metrics.prompt_eval_seconds)
                             if getattr(metrics, "gen_eval_seconds", 0.0) > 0:
                                 stats.gen_eval_seconds_samples.append(metrics.gen_eval_seconds)
+                            stats.load_seconds_samples.append(
+                                float(getattr(metrics, "load_seconds", 0.0) or 0.0)
+                            )
                         else:
                             stats.cached_hits += 1
                             stats.total_time_s += elapsed
@@ -406,6 +480,24 @@ def run_model_comparison(
                         )
                     finally:
                         tracker.finish_job()
+
+            if seen_prompts:
+                stats.prompt_sections_order = extract_prompt_section_order(seen_prompts[0])
+                if len(seen_prompts) >= 2:
+                    stats.consecutive_shared_prefix_chars = [
+                        shared_prefix_length(seen_prompts[i - 1], seen_prompts[i])
+                        for i in range(1, len(seen_prompts))
+                    ]
+                    stats.common_prefix_all_chars = len(os.path.commonprefix(seen_prompts))
+
+            if stats.uncached_calls > 0 and isinstance(provider, OllamaProvider):
+                ps_info = get_ollama_running_model_info(
+                    provider.host,
+                    provider.model_name,
+                    transport=provider.transport,
+                )
+                if ps_info is not None:
+                    stats.model_size_bytes, stats.model_vram_bytes = ps_info
 
             if stats.unverified_deal_breakers > 0:
                 logger.warning(

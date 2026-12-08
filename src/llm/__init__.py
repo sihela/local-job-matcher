@@ -1,6 +1,7 @@
 """LLM backends, scoring engine, lifecycle management, and skill verification."""
 
-from typing import Optional
+import time
+from typing import Callable, Optional
 import httpx
 from src.config import AppConfig, LLMStepConfig
 from src.db import Database
@@ -38,6 +39,7 @@ def get_llm_provider(
     step_config: Optional[LLMStepConfig] = None,
     lifecycle: Optional[ModelLifecycleManager] = None,
     transport: Optional[httpx.BaseTransport] = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> BaseLLMProvider:
     """Instantiate configured LLM provider (Ollama or OpenRouter) for a given step."""
     resolved_step = step or "score"
@@ -50,6 +52,7 @@ def get_llm_provider(
             step=resolved_step,
             step_config=cfg,
             transport=transport,
+            clock=clock,
         )
     return OllamaProvider(
         config,
@@ -58,6 +61,7 @@ def get_llm_provider(
         step_config=cfg,
         lifecycle=lifecycle,
         transport=transport,
+        clock=clock,
     )
 
 

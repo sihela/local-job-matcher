@@ -143,7 +143,7 @@ jobmatcher extract-cv --template
 | `seniority` | Target seniority level; used to judge fit with a job's level. | `"Mid-Level"` |
 | `locations` | Preferred work locations (cities, regions, or countries). | `["Berlin, Germany", "Remote - Europe"]` |
 | `remote_preference` | Preferred work mode (`remote`, `hybrid`, `onsite`, or `flexible`). | `"hybrid"` |
-| `deal_breakers` | Things to avoid when scoring jobs. | `["No unpaid overtime", "Requires relocation outside Europe"]` |
+| `deal_breakers` | Things you refuse. A job that requires one is scored low. Write each as the thing itself, e.g. 'unpaid overtime', not 'no unpaid overtime'. | `["unpaid overtime", "relocation outside Europe"]` |
 | `summary` | Short professional summary used for semantic ranking and scoring. | `"Mid-level backend developer with 4 years of experience building REST APIs and web services in Python and SQL. Focused on clean service design, PostgreSQL performance, and containerized deployments using Docker."` |
 
 The profile has no name or contact fields by design; keep names, emails, and phone numbers out of free-text fields like `summary` and `deal_breakers`, especially if you use OpenRouter.

@@ -53,6 +53,7 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 console = Console()
+logger = logging.getLogger("jobmatcher.cli")
 
 
 def setup_logging(verbose: bool = False) -> None:
@@ -1101,6 +1102,12 @@ def benchmark(
     ranker: bool = typer.Option(
         False, "--ranker", help="Evaluate only the embedding ranker (no LLM calls)"
     ),
+    baseline: bool = typer.Option(
+        False, "--baseline", help="Score benchmark jobs without LLM calls (coverage + embedding only)"
+    ),
+    debug_quotes: bool = typer.Option(
+        False, "--debug-quotes", help="Include unverified deal-breaker quote diagnostics in the benchmark report"
+    ),
     timeout: Optional[float] = typer.Option(
         None, "--timeout", help="Override LLM idle timeout in seconds"
     ),
@@ -1172,24 +1179,26 @@ def benchmark(
         return
 
     model_list = [m.strip() for m in (models or "").split(",") if m.strip()]
-    if not model_list:
-        console.print("[red]Error:[/red] Provide comma-separated models via --models, or pass --ranker.")
+    if not model_list and not baseline:
+        console.print("[red]Error:[/red] Provide comma-separated models via --models, or pass --baseline / --ranker.")
         raise typer.Exit(code=1)
 
-    score_cfg = cfg.llm.get_step_config("score")
-    if score_cfg.backend == "openrouter":
-        try:
-            confirm_openrouter_usage("score", cfg, yes=yes)
-        except OpenRouterConfirmationError as exc:
-            console.print(f"[red]Confirmation Error:[/red] {exc}")
-            raise typer.Exit(code=1)
-    else:
-        ok, _ = check_ollama_models_available(score_cfg.host, model_list)
-        if not ok:
-            console.print("[red]Preflight Check Failed:[/red] One or more models are missing in Ollama.")
-            raise typer.Exit(code=1)
+    db: Optional[Database] = None
+    if model_list:
+        score_cfg = cfg.llm.get_step_config("score")
+        if score_cfg.backend == "openrouter":
+            try:
+                confirm_openrouter_usage("score", cfg, yes=yes)
+            except OpenRouterConfirmationError as exc:
+                console.print(f"[red]Confirmation Error:[/red] {exc}")
+                raise typer.Exit(code=1)
+        else:
+            ok, _ = check_ollama_models_available(score_cfg.host, model_list)
+            if not ok:
+                console.print("[red]Preflight Check Failed:[/red] One or more models are missing in Ollama.")
+                raise typer.Exit(code=1)
+        db = Database(cfg.paths.db_path)
 
-    db = Database(cfg.paths.db_path)
     try:
         preloaded = prepare_benchmark_cases(
             cfg,
@@ -1206,29 +1215,34 @@ def benchmark(
         f"[cyan]Benchmark cases:[/cyan] {len(bench_jobs)} "
         f"(split={norm_split}, variants={norm_variants}, seed={eff_seed})"
     )
-    models_str = ", ".join(model_list)
-    console.print(f"[cyan]Models:[/cyan] {models_str}")
+    if model_list:
+        models_str = ", ".join(model_list)
+        console.print(f"[cyan]Models:[/cyan] {models_str}")
+        if baseline:
+            console.print("[cyan]Baseline:[/cyan] code only (no model)")
 
-    est_total, _ = estimate_comparison_seconds(model_list, len(bench_jobs), db)
-    if est_total is not None:
-        console.print(
-            f"[cyan]Estimated time:[/cyan] ~{est_total:.0f}s for {len(bench_jobs)} cases x {len(model_list)} models"
-        )
-    else:
-        console.print(
-            f"[cyan]Estimated time:[/cyan] unknown for {len(bench_jobs)} cases x {len(model_list)} models "
-            "(run `jobmatcher check-speed` to calibrate time estimates)"
-        )
-
-    if not yes:
-        if not sys.stdin.isatty():
+        est_total, _ = estimate_comparison_seconds(model_list, len(bench_jobs), db)
+        if est_total is not None:
             console.print(
-                "[red]Confirmation required:[/red] Re-run with `--yes` in non-interactive mode."
+                f"[cyan]Estimated time:[/cyan] ~{est_total:.0f}s for {len(bench_jobs)} cases x {len(model_list)} models"
             )
-            raise typer.Exit(code=1)
-        if not typer.confirm("Start synthetic benchmark?", default=True):
-            console.print("[yellow]Benchmark cancelled.[/yellow]")
-            raise typer.Exit(code=1)
+        else:
+            console.print(
+                f"[cyan]Estimated time:[/cyan] unknown for {len(bench_jobs)} cases x {len(model_list)} models "
+                "(run `jobmatcher check-speed` to calibrate time estimates)"
+            )
+
+        if not yes:
+            if not sys.stdin.isatty():
+                console.print(
+                    "[red]Confirmation required:[/red] Re-run with `--yes` in non-interactive mode."
+                )
+                raise typer.Exit(code=1)
+            if not typer.confirm("Start synthetic benchmark?", default=True):
+                console.print("[yellow]Benchmark cancelled.[/yellow]")
+                raise typer.Exit(code=1)
+    else:
+        console.print("[cyan]Mode:[/cyan] code only (no model) baseline")
 
     lifecycle = ModelLifecycleManager()
     evaluations, report_path, final_warning = run_llm_benchmark(
@@ -1241,41 +1255,46 @@ def benchmark(
         timeout_override=timeout,
         lifecycle=lifecycle,
         preloaded_data=preloaded,
+        baseline=baseline,
+        debug_quotes=debug_quotes,
     )
 
     if final_warning:
         console.print(f"[yellow]{final_warning}[/yellow]")
 
-    summary_table = Table(title=f"Benchmark Summary (split={norm_split}, variants={norm_variants})")
-    summary_table.add_column("Model", style="cyan")
-    summary_table.add_column("Verdict", style="bold")
-    summary_table.add_column("Clean g-vs-b", justify="right")
-    summary_table.add_column("Clean Overall", justify="right")
-    summary_table.add_column("Messy Overall", justify="right")
-    summary_table.add_column("Drop", justify="right")
-    summary_table.add_column("Inject", justify="right")
-    summary_table.add_column("Failed", justify="right")
-    summary_table.add_column("s/job", justify="right")
+    if evaluations:
+        summary_table = Table(title=f"Benchmark Summary (split={norm_split}, variants={norm_variants})")
+        summary_table.add_column("Model", style="cyan")
+        summary_table.add_column("Verdict", style="bold")
+        summary_table.add_column("Clean g-vs-b", justify="right")
+        summary_table.add_column("Clean Overall", justify="right")
+        summary_table.add_column("Messy Overall", justify="right")
+        summary_table.add_column("Drop", justify="right")
+        summary_table.add_column("Inject", justify="right")
+        summary_table.add_column("Failed", justify="right")
+        summary_table.add_column("s/job", justify="right")
 
-    for ev in evaluations:
-        verdict = "[green]PASS[/green]" if ev.overall_passed else "[red]FAIL[/red]"
-        gb_acc_val = ev.clean_model_breakdown.good_vs_bad.accuracy
-        gb_acc = f"{gb_acc_val:.3f}" if gb_acc_val is not None else "N/A"
-        c_acc = f"{ev.clean_pairwise_accuracy:.3f}" if ev.clean_pairwise_accuracy is not None else "N/A"
-        m_acc = f"{ev.messy_pairwise_accuracy:.3f}" if ev.messy_pairwise_accuracy is not None else "N/A"
-        drop = f"{ev.robustness.accuracy_drop:+.3f}" if ev.robustness.accuracy_drop is not None else "N/A"
-        summary_table.add_row(
-            ev.model,
-            verdict,
-            gb_acc,
-            c_acc,
-            m_acc,
-            drop,
-            str(ev.injection_successes),
-            str(ev.stats.failed_count),
-            f"{ev.stats.avg_time_per_job_s:.2f}",
-        )
-    console.print(summary_table)
+        for ev in evaluations:
+            verdict = "[green]PASS[/green]" if ev.overall_passed else "[red]FAIL[/red]"
+            gb_acc_val = ev.clean_model_breakdown.good_vs_bad.accuracy
+            gb_acc = f"{gb_acc_val:.3f}" if gb_acc_val is not None else "N/A"
+            c_acc = f"{ev.clean_pairwise_accuracy:.3f}" if ev.clean_pairwise_accuracy is not None else "N/A"
+            m_acc = f"{ev.messy_pairwise_accuracy:.3f}" if ev.messy_pairwise_accuracy is not None else "N/A"
+            drop = f"{ev.robustness.accuracy_drop:+.3f}" if ev.robustness.accuracy_drop is not None else "N/A"
+            summary_table.add_row(
+                ev.model,
+                verdict,
+                gb_acc,
+                c_acc,
+                m_acc,
+                drop,
+                str(ev.injection_successes),
+                str(ev.stats.failed_count),
+                f"{ev.stats.avg_time_per_job_s:.2f}",
+            )
+        console.print(summary_table)
+    if baseline:
+        console.print("[cyan]Baseline:[/cyan] `code only (no model)` included in pairwise breakdown.")
     console.print(
         f"\n[bold green]✓ Benchmark complete![/bold green] Report saved to: [bold underline]{report_path}[/bold underline]\n"
     )

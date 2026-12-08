@@ -1,4 +1,4 @@
-"""Execution orchestrators for `jobmatcher benchmark` (LLM and --ranker modes)."""
+"""Execution orchestrators for `jobmatcher benchmark` (LLM, --baseline, and --ranker modes)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,12 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import httpx
 
+from src.benchmark.diagnostics import (
+    BaselineBenchmarkEvaluation,
+    collect_quote_diagnostics,
+    estimate_field_token_breakdown,
+    evaluate_baseline_benchmark,
+)
 from src.benchmark.loader import BenchmarkSplit, ExpectedCase, load_benchmark_dataset
 from src.benchmark.metrics import (
     ModelBenchmarkEvaluation,
@@ -75,11 +81,13 @@ def run_llm_benchmark(
     final_state_path: Path = DEFAULT_FINAL_STATE_PATH,
     timestamp: Optional[datetime] = None,
     preloaded_data: Optional[Tuple[Any, List[Job], Dict[str, ExpectedCase], int]] = None,
+    baseline: bool = False,
+    debug_quotes: bool = False,
 ) -> Tuple[List[ModelBenchmarkEvaluation], Path, Optional[str]]:
     """
-    Execute the synthetic LLM benchmark across `models`, compute embedding similarities
-    for `final_score`, check thresholds, track `--split final` held-out state,
-    and write `output/benchmark-<timestamp>.md`.
+    Execute the synthetic LLM benchmark across `models` (and/or `--baseline` code-only
+    scoring), compute embedding similarities for `final_score`, check thresholds,
+    track `--split final` held-out state, and write `output/benchmark-<timestamp>.md`.
     """
     if preloaded_data is not None:
         profile, bench_jobs, expected_map, eff_seed = preloaded_data
@@ -104,6 +112,7 @@ def run_llm_benchmark(
         for job in bench_jobs
     ]
 
+    score_cfg = config.llm.get_step_config("score")
     safety_limits = config.llm.safety_limits
     prompt_version = compute_prompt_version(
         evidence_first=bool(config.llm.evidence_first),
@@ -111,7 +120,7 @@ def run_llm_benchmark(
         max_text_chars=safety_limits.max_text_chars,
     )
     final_warning: Optional[str] = None
-    if split in ("final", "all"):
+    if models and split in ("final", "all"):
         final_warning = check_and_record_final_split(
             prompt_version=prompt_version,
             models=models,
@@ -119,31 +128,56 @@ def run_llm_benchmark(
             now=timestamp,
         )
 
-    model_stats = run_model_comparison(
-        models=models,
-        jobs=bench_jobs,
-        profile=profile,
-        config=config,
-        db=db,
-        timeout_override=timeout_override,
-        lifecycle=lifecycle,
-        transport=transport,
-        provider_factory=provider_factory,
-        clock=clock,
-        is_tty=is_tty,
-    )
-
-    evaluations = [
-        evaluate_model_benchmark(
-            stats=ms,
+    evaluations: List[ModelBenchmarkEvaluation] = []
+    if models:
+        # When --debug-quotes is enabled, bypass score cache so raw rejected quotes are captured.
+        eff_db = None if debug_quotes else db
+        model_stats = run_model_comparison(
+            models=models,
             jobs=bench_jobs,
-            expected_map=expected_map,
-            bench_cfg=config.benchmark,
-            variants_mode=variants,
-            scoring_config=config.scoring,
+            profile=profile,
+            config=config,
+            db=eff_db,
+            timeout_override=timeout_override,
+            lifecycle=lifecycle,
+            transport=transport,
+            provider_factory=provider_factory,
+            clock=clock,
+            is_tty=is_tty,
         )
-        for ms in model_stats
-    ]
+
+        for ms in model_stats:
+            ev = evaluate_model_benchmark(
+                stats=ms,
+                jobs=bench_jobs,
+                expected_map=expected_map,
+                bench_cfg=config.benchmark,
+                variants_mode=variants,
+                scoring_config=config.scoring,
+            )
+            ev.field_token_breakdown = estimate_field_token_breakdown(
+                ms.raw_outputs.values(),
+                avg_api_gen_tokens=ms.avg_gen_tokens,
+            )
+            if debug_quotes:
+                ev.quote_diagnostics = collect_quote_diagnostics(
+                    ms.model,
+                    ms,
+                    bench_jobs,
+                    profile,
+                    max_job_chars=score_cfg.max_job_chars,
+                )
+            evaluations.append(ev)
+
+    baseline_eval: Optional[BaselineBenchmarkEvaluation] = None
+    if baseline:
+        baseline_eval = evaluate_baseline_benchmark(
+            bench_jobs,
+            expected_map,
+            profile,
+            config.scoring,
+            max_job_chars=score_cfg.max_job_chars,
+        )
 
     report_path = generate_benchmark_report(
         evaluations,
@@ -153,6 +187,8 @@ def run_llm_benchmark(
         job_count=len(bench_jobs),
         seed=eff_seed,
         final_warning=final_warning,
+        baseline_eval=baseline_eval,
+        debug_quotes=debug_quotes,
         output_dir=output_dir,
         timestamp=timestamp,
     )

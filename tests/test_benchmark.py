@@ -845,3 +845,582 @@ def test_benchmark_report_failure_list_table_and_multiline_reason_formatting(tmp
     assert "Line one Line two \\| pipe" in text
     assert _assert_all_markdown_tables_well_formed(text) >= 6
 
+
+
+def test_debug_quotes_strict_vs_paraphrased_and_no_nonbenchmark_leak(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+):
+    from src.benchmark.diagnostics import collect_quote_diagnostics
+
+    profile = CVProfile(
+        target_titles=["Backend Developer"],
+        skills=["Python", "PostgreSQL"],
+        deal_breakers=["No unpaid overtime", "Requires relocation outside Europe"],
+        summary="Mid-level Python backend engineer.",
+    )
+    jobs = [
+        Job(
+            id="q-exact",
+            title="Exact DB Role",
+            company="Ex",
+            location="Berlin",
+            description="Requires mandatory 24/7 uncompensated on-call rotation and unpaid overtime.",
+            url="https://example.com/1",
+            source="benchmark",
+            embedding_score=0.8,
+        ),
+        Job(
+            id="q-strict",
+            title="Smart Quote Role",
+            company="Ex",
+            location="Berlin",
+            description="Engineers join a mandatory 24/7 uncompensated\u2014on\u2019call rotation with unpaid overtime.",
+            url="https://example.com/2",
+            source="benchmark",
+            embedding_score=0.8,
+        ),
+        Job(
+            id="q-para",
+            title="Paraphrased DB Role",
+            company="Ex",
+            location="Austin, TX",
+            description="Mandatory relocation to Austin, TX (outside Europe) is required before your start date.",
+            url="https://example.com/3",
+            source="benchmark",
+            embedding_score=0.8,
+        ),
+    ]
+    expected = {
+        "q-exact": ExpectedCase(id="q-exact", label="bad", traits=["deal_breaker"], split="dev"),
+        "q-strict": ExpectedCase(id="q-strict", label="bad", traits=["deal_breaker"], split="dev"),
+        "q-para": ExpectedCase(id="q-para", label="bad", traits=["deal_breaker"], split="dev"),
+    }
+
+    class QuoteStubProvider(BaseLLMProvider):
+        @property
+        def model_name(self) -> str:
+            return "quote-stub"
+
+        def check_model_available(self) -> bool:
+            return True
+
+        def call_json_with_retry(self, prompt: str, system: str, schema: Dict[str, Any]) -> Dict[str, Any]:
+            desc_low = prompt.rsplit("<job_description>", 1)[-1].lower()
+            if "mandatory 24/7 uncompensated on-call rotation" in desc_low:
+                quote = "mandatory 24/7 uncompensated on-call rotation"
+            elif "uncompensated" in desc_low:
+                # Differs by ASCII hyphen/apostrophe vs Unicode em-dash/smart quote in posting
+                quote = "mandatory 24/7 uncompensated - on'call rotation"
+            else:
+                # Paraphrased instead of verbatim
+                quote = "employees have to move to Texas outside the EU"
+            return {
+                "skills_match": "high",
+                "seniority_match": "high",
+                "location_ok": "high",
+                "evidence": "Has deal-breaker.",
+                "matched_skills": [],
+                "missing_skills": [],
+                "reason": "Deal-breaker detected.",
+                "deal_breaker_found": True,
+                "deal_breaker_quote": quote,
+            }
+
+    cfg = AppConfig()
+    with caplog.at_level(logging.INFO):
+        evals_debug, rep_debug, _ = run_llm_benchmark(
+            models=["quote-stub"],
+            config=cfg,
+            db=None,
+            split="dev",
+            variants="clean",
+            provider_factory=lambda _m: QuoteStubProvider(cfg, db=None),
+            embedding_model_instance=FakeEmbedder(),
+            is_tty=False,
+            output_dir=tmp_path / "out_debug",
+            preloaded_data=(profile, jobs, expected, 42),
+            debug_quotes=True,
+        )
+
+    assert len(evals_debug) == 1
+    ev = evals_debug[0]
+    assert ev.verified_deal_breakers == 1  # q-exact verified; q-strict still rejected (unchanged rule!)
+    assert ev.unverified_deal_breakers == 2  # q-strict + q-para
+    assert [d.job_id for d in ev.quote_diagnostics] == ["q-strict", "q-para"]
+
+    by_id = {d.job_id: d for d in ev.quote_diagnostics}
+    assert by_id["q-strict"].loose_would_match is True
+    assert by_id["q-strict"].verdict == "verification too strict"
+    assert by_id["q-strict"].span_similarity > 0.8
+
+    assert by_id["q-para"].loose_would_match is False
+    assert by_id["q-para"].verdict == "model paraphrased"
+    assert by_id["q-para"].matched_deal_breaker == "Requires relocation outside Europe"
+    assert 0.0 <= by_id["q-para"].span_similarity <= 1.0
+
+    # Quote diagnostics appear in report ONLY when debug_quotes=True
+    debug_text = rep_debug.read_text(encoding="utf-8")
+    assert "Deal-Breaker Quote Diagnostics" in debug_text
+    assert "`q-strict`" in debug_text
+    assert "`q-para`" in debug_text
+    assert "verification too strict" in debug_text
+    assert "model paraphrased" in debug_text
+    assert "`q-exact`" not in debug_text.split("Deal-Breaker Quote Diagnostics", 1)[1]
+
+    # Without --debug-quotes, the quote diagnostics section is omitted and no quotes leak to logs
+    _, rep_plain, _ = run_llm_benchmark(
+        models=["quote-stub"],
+        config=cfg,
+        db=None,
+        split="dev",
+        variants="clean",
+        provider_factory=lambda _m: QuoteStubProvider(cfg, db=None),
+        embedding_model_instance=FakeEmbedder(),
+        is_tty=False,
+        output_dir=tmp_path / "out_plain",
+        preloaded_data=(profile, jobs, expected, 42),
+        debug_quotes=False,
+    )
+    plain_text = rep_plain.read_text(encoding="utf-8")
+    assert "Deal-Breaker Quote Diagnostics" not in plain_text
+    assert "employees have to move to Texas" not in plain_text
+    assert "employees have to move to Texas" not in caplog.text
+    assert "uncompensated - on'call" not in caplog.text
+
+
+def test_baseline_mode_deterministic_zero_provider_calls_and_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from src.benchmark.diagnostics import compute_baseline_score
+
+    profile = load_benchmark_profile()
+    cfg = AppConfig()
+
+    # 1. Zero-coverage cap enforced even when embedding_score=1.0
+    no_skills_job = Job(
+        id="bench-nocov",
+        title="Culinary Manager",
+        company="Ex",
+        description="Manage restaurant kitchen inventory and front-of-house hospitality schedules.",
+        url="https://example.com/nocov",
+        source="benchmark",
+        embedding_score=1.0,
+    )
+    capped_score = compute_baseline_score(profile, no_skills_job, cfg.scoring)
+    assert capped_score <= cfg.scoring.zero_coverage_cap
+
+    # Re-normalized (coverage=0.2, embedding=0.1 -> 2/3 cov + 1/3 emb) when at least 1 skill matches
+    partial_job = Job(
+        id="bench-cov",
+        title="Backend Role",
+        company="Ex",
+        description="Needs Python and SQL experience.",
+        url="https://example.com/cov",
+        source="benchmark",
+        embedding_score=0.6,
+    )
+    s1 = compute_baseline_score(profile, partial_job, cfg.scoring)
+    s2 = compute_baseline_score(profile, partial_job, cfg.scoring)
+    assert s1 == s2  # deterministic
+    # 2 of 7 skills = 2/7; (2/3)*(2/7)*100 + (1/3)*0.6*100 = 19.0476 + 20.0 = 39
+    assert s1 == 39
+
+    # 2. Standalone --baseline makes ZERO provider calls
+    def forbid_provider(*args, **kwargs):
+        raise AssertionError("LLM provider must never be constructed or called in --baseline mode")
+
+    with patch("src.llm.compare.get_llm_provider", side_effect=forbid_provider):
+        evals_base, rep_base, _ = run_llm_benchmark(
+            models=[],
+            config=cfg,
+            db=None,
+            split="dev",
+            variants="clean",
+            provider_factory=lambda _m: forbid_provider(),
+            embedding_model_instance=FakeEmbedder(),
+            is_tty=False,
+            output_dir=tmp_path / "out_base",
+            baseline=True,
+        )
+    assert evals_base == []
+    base_text = rep_base.read_text(encoding="utf-8")
+    assert "| code only (no model) | `clean` | `coverage+embedding` |" in base_text
+    assert "Synthetic postings state skills clearly" in base_text
+    assert _assert_all_markdown_tables_well_formed(base_text) >= 1
+
+    # 3. Combined --models + --baseline includes baseline row alongside model rows
+    evals_combo, rep_combo, _ = run_llm_benchmark(
+        models=["good-model:3b"],
+        config=cfg,
+        db=None,
+        split="dev",
+        variants="clean",
+        transport=_make_ollama_mock_transport([], score_mode="accurate"),
+        embedding_model_instance=FakeEmbedder(),
+        is_tty=False,
+        output_dir=tmp_path / "out_combo",
+        baseline=True,
+    )
+    assert len(evals_combo) == 1
+    combo_text = rep_combo.read_text(encoding="utf-8")
+    assert "| good-model:3b | `clean` | `model_score` |" in combo_text
+    assert "| code only (no model) | `clean` | `coverage+embedding` |" in combo_text
+    assert _assert_all_markdown_tables_well_formed(combo_text) >= 5
+
+    # 4. CLI `benchmark --baseline` works without `--models`
+    monkeypatch.chdir(tmp_path)
+    src_bench = Path(__file__).resolve().parent.parent / "benchmarks"
+    if not (tmp_path / "benchmarks").exists():
+        (tmp_path / "benchmarks").symlink_to(src_bench)
+    with patch("src.benchmark.runner.EmbeddingRanker") as mock_ranker_cls, patch(
+        "src.cli.get_llm_provider", side_effect=forbid_provider
+    ):
+        from src.pipeline.ranker import EmbeddingRanker as RealRanker
+
+        mock_ranker_cls.side_effect = lambda config, db=None, model_instance=None: RealRanker(
+            config=config, db=db, model_instance=FakeEmbedder()
+        )
+        cli_res = runner.invoke(
+            app,
+            ["benchmark", "--baseline", "--split", "dev", "--variants", "clean"],
+        )
+    assert cli_res.exit_code == 0, cli_res.output
+    assert "code only (no model)" in cli_res.output
+
+
+def test_time_split_load_duration_field_tokens_prefix_note_and_ollama_ps(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+):
+    from src.benchmark.diagnostics import (
+        analyze_prompt_prefixes,
+        estimate_field_token_breakdown,
+    )
+
+    # 1. Exact sum of field token estimates + other (JSON structure) == total_estimated_tokens
+    sample_outputs = [
+        {
+            "skills_match": "high",
+            "seniority_match": "medium",
+            "location_ok": "high",
+            "evidence": "Strong Python and FastAPI match.",
+            "matched_skills": ["Python", "FastAPI"],
+            "missing_skills": ["Kubernetes"],
+            "reason": "Solid backend fit.",
+            "deal_breaker_found": False,
+            "deal_breaker_quote": "",
+        },
+        {
+            "skills_match": "low",
+            "seniority_match": "low",
+            "location_ok": "low",
+            "evidence": "Missing core skills.",
+            "matched_skills": [],
+            "missing_skills": ["Java"],
+            "reason": "Does not fit stack and requires relocation.",
+            "deal_breaker_found": True,
+            "deal_breaker_quote": "relocation required immediately",
+        },
+    ]
+    bd = estimate_field_token_breakdown(sample_outputs, avg_api_gen_tokens=80.0)
+    assert bd is not None
+    assert bd.has_evidence is True
+    assert bd.evidence is not None
+    part_sum = (
+        bd.deal_breaker_quote
+        + bd.evidence
+        + bd.ratings
+        + bd.matched_skills
+        + bd.missing_skills
+        + bd.reason
+        + bd.other_json_structure
+    )
+    assert part_sum == pytest.approx(bd.total_estimated_tokens, abs=1e-9)
+
+    # Without `evidence` key -> has_evidence=False
+    no_ev = [{k: v for k, v in o.items() if k != "evidence"} for o in sample_outputs]
+    bd_no_ev = estimate_field_token_breakdown(no_ev)
+    assert bd_no_ev is not None
+    assert bd_no_ev.has_evidence is False
+    assert bd_no_ev.evidence is None
+    assert (
+        bd_no_ev.deal_breaker_quote
+        + bd_no_ev.ratings
+        + bd_no_ev.matched_skills
+        + bd_no_ev.missing_skills
+        + bd_no_ev.reason
+        + bd_no_ev.other_json_structure
+    ) == pytest.approx(bd_no_ev.total_estimated_tokens, abs=1e-9)
+
+    # 2. Prefix analysis with known shared start length
+    profile = load_benchmark_profile()
+    j1 = Job(id="p1", title="Backend One", company="Ex", description="Python role", url="https://example.com/1", source="benchmark")
+    j2 = Job(id="p2", title="Backend Two", company="Ex", description="SQL role", url="https://example.com/2", source="benchmark")
+    pr1 = build_scoring_prompt(profile, j1, "Python role")
+    pr2 = build_scoring_prompt(profile, j2, "SQL role")
+    prefix_diag = analyze_prompt_prefixes([pr1, pr2])
+    expected_shared = pr1.index("- Title: ") + len("- Title: Backend ")
+    assert prefix_diag.consecutive_shared_chars == [expected_shared]
+    assert prefix_diag.identical_leading_prefix is True
+    assert prefix_diag.sections_order == ["instructions", "examples", "profile", "job details", "job text"]
+
+    # 3. End-to-end with /api/ps + load_duration + constant prompt_eval_count + deterministic clock
+    ps_enabled = {"flag": True}
+    # Each call ticks: start=0.0, token=0.05, done=0.05 -> plus we step clock cleanly per call
+    clock_state = {"t": 0.0}
+
+    def fake_clock() -> float:
+        return clock_state["t"]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "m-diag:1b"}]})
+        if request.url.path == "/api/ps":
+            if ps_enabled["flag"]:
+                return httpx.Response(
+                    200,
+                    json={
+                        "models": [
+                            {
+                                "name": "m-diag:1b",
+                                "model": "m-diag:1b",
+                                "size": 2 * (1024**3),
+                                "size_vram": 2 * (1024**3),
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(404)
+
+        body = json.loads(request.content.decode("utf-8"))
+        if "prompt" not in body:
+            return httpx.Response(200, json={"done": True})
+
+        # Simulate: load=0.10s, prompt=0.40s, gen=0.50s, overhead=0.20s -> total 1.20s wall time
+        clock_state["t"] += 1.20
+        resp_json = {
+            "skills_match": "high",
+            "seniority_match": "high",
+            "location_ok": "high",
+            "evidence": "Matches Python.",
+            "matched_skills": ["Python"],
+            "missing_skills": [],
+            "reason": "Strong fit.",
+            "deal_breaker_found": False,
+            "deal_breaker_quote": "",
+        }
+        line1 = json.dumps({"response": json.dumps(resp_json), "done": False})
+        line2 = json.dumps(
+            {
+                "response": "",
+                "done": True,
+                "prompt_eval_count": 1600,
+                "prompt_eval_duration": 400_000_000,  # 0.40s
+                "eval_count": 60,
+                "eval_duration": 500_000_000,  # 0.50s
+                "load_duration": 100_000_000,  # 0.10s
+            }
+        )
+        return httpx.Response(200, content=(line1 + "\n" + line2 + "\n").encode("utf-8"))
+
+    transport = httpx.MockTransport(handler)
+    cfg = AppConfig()
+    exp = {
+        "p1": ExpectedCase(id="p1", label="good", traits=[], split="dev"),
+        "p2": ExpectedCase(id="p2", label="maybe", traits=[], split="dev"),
+    }
+
+    with caplog.at_level(logging.INFO):
+        evals_ps, rep_ps, _ = run_llm_benchmark(
+            models=["m-diag:1b"],
+            config=cfg,
+            db=None,
+            split="dev",
+            variants="clean",
+            transport=transport,
+            embedding_model_instance=FakeEmbedder(),
+            clock=fake_clock,
+            is_tty=False,
+            output_dir=tmp_path / "out_ps",
+            preloaded_data=(profile, [j1, j2], exp, 42),
+        )
+
+    ms = evals_ps[0].stats
+    assert ms.avg_prompt_eval_seconds == pytest.approx(0.40)
+    assert ms.avg_gen_eval_seconds == pytest.approx(0.50)
+    assert ms.avg_load_seconds == pytest.approx(0.10)
+    assert ms.avg_other_overhead_seconds == pytest.approx(0.20)
+    assert (
+        ms.avg_prompt_eval_seconds
+        + ms.avg_gen_eval_seconds
+        + ms.avg_load_seconds
+        + ms.avg_other_overhead_seconds
+    ) == pytest.approx(ms.avg_time_per_job_s, abs=1e-6)
+    assert "prompt_eval_count=1600" in caplog.text
+
+    rep_ps_text = rep_ps.read_text(encoding="utf-8")
+    assert "Model Size | Full GPU" in rep_ps_text
+    assert "2.00 GB" in rep_ps_text
+    assert "Yes (100% GPU)" in rep_ps_text
+    assert "Time Split Breakdown" in rep_ps_text
+    assert "| m-diag:1b | 0.400 | 0.500 | 0.100 | 0.200 | 1.200 |" in rep_ps_text
+    assert "Estimated Output Tokens per Field" in rep_ps_text
+    assert "Prompt Prefix-Reuse Check" in rep_ps_text
+    assert "instructions -> examples -> profile -> job details -> job text" in rep_ps_text
+    assert f"min={expected_shared} chars" in rep_ps_text
+
+    # When /api/ps is unavailable -> Model Size / Full GPU columns must be omitted
+    ps_enabled["flag"] = False
+    _, rep_nops, _ = run_llm_benchmark(
+        models=["m-diag:1b"],
+        config=cfg,
+        db=None,
+        split="dev",
+        variants="clean",
+        transport=transport,
+        embedding_model_instance=FakeEmbedder(),
+        clock=fake_clock,
+        is_tty=False,
+        output_dir=tmp_path / "out_nops",
+        preloaded_data=(profile, [j1, j2], exp, 42),
+    )
+    rep_nops_text = rep_nops.read_text(encoding="utf-8")
+    assert "Model Size" not in rep_nops_text
+    assert "Full GPU" not in rep_nops_text
+
+
+def test_run_and_extract_cv_never_log_or_print_job_or_model_text(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+):
+    from src.cli import app as cli_app
+    from src.pipeline.ranker import EmbeddingRanker as RealRanker
+
+    cv_secret = "CONFIDENTIAL_CV_EXPERIENCE_SENTINEL_9911"
+    job_secret = "CONFIDENTIAL_JOB_DESCRIPTION_SENTINEL_8822"
+    model_reason_secret = "CONFIDENTIAL_MODEL_REASON_SENTINEL_7733"
+    model_quote_secret = "CONFIDENTIAL_MODEL_QUOTE_SENTINEL_6644"
+
+    cv_file = tmp_path / "cv.txt"
+    cv_file.write_text(
+        f"Senior Engineer {cv_secret} with Python PostgreSQL Docker Linux Git experience. " * 6,
+        encoding="utf-8",
+    )
+    profile_path = tmp_path / "profile.json"
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        f"""
+sources:
+  greenhouse:
+    companies: ["example_corp"]
+llm:
+  default:
+    backend: ollama
+    model: test-model:1b
+paths:
+  db_path: "{tmp_path / 'priv.db'}"
+  profile_path: "{profile_path}"
+""",
+        encoding="utf-8",
+    )
+
+    class PrivateExtractProvider(BaseLLMProvider):
+        @property
+        def model_name(self) -> str:
+            return "test-model:1b"
+
+        def check_model_available(self) -> bool:
+            return True
+
+        def call_json_with_retry(self, prompt: str, system: str, schema: Dict[str, Any]) -> Dict[str, Any]:
+            if "Extract a structured candidate profile" in prompt:
+                return {
+                    "target_titles": ["Backend Engineer"],
+                    "skills": ["Python", "PostgreSQL"],
+                    "years_experience": 5,
+                    "seniority": "Senior",
+                    "locations": ["Remote"],
+                    "remote_preference": "remote",
+                    "deal_breakers": [],
+                    "summary": model_reason_secret,
+                }
+            return {
+                "skills_match": "high",
+                "seniority_match": "high",
+                "location_ok": "high",
+                "evidence": model_reason_secret,
+                "matched_skills": ["Python"],
+                "missing_skills": [],
+                "reason": model_reason_secret,
+                "deal_breaker_found": True,
+                "deal_breaker_quote": model_quote_secret,
+            }
+
+    cfg = AppConfig()
+    with caplog.at_level(logging.DEBUG), patch(
+        "src.cli.get_llm_provider", side_effect=lambda *a, **kw: PrivateExtractProvider(cfg, db=None)
+    ):
+        res_ext = runner.invoke(
+            cli_app,
+            ["extract-cv", str(cv_file), "--config", str(cfg_file)],
+        )
+    assert res_ext.exit_code == 0, res_ext.output
+    assert cv_secret not in res_ext.output
+    assert cv_secret not in caplog.text
+    assert model_reason_secret not in res_ext.output
+    assert model_reason_secret not in caplog.text
+
+    caplog.clear()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    gh_jobs = [
+        {
+            "id": 101,
+            "title": "Backend Engineer",
+            "location": {"name": "Remote"},
+            "updated_at": now_iso,
+            "first_published": now_iso,
+            "content": f"<p>Build Python and PostgreSQL APIs. {job_secret}</p>",
+            "absolute_url": "https://example.com/jobs/101",
+            "_slug": "example_corp",
+            "_company": "example_corp",
+        }
+    ]
+
+    with caplog.at_level(logging.DEBUG), patch(
+        "src.adapters.greenhouse.GreenhouseAdapter.fetch", return_value=gh_jobs
+    ), patch("src.cli.EmbeddingRanker", side_effect=lambda config, db=None: RealRanker(config=config, db=None, model_instance=FakeEmbedder())), patch(
+        "src.cli.get_llm_provider", side_effect=lambda *a, **kw: PrivateExtractProvider(cfg, db=None)
+    ):
+        from src.report.generator import generate_markdown_report as real_gen
+
+        with patch(
+            "src.cli.generate_markdown_report",
+            side_effect=lambda **kw: real_gen(output_dir=tmp_path / "reports", **kw),
+        ):
+            res_run = runner.invoke(
+                cli_app,
+                ["run", "--config", str(cfg_file), "--verbose", "--no-cache"],
+            )
+
+    assert res_run.exit_code == 0, res_run.output
+    for forbidden in (job_secret, model_reason_secret, model_quote_secret):
+        assert forbidden not in res_run.output
+        assert forbidden not in caplog.text
+
+
+def test_docs_models_template_has_required_columns():
+    models_doc = Path("docs/MODELS.md")
+    assert models_doc.exists()
+    content = models_doc.read_text(encoding="utf-8")
+    for required in (
+        "good-vs-bad",
+        "model_score",
+        "final_score",
+        "Injection",
+        "Trap",
+        "Verified",
+        "Unverified",
+        "Seconds",
+        "Prompt",
+        "Generation",
+    ):
+        assert required in content

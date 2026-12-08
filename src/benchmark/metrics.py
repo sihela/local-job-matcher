@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from src.benchmark.loader import ExpectedCase
 from src.benchmark.variants import base_job_id, variant_kind
@@ -242,6 +242,8 @@ class ModelBenchmarkEvaluation:
     threshold_checks: List[ThresholdCheck] = field(default_factory=list)
     overall_passed: bool = False
     failures: List[BenchmarkFailure] = field(default_factory=list)
+    quote_diagnostics: List[Any] = field(default_factory=list)
+    field_token_breakdown: Optional[Any] = None
 
 
 def _avg_scores_by_label(

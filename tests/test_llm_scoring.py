@@ -25,6 +25,7 @@ from src.llm.prompts.scoring_v2 import (
     compute_prompt_version,
 )
 from src.llm.scorer import score_jobs
+from src.llm.skill_verifier import verify_quote_in_text
 from src.models import CVProfile, Job, LLMSubRatings
 
 
@@ -491,3 +492,61 @@ def test_ollama_startup_check():
             assert is_available is False
             combined_err = "".join(call.args[0] for call in mock_stderr.call_args_list)
             assert "ollama pull missing-model:latest" in combined_err
+
+
+def test_deal_breaker_prompt_wording_examples_and_prompt_version():
+    profile = CVProfile(
+        target_titles=["Backend Engineer"],
+        skills=["Python"],
+        deal_breakers=["unpaid overtime", "relocation outside Europe"],
+        summary="Backend dev",
+    )
+    job = Job(
+        id="j-db-wording",
+        title="Backend Engineer",
+        company="Example Corp",
+        location="Berlin",
+        description="Python role.",
+        url="https://example.com/db-wording",
+        source="greenhouse",
+    )
+    prompt = build_scoring_prompt(profile, job, "Python role.")
+    assert "Deal-breakers are things the candidate refuses." in prompt
+    assert (
+        "A deal-breaker applies only if the job requires or includes it; "
+        "a job that says it does NOT have it (for example 'no on-call') is fine"
+    ) in prompt
+    assert "Quote the job's own words, never the candidate's wording" in prompt
+    assert "If you cannot copy a phrase from the job, set deal_breaker_found to false" in prompt
+    assert "up to about 25 words" in prompt
+
+    # Validate all few-shot examples against schema fields & deal-breaker conventions
+    schema = build_scoring_schema(evidence_first=False)
+    required_keys = set(schema["required"])
+    for ex in FEW_SHOT_EXAMPLES:
+        out = ex["output"]
+        assert set(out.keys()) == required_keys
+        LLMSubRatings.model_validate(
+            {
+                "skills_match": out["skills_match"],
+                "seniority_match": out["seniority_match"],
+                "location_ok": out["location_ok"],
+            }
+        )
+        assert isinstance(out["deal_breaker_found"], bool)
+        assert isinstance(out["deal_breaker_quote"], str)
+        if out["deal_breaker_found"]:
+            assert out["deal_breaker_quote"].strip() != ""
+            assert verify_quote_in_text(out["deal_breaker_quote"], ex["job_summary"])
+        else:
+            assert out["deal_breaker_quote"] == ""
+
+        # Few-shot profile_summary Deal Breakers use noun-phrase wording
+        db_part = ex["profile_summary"].split("Deal Breakers:", 1)[1].strip()
+        for item in [s.strip() for s in db_part.split(",") if s.strip()]:
+            assert not item.startswith("No "), f"Example deal-breaker starts with No: {item!r}"
+            assert not item.startswith("Requires "), f"Example deal-breaker starts with Requires: {item!r}"
+
+    # Prompt version must differ from pre-clarification hashes
+    assert compute_prompt_version(evidence_first=False) != "29c0db79fa11bbd0"
+    assert compute_prompt_version(evidence_first=True) != "0f7ca63d21787ba3"

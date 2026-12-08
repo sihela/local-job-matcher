@@ -124,7 +124,14 @@ class CVProfile(BaseModel):
     seniority: Optional[str] = None
     locations: List[str] = Field(default_factory=list)
     remote_preference: Optional[str] = None
-    deal_breakers: List[str] = Field(default_factory=list)
+    deal_breakers: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Things the candidate refuses, written as the thing to avoid rather than as a rule "
+            "(e.g. 'unpaid overtime', 'relocation outside Europe', 'on-call rotation', "
+            "not 'no unpaid overtime')."
+        ),
+    )
     summary: str = ""
 
     @property

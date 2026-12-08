@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import sys
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 logger = logging.getLogger("jobmatcher.llm.lifecycle")
@@ -23,6 +23,74 @@ def _model_matches_tag(configured: str, installed_models: List[str]) -> bool:
         m == configured or m == configured_alt or m.startswith(f"{configured}:")
         for m in installed_models
     )
+
+
+def query_ollama_ps(
+    host: str,
+    transport: Optional[httpx.BaseTransport] = None,
+) -> List[Dict[str, Any]]:
+    """Query Ollama /api/ps for currently loaded models and VRAM usage (returns [] on error)."""
+    base_host = host.rstrip("/")
+    url = f"{base_host}/api/ps"
+    client_kwargs: Dict[str, object] = {"timeout": 3.0}
+    if transport is not None:
+        client_kwargs["transport"] = transport
+
+    try:
+        with httpx.Client(**client_kwargs) as client:  # type: ignore[arg-type]
+            resp = client.get(url)
+            if resp.status_code != 200:
+                return []
+            data = resp.json()
+            models = data.get("models", [])
+            return models if isinstance(models, list) else []
+    except Exception:
+        return []
+
+
+def get_ollama_running_model_info(
+    host: str,
+    model_name: str,
+    transport: Optional[httpx.BaseTransport] = None,
+) -> Optional[Tuple[int, int]]:
+    """
+    Return `(size_bytes, size_vram_bytes)` for `model_name` from Ollama `/api/ps`,
+    or `None` if not provided by the API.
+    """
+    ps_models = query_ollama_ps(host, transport=transport)
+    if not ps_models:
+        return None
+
+    alt = f"{model_name}:latest" if ":" not in model_name else model_name
+    matched_entry: Optional[Dict[str, Any]] = None
+    for entry in ps_models:
+        if not isinstance(entry, dict):
+            continue
+        names = [str(entry.get("name") or ""), str(entry.get("model") or "")]
+        if model_name in names or alt in names:
+            matched_entry = entry
+            break
+    if matched_entry is None:
+        for entry in ps_models:
+            if not isinstance(entry, dict):
+                continue
+            names = [n for n in (str(entry.get("name") or ""), str(entry.get("model") or "")) if n]
+            if _model_matches_tag(model_name, names):
+                matched_entry = entry
+                break
+
+    if matched_entry is None:
+        return None
+
+    try:
+        size = int(matched_entry.get("size") or 0)
+        size_vram = int(matched_entry.get("size_vram") or 0)
+    except (TypeError, ValueError):
+        return None
+
+    if size <= 0:
+        return None
+    return size, max(0, size_vram)
 
 
 def check_ollama_models_available(

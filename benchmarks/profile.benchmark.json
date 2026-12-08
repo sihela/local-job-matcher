@@ -21,8 +21,8 @@
   ],
   "remote_preference": "hybrid",
   "deal_breakers": [
-    "No unpaid overtime",
-    "Requires relocation outside Europe"
+    "unpaid overtime",
+    "relocation outside Europe"
   ],
   "summary": "Mid-level backend developer with 4 years of experience building REST APIs and web services in Python and SQL. Focused on clean service design, PostgreSQL performance, and containerized deployments using Docker."
 }
