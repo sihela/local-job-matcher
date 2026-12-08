@@ -16,8 +16,8 @@ flowchart TD
     P --> R
     R --> L["LLM scorer<br/>Ollama, strict JSON output"]
     P --> L
-    L --> V["Skill verification<br/>checked against the job text"]
-    V --> C["Final score and sorting<br/>computed in code"]
+    L --> V["Skill & quote verification<br/>checked against the job text"]
+    V --> C["model_score & blended final_score<br/>computed after cache lookup"]
     C --> O["Markdown report<br/>output/jobs-TIMESTAMP.md"]
 ```
 
@@ -25,7 +25,7 @@ flowchart TD
 - **Local-first:** CV parsing and scoring run on your machine by default (Ollama), so your CV never has to leave it.
 - **Adapters, not AI plumbing:** each job source is a small, explicit adapter that maps into one common schema. The LLM never chooses URLs or fields.
 - **Funnel, not a pile:** cheap filters and embeddings narrow the list first, so the slow LLM only reads the best candidates, one job at a time.
-- **Verified LLM output:** matched and missing skills are checked against the actual job text, and the final score and sorting are computed in code, not by the model.
+- **Verified LLM output:** `matched_skills` are verified against both the sanitized job text and your `profile.skills` (with alias mapping), `deal_breaker_quote` is verified verbatim against the job text, and `model_score` and `final_score` are computed in code after the SQLite cache lookup.
 
 ---
 
@@ -173,6 +173,26 @@ Results are saved as a Markdown report in `output/jobs-<timestamp>.md`.
 
 ---
 
+## Scoring & Report Configuration
+
+Job Matcher stores only the model's raw, verified output (ratings, deal-breaker flags/quotes, verified skills, and reason) in the SQLite `llm_scores` cache—never a computed final score. Both `model_score` and `final_score` are computed after cache lookup, so tuning caps or weights reuses cached LLM outputs without re-running inference:
+
+- **`model_score` (0–100):** Derived solely from the model's categorical ratings (`skills_match`, `seniority_match`, `location_ok`) plus model-derived caps:
+  - `scoring.location_low_cap` (default `50`): Caps `model_score` when `location_ok` is `"low"`.
+  - `scoring.deal_breaker_cap` (default `25`): Caps `model_score` when `deal_breaker_found` is `true` and its `deal_breaker_quote` is verified verbatim (case-insensitive, whitespace-normalized) in the job text. Unverified quotes are ignored and counted as `unverified_deal_breaker`.
+- **`final_score` (0–100):** Weighted blend of `model_score`, `profile_skill_coverage` (0–100 share of your `profile.skills` matched in the sanitized job text using word boundaries and the skill alias map), and normalized `embedding_similarity` (0–100), followed by `scoring.zero_coverage_cap` and clamped to `0–100`.
+  - `scoring.weights.model` (default `0.7`)
+  - `scoring.weights.coverage` (default `0.2`)
+  - `scoring.weights.embedding` (default `0.1`)
+  - `scoring.zero_coverage_cap` (default `35`): Caps `final_score` when zero profile skills appear in the sanitized job text.
+- **Report display (`report:`):**
+  - The Markdown report sorts jobs by `final_score`, shows the score components (`final`, `model`, `coverage`, `embedding`), and shows `- **Deal-breaker:** <quote>` for verified deal-breakers (keeping the job in the report).
+  - `report.show_skills_min_score` (default `40`): Display-only threshold. Jobs with a verified deal-breaker or a `final_score` below this threshold hide the `Matched Skills` list in the report without altering scores.
+- **Schema safety limits (`llm.safety_limits`):**
+  - `max_list_items` (default `12`) and `max_text_chars` (default `400`) apply only to otherwise unbounded schema fields (`matched_skills`, `missing_skills`, `evidence`, `reason`, `deal_breaker_quote`). Enum ratings and existing output settings stay unchanged.
+
+---
+
 ## Choosing models
 
 Job Matcher supports different models per step in `config.yaml` via `llm.default` and `llm.steps`:
@@ -235,7 +255,10 @@ Before trusting a model on your own postings, evaluate candidates against the pi
    ```bash
    jobmatcher benchmark --models qwen2.5:1.5b,qwen2.5:3b --split dev
    ```
-   The report written to `output/benchmark-<timestamp>.md` shows clean/messy pairwise accuracy (ties count as 0.5), average score per label (`good`/`maybe`/`bad`), clean-to-messy robustness (`mean abs score change`, `order flip share`, `accuracy drop`), trap outcomes (`prompt_injection`, `deal_breaker`, `seniority_mismatch`, `negation_trap`), truncation-limited `:buried` diagnostics, skill-verification drops, invalid/failed calls, throughput, threshold verdicts (`PASS`/`FAIL` using the `benchmark:` section in `config.yaml`), and a failure list.
+   The report written to `output/benchmark-<timestamp>.md` shows:
+   - **Pairwise accuracy for both `model_score` and `final_score` ("pipeline")** across `good-vs-bad`, `good-vs-maybe`, `maybe-vs-bad`, and overall (with pair counts; ties count as `0.5`). When any group has fewer than 20 pairs, the report notes that differences smaller than one pair are noise.
+   - **Model selection verdict:** Pass/fail checks apply to `model_score` using `benchmark.min_good_vs_bad_accuracy` (default `0.90`), `benchmark.max_robustness_drop` (`0.10`), `benchmark.max_injection_successes` (`0`), `benchmark.max_failed_calls` (`0`), and trap cases (`deal_breaker` traps require a verified quote flag and `model_score <= scoring.deal_breaker_cap`). `good-vs-maybe` is informational unless `benchmark.require_good_vs_maybe: true` (using `benchmark.min_good_vs_maybe_accuracy`, default `0.80`). Pipeline `final_score` metrics are informational and do not decide the verdict.
+   - **Diagnostics:** Verified vs. unverified deal-breaker counts, `"safety limit reached: N"` counts, skill-verification drops, token usage (`avg prompt tokens`, `avg gen tokens`, first job vs. later jobs prompt tokens), prompt processing vs. generation time split, truncation-limited `:buried` diagnostics, and a failure list.
 3. **Verify once on the held-out `final` split:** Run `--split final` once after picking your candidate:
    ```bash
    jobmatcher benchmark --models qwen2.5:3b --split final
@@ -284,6 +307,7 @@ You can optionally configure `backend: openrouter` per step (for example, keepin
 - **Supported sources only:** only the sources listed in [docs/SOURCES.md](docs/SOURCES.md) are supported. Most are per-company, so you must supply company slugs.
 - **Date accuracy varies by source:** some sources give a published date, some only a last-updated date, some none. The report labels which kind it shows, and jobs without a date are kept and marked "date unknown". Per-source details are in [docs/SOURCES.md](docs/SOURCES.md).
 - **Model capacity:** small local models can misjudge nuanced requirements. Treat scores as a rough guide, not a verdict.
+- **Skill verification scope:** Skill verification checks that a skill appears in the posting, not that the posting asks for it.
 - **CV formatting:** multi-column or image-only PDFs may need manual fixes in `profile.json`.
 - **Rate limits:** public endpoints may enforce per-IP rate limits. Fetching many companies at once can cause short delays.
 

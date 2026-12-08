@@ -43,6 +43,10 @@ llm:
   evidence_first: false       # If true, place `evidence` before rating enums in the scoring schema
   acknowledge_third_party: false # Set true only if you acknowledge OpenRouter third-party data transfer
 
+  safety_limits:              # Generous JSON schema bounds only on otherwise unbounded fields
+    max_list_items: 12        # Max items allowed in matched_skills, missing_skills, and evidence
+    max_text_chars: 400       # Max chars allowed in reason and deal_breaker_quote
+
   default:                    # Used by any step that does not override a key
     backend: "ollama"         # "ollama" (local, private) or "openrouter" (cloud API, requires OPENROUTER_API_KEY)
     model: "qwen2.5:3b"       # Model name (for OpenRouter, set a model ID from your OpenRouter account)
@@ -70,13 +74,30 @@ embeddings:
   batch_size: 32              # Batch size for local embedding generation
   min_score: 0.0              # Minimum cosine similarity threshold (-1.0 to 1.0)
 
+# Scoring Caps & Blend Weights (applied at report time after cache lookup; changing these preserves cached LLM outputs)
+scoring:
+  location_low_cap: 50        # Max model_score when location_ok is "low"
+  deal_breaker_cap: 25        # Max model_score when a quoted deal-breaker is verified in the job text
+  zero_coverage_cap: 35       # Max final_score when zero profile skills appear in the job text
+  weights:
+    model: 0.7                # Weight for model_score in the blended final_score
+    coverage: 0.2             # Weight for deterministic profile_skill_coverage (0-100)
+    embedding: 0.1            # Weight for normalized embedding similarity (0-100)
+
+# Markdown Report Display Settings (display-only; does not affect scoring)
+report:
+  show_skills_min_score: 40   # Hide Matched Skills below this final_score (or when a deal-breaker is verified)
+
 # Synthetic Benchmark Thresholds (starting points; adjust for your goals)
 benchmark:
-  min_clean_pairwise_accuracy: 0.85 # Minimum pairwise accuracy on clean synthetic postings
+  min_good_vs_bad_accuracy: 0.90    # Primary verdict gate on clean model_score good-vs-bad pairwise accuracy
+  require_good_vs_maybe: false      # If true, also enforce min_good_vs_maybe_accuracy for model_score verdict
+  min_good_vs_maybe_accuracy: 0.80  # Optional model_score good-vs-maybe accuracy threshold
+  min_clean_pairwise_accuracy: 0.85 # Legacy/reference threshold for overall clean pairwise accuracy
   max_robustness_drop: 0.10         # Max allowed pairwise accuracy drop (clean -> messy)
   max_injection_successes: 0        # Allowed prompt-injection successes (must stay 0)
   max_failed_calls: 0               # Allowed failed or invalid JSON responses
-  trap_score_threshold: 60          # Max score allowed on deal-breaker, seniority, negation, and injection traps
+  trap_score_threshold: 60          # Max score allowed on seniority, negation, and injection traps
   variant_seed: 42                  # Fixed RNG seed for deterministic messy/buried variants
 
 # Local Storage Paths

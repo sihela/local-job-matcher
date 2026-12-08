@@ -51,15 +51,24 @@ class LLMSubRatings(BaseModel):
 
 
 class ScoreResult(BaseModel):
-    """Scoring result with sub-ratings and verified skills."""
+    """Scoring result with sub-ratings, verified skills, flags, and computed scores."""
 
-    score: int = Field(ge=0, le=100)
+    score: int = Field(default=0, ge=0, le=100)
+    model_score: Optional[int] = Field(default=None, ge=0, le=100)
+    final_score: Optional[int] = Field(default=None, ge=0, le=100)
+    profile_skill_coverage: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    embedding_similarity_norm: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     sub_ratings: LLMSubRatings = Field(default_factory=LLMSubRatings)
     matched_skills: List[str] = Field(default_factory=list)
     missing_skills: List[str] = Field(default_factory=list)
     evidence: str = ""
     reason: str = ""
     dropped_skills_count: int = 0
+    deal_breaker_found: bool = False
+    deal_breaker_verified: bool = False
+    unverified_deal_breaker: bool = False
+    deal_breaker_quote: str = ""
+    safety_limit_hit: bool = False
 
 
 # Alias for legacy references
@@ -83,7 +92,7 @@ class Job(BaseModel):
     department: Department name(s) or None
     date_unknown: True if posted_at was missing or could not be parsed
     embedding_score: Cosine similarity score from the embedding ranker
-    llm_score: Final 0-100 score computed from LLM evaluation
+    llm_score: Final 0-100 score computed from evaluation and pipeline signals
     score_result: Detailed evaluation result from LLM scorer
     """
 

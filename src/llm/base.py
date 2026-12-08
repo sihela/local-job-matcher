@@ -10,7 +10,7 @@ import logging
 import re
 from typing import Any, Dict, List, Optional
 from src.adapters.base import clean_html
-from src.config import AppConfig, LLMStepConfig
+from src.config import AppConfig, LLMSafetyLimitsConfig, LLMStepConfig, ScoringConfig
 from src.db import Database
 from src.llm.progress import LLMProgressTracker
 from src.llm.prompts.scoring_v2 import (
@@ -20,7 +20,13 @@ from src.llm.prompts.scoring_v2 import (
     compute_prompt_version,
     format_few_shot_examples,
 )
-from src.llm.skill_verifier import filter_verified_skills
+from src.llm.skill_verifier import (
+    compute_profile_skill_coverage,
+    filter_matched_skills,
+    filter_verified_skills,
+    strip_injection_spans,
+    verify_quote_in_text,
+)
 from src.models import CVProfile, Job, LLMSubRatings, ScoreResult
 
 logger = logging.getLogger("jobmatcher.llm")
@@ -40,7 +46,7 @@ def compute_settings_hash(step_config: LLMStepConfig) -> str:
     """
     Compute a deterministic hash of LLM generation settings that affect output:
     temperature, num_ctx, num_predict, max_job_chars, thinking.
-    Excludes operational keys like timeouts, keep_alive, and host.
+    Excludes operational keys (timeouts, keep_alive, host) and scoring weights/caps.
     """
     payload = json.dumps(
         {
@@ -101,6 +107,8 @@ class LLMCallMetrics:
     prompt_tok_s: float = 0.0
     gen_tok_s: float = 0.0
     elapsed_seconds: float = 0.0
+    prompt_eval_seconds: float = 0.0
+    gen_eval_seconds: float = 0.0
 
 
 def strip_think_blocks(text: str) -> str:
@@ -110,14 +118,11 @@ def strip_think_blocks(text: str) -> str:
     """
     if not text:
         return ""
-    # Remove closed <think>...</think> blocks (case-insensitive)
     cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.IGNORECASE | re.DOTALL).strip()
-    # Handle case where </think> appears without opening <think> (e.g. prompt ended with <think>)
     if "</think>" in cleaned.lower():
         parts = re.split(r"</think>", cleaned, maxsplit=1, flags=re.IGNORECASE)
         if len(parts) == 2 and parts[1].strip():
             cleaned = parts[1].strip()
-    # Strip markdown code fences around JSON if present
     fence_match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", cleaned, flags=re.IGNORECASE | re.DOTALL)
     if fence_match:
         cleaned = fence_match.group(1).strip()
@@ -149,7 +154,7 @@ def build_scoring_prompt(
     evidence_first: bool = False,
 ) -> str:
     """
-    Construct scoring prompt with static parts first (instructions, 2 synthetic examples,
+    Construct scoring prompt with static parts first (instructions, synthetic examples,
     candidate profile summary) and untrusted job text last.
     """
     examples_block = format_few_shot_examples(evidence_first=evidence_first)
@@ -195,34 +200,143 @@ def _is_location_incompatible(location_ok: Any) -> bool:
     return False
 
 
-def compute_final_score(
+def normalize_embedding_similarity(embedding_score: Optional[float]) -> float:
+    """Normalize cosine similarity into [0.0, 1.0] identically across `run` and `benchmark`."""
+    if embedding_score is None:
+        return 0.0
+    return max(0.0, min(1.0, float(embedding_score)))
+
+
+def compute_model_score(
     sub_ratings: LLMSubRatings,
-    verified_matched: List[str],
-    verified_missing: List[str],
+    *,
+    deal_breaker_verified: bool = False,
+    scoring_config: Optional[ScoringConfig] = None,
 ) -> int:
     """
-    Compute final 0-100 score in code after skill verification.
-
-    Formula weights:
-    - 55% Skills Match (adjusted if no matched skills verified while missing skills exist)
-    - 30% Seniority Match
-    - 15% Location Compatibility
+    Compute model_score (0-100) from the model's ratings plus model-derived caps
+    (location_low_cap and verified deal_breaker_cap). Nothing else.
     """
+    cfg = scoring_config or ScoringConfig()
     skills_val = _rating_to_numeric(sub_ratings.skills_match)
     seniority_val = _rating_to_numeric(sub_ratings.seniority_match)
     location_val = _rating_to_numeric(sub_ratings.location_ok, is_location=True)
 
-    # Skill verification adjustment: if LLM claimed skills that weren't verified, penalize
-    if len(verified_matched) == 0 and len(verified_missing) > 0:
-        skills_val = min(skills_val, 3.0)
-
     raw_score = (skills_val * 5.5) + (seniority_val * 3.0) + (location_val * 1.5)
 
-    # Location incompatibility penalty cap
     if _is_location_incompatible(sub_ratings.location_ok):
-        raw_score = min(raw_score, 65.0)
+        raw_score = min(raw_score, float(cfg.location_low_cap))
+
+    if deal_breaker_verified:
+        raw_score = min(raw_score, float(cfg.deal_breaker_cap))
 
     return max(0, min(100, int(round(raw_score))))
+
+
+def compute_final_score(
+    model_score: int,
+    profile_skill_coverage: float,
+    embedding_similarity: float,
+    *,
+    has_profile_skills: bool = True,
+    matched_profile_skills_count: Optional[int] = None,
+    scoring_config: Optional[ScoringConfig] = None,
+) -> int:
+    """
+    Compute pipeline final_score (0-100) by blending model_score,
+    profile_skill_coverage, and normalized embedding_similarity, then applying
+    zero_coverage_cap when no profile skill appears in the job text, clamped to 0-100.
+    """
+    cfg = scoring_config or ScoringConfig()
+    w = cfg.weights
+    w_sum = float(w.model + w.coverage + w.embedding)
+    if w_sum <= 0.0:
+        wm, wc, we = 1.0, 0.0, 0.0
+    else:
+        wm = float(w.model) / w_sum
+        wc = float(w.coverage) / w_sum
+        we = float(w.embedding) / w_sum
+
+    cov_norm = max(0.0, min(1.0, float(profile_skill_coverage)))
+    emb_norm = max(0.0, min(1.0, float(embedding_similarity)))
+    blended = (wm * float(model_score)) + (wc * cov_norm * 100.0) + (we * emb_norm * 100.0)
+
+    zero_matched = (
+        matched_profile_skills_count == 0
+        if matched_profile_skills_count is not None
+        else cov_norm <= 0.0
+    )
+    if has_profile_skills and zero_matched:
+        blended = min(blended, float(cfg.zero_coverage_cap))
+
+    return max(0, min(100, int(round(blended))))
+
+
+def apply_scoring_to_result(
+    result: ScoreResult,
+    profile: CVProfile,
+    job: Job,
+    scoring_config: Optional[ScoringConfig] = None,
+    *,
+    max_job_chars: int = MAX_JOB_CHARS,
+) -> ScoreResult:
+    """
+    Compute `model_score`, `profile_skill_coverage`, `embedding_similarity_norm`,
+    and `final_score` from raw verified output, profile skills, and job data.
+    """
+    cfg = scoring_config or ScoringConfig()
+    job_text = clean_html(job.description)
+    if len(job_text) > max_job_chars:
+        job_text = job_text[:max_job_chars]
+    full_job_context = f"{job.title}\n{job_text}" if job_text else job.title
+
+    has_profile_skills = any(s.strip() for s in profile.skills)
+    coverage, matched_count = compute_profile_skill_coverage(profile.skills, full_job_context)
+    emb_norm = normalize_embedding_similarity(job.embedding_score)
+
+    m_score = compute_model_score(
+        result.sub_ratings,
+        deal_breaker_verified=result.deal_breaker_verified,
+        scoring_config=cfg,
+    )
+    f_score = compute_final_score(
+        m_score,
+        coverage,
+        emb_norm,
+        has_profile_skills=has_profile_skills,
+        matched_profile_skills_count=matched_count,
+        scoring_config=cfg,
+    )
+    return result.model_copy(
+        update={
+            "score": f_score,
+            "model_score": m_score,
+            "final_score": f_score,
+            "profile_skill_coverage": round(coverage, 4),
+            "embedding_similarity_norm": round(emb_norm, 4),
+        }
+    )
+
+
+def _check_safety_limits_reached(
+    raw_output: Dict[str, Any],
+    safety_limits: LLMSafetyLimitsConfig,
+) -> bool:
+    """Return True if any list or free-text field reached its configured safety limit."""
+    max_items = int(safety_limits.max_list_items)
+    max_chars = int(safety_limits.max_text_chars)
+
+    for list_field in ("matched_skills", "missing_skills"):
+        val = raw_output.get(list_field)
+        if isinstance(val, list) and len(val) >= max_items:
+            return True
+
+    for text_field in ("evidence", "reason", "deal_breaker_quote"):
+        val = raw_output.get(text_field)
+        if isinstance(val, str) and len(val) >= max_chars:
+            return True
+
+    return False
 
 
 class BaseLLMProvider(abc.ABC):
@@ -240,7 +354,12 @@ class BaseLLMProvider(abc.ABC):
         self.step = step
         self.step_config = step_config or config.llm.get_step_config(step)
         self.evidence_first = bool(getattr(config.llm, "evidence_first", False))
-        self.prompt_version = compute_prompt_version(evidence_first=self.evidence_first)
+        self.safety_limits = getattr(config.llm, "safety_limits", LLMSafetyLimitsConfig())
+        self.prompt_version = compute_prompt_version(
+            evidence_first=self.evidence_first,
+            max_list_items=self.safety_limits.max_list_items,
+            max_text_chars=self.safety_limits.max_text_chars,
+        )
         self.settings_hash = compute_settings_hash(self.step_config)
         self.last_metrics: Optional[LLMCallMetrics] = None
         self.progress_tracker: Optional[LLMProgressTracker] = None
@@ -270,9 +389,9 @@ class BaseLLMProvider(abc.ABC):
         """
         Score a single job against candidate profile.
 
-        Checks SQLite cache first. Truncates job text, calls LLM, verifies skills,
-        computes final score in code, and caches successful result in SQLite.
-        Logs only counts and timings (never CV, profile, or job text).
+        Checks SQLite cache for raw verified model output first, then computes
+        model_score and final_score after cache lookup using current scoring config.
+        Logs only counts, job IDs, and timings (never CV, profile, or job text).
         """
         profile_hash = profile.get_hash()
         self.last_metrics = None
@@ -281,7 +400,7 @@ class BaseLLMProvider(abc.ABC):
         job_text = prepare_untrusted_job_text(job, max_job_chars=max_chars)
         job_text_hash = compute_job_text_hash(job, job_text)
 
-        # 1. Check cache
+        # 1. Check cache (stores raw verified model output only, never computed scores)
         if self.db:
             cached = self.db.get_score(
                 source=job.source,
@@ -295,20 +414,37 @@ class BaseLLMProvider(abc.ABC):
             if cached:
                 logger.debug("Cache hit for job %s score", job.id)
                 sub_r = LLMSubRatings.model_validate(cached.get("sub_ratings") or {})
-                return ScoreResult(
-                    score=cached["score"],
+                raw_result = ScoreResult(
+                    score=0,
                     sub_ratings=sub_r,
                     matched_skills=cached["matched_skills"],
                     missing_skills=cached["missing_skills"],
                     evidence=cached.get("evidence", ""),
                     reason=cached["reason"],
                     dropped_skills_count=cached.get("dropped_skills_count", 0),
+                    deal_breaker_found=bool(cached.get("deal_breaker_verified", False)),
+                    deal_breaker_verified=bool(cached.get("deal_breaker_verified", False)),
+                    unverified_deal_breaker=bool(cached.get("unverified_deal_breaker", False)),
+                    deal_breaker_quote=cached.get("deal_breaker_quote", ""),
+                    safety_limit_hit=bool(cached.get("safety_limit_hit", False)),
+                )
+                return apply_scoring_to_result(
+                    raw_result,
+                    profile,
+                    job,
+                    self.config.scoring,
+                    max_job_chars=max_chars,
                 )
 
         # 2. Prepare prompt (static first, untrusted job text last)
         full_job_context = f"{job.title}\n{job_text}"
+        sanitized_job_context = strip_injection_spans(full_job_context)
 
-        schema = build_scoring_schema(evidence_first=self.evidence_first)
+        schema = build_scoring_schema(
+            evidence_first=self.evidence_first,
+            max_list_items=self.safety_limits.max_list_items,
+            max_text_chars=self.safety_limits.max_text_chars,
+        )
         prompt = build_scoring_prompt(
             profile,
             job,
@@ -322,6 +458,8 @@ class BaseLLMProvider(abc.ABC):
             system=SYSTEM_INSTRUCTION,
             schema=schema,
         )
+
+        safety_limit_hit = _check_safety_limits_reached(raw_output, self.safety_limits)
 
         sub_ratings = LLMSubRatings.model_validate(
             {
@@ -338,29 +476,47 @@ class BaseLLMProvider(abc.ABC):
         evidence = str(raw_output.get("evidence", "")).strip()
         reason = str(raw_output.get("reason", "")).strip() or evidence
 
-        # 4. Skill verification against the job text
-        verified_matched = filter_verified_skills(llm_matched, full_job_context)
-        verified_missing = filter_verified_skills(llm_missing, full_job_context)
+        # 4. Skill verification:
+        #    - matched_skills must appear in BOTH the job text and the profile's skills (alias map)
+        #    - missing_skills must appear in the job text
+        verified_matched = filter_matched_skills(llm_matched, full_job_context, profile.skills)
+        verified_missing = filter_verified_skills(llm_missing, sanitized_job_context)
         dropped_count = max(0, len(llm_matched) - len(verified_matched))
 
-        # 5. Compute final score in code after skill verification
-        final_score = compute_final_score(
-            sub_ratings=sub_ratings,
-            verified_matched=verified_matched,
-            verified_missing=verified_missing,
-        )
+        # 5. Deal-breaker quote verification (case-insensitive, whitespace-normalized)
+        raw_db_flag = bool(raw_output.get("deal_breaker_found", False))
+        raw_db_quote = str(raw_output.get("deal_breaker_quote", "") or "").strip()
+        deal_breaker_verified = False
+        unverified_deal_breaker = False
+        verified_db_quote = ""
 
-        result = ScoreResult(
-            score=final_score,
+        if raw_db_flag:
+            if verify_quote_in_text(raw_db_quote, full_job_context):
+                deal_breaker_verified = True
+                verified_db_quote = raw_db_quote
+            else:
+                unverified_deal_breaker = True
+                logger.warning(
+                    "Ignoring unverified deal_breaker_found flag for job id=%s (unverified_deal_breaker=1).",
+                    job.id,
+                )
+
+        raw_result = ScoreResult(
+            score=0,
             sub_ratings=sub_ratings,
             matched_skills=verified_matched,
             missing_skills=verified_missing,
             evidence=evidence,
             reason=reason,
             dropped_skills_count=dropped_count,
+            deal_breaker_found=deal_breaker_verified,
+            deal_breaker_verified=deal_breaker_verified,
+            unverified_deal_breaker=unverified_deal_breaker,
+            deal_breaker_quote=verified_db_quote,
+            safety_limit_hit=safety_limit_hit,
         )
 
-        # 6. Cache successful result in SQLite
+        # 6. Cache raw verified output in SQLite (never computed scores)
         if self.db:
             self.db.save_score(
                 source=job.source,
@@ -370,13 +526,24 @@ class BaseLLMProvider(abc.ABC):
                 prompt_version=self.prompt_version,
                 settings_hash=self.settings_hash,
                 job_text_hash=job_text_hash,
-                score=result.score,
-                matched_skills=result.matched_skills,
-                missing_skills=result.missing_skills,
-                reason=result.reason,
-                sub_ratings=result.sub_ratings.model_dump(),
-                evidence=result.evidence,
-                dropped_skills_count=result.dropped_skills_count,
+                matched_skills=raw_result.matched_skills,
+                missing_skills=raw_result.missing_skills,
+                reason=raw_result.reason,
+                sub_ratings=raw_result.sub_ratings.model_dump(),
+                evidence=raw_result.evidence,
+                dropped_skills_count=raw_result.dropped_skills_count,
+                deal_breaker_found=raw_result.deal_breaker_found,
+                deal_breaker_quote=raw_result.deal_breaker_quote,
+                deal_breaker_verified=raw_result.deal_breaker_verified,
+                unverified_deal_breaker=raw_result.unverified_deal_breaker,
+                safety_limit_hit=raw_result.safety_limit_hit,
             )
 
-        return result
+        # 7. Compute model_score and final_score after cache storage/lookup
+        return apply_scoring_to_result(
+            raw_result,
+            profile,
+            job,
+            self.config.scoring,
+            max_job_chars=max_chars,
+        )

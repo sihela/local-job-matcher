@@ -654,6 +654,7 @@ def run(
 
         # Step 4: LLM Scoring
         scored_jobs: List[Job] = []
+        unverified_deal_breakers = 0
         if dry_run:
             console.print("\n[yellow]--dry-run enabled: Skipping LLM scoring step.[/yellow]")
             scored_jobs = ranked_jobs
@@ -674,8 +675,16 @@ def run(
                     tracker.start_job(idx)
                     try:
                         score_res = provider.score(profile, job)
+                        final_val = getattr(score_res, "final_score", None)
+                        eff_score = (
+                            final_val
+                            if isinstance(final_val, int) and not isinstance(final_val, bool)
+                            else score_res.score
+                        )
+                        if getattr(score_res, "unverified_deal_breaker", False) is True:
+                            unverified_deal_breakers += 1
                         updated = job.model_copy(
-                            update={"llm_score": score_res.score, "score_result": score_res}
+                            update={"llm_score": eff_score, "score_result": score_res}
                         )
                         scored_jobs.append(updated)
                     except LLMTimeoutError as exc:
@@ -696,6 +705,12 @@ def run(
                     finally:
                         tracker.finish_job()
 
+            if unverified_deal_breakers > 0:
+                logger.warning(
+                    "Scoring summary: unverified_deal_breaker=%d (ignored unverified flags).",
+                    unverified_deal_breakers,
+                )
+
             successfully_scored = sum(1 for j in scored_jobs if j.llm_score is not None)
             funnel.successfully_scored = successfully_scored
             funnel.unscored = len(scored_jobs) - successfully_scored
@@ -712,6 +727,9 @@ def run(
             profile=profile,
             model_name=model_label,
             funnel=funnel,
+            scoring_config=cfg.scoring,
+            report_config=cfg.report,
+            max_job_chars=score_cfg.max_job_chars,
         )
 
         # Print Funnel Summary Table
@@ -1231,8 +1249,9 @@ def benchmark(
     summary_table = Table(title=f"Benchmark Summary (split={norm_split}, variants={norm_variants})")
     summary_table.add_column("Model", style="cyan")
     summary_table.add_column("Verdict", style="bold")
-    summary_table.add_column("Clean Acc", justify="right")
-    summary_table.add_column("Messy Acc", justify="right")
+    summary_table.add_column("Clean g-vs-b", justify="right")
+    summary_table.add_column("Clean Overall", justify="right")
+    summary_table.add_column("Messy Overall", justify="right")
     summary_table.add_column("Drop", justify="right")
     summary_table.add_column("Inject", justify="right")
     summary_table.add_column("Failed", justify="right")
@@ -1240,12 +1259,15 @@ def benchmark(
 
     for ev in evaluations:
         verdict = "[green]PASS[/green]" if ev.overall_passed else "[red]FAIL[/red]"
+        gb_acc_val = ev.clean_model_breakdown.good_vs_bad.accuracy
+        gb_acc = f"{gb_acc_val:.3f}" if gb_acc_val is not None else "N/A"
         c_acc = f"{ev.clean_pairwise_accuracy:.3f}" if ev.clean_pairwise_accuracy is not None else "N/A"
         m_acc = f"{ev.messy_pairwise_accuracy:.3f}" if ev.messy_pairwise_accuracy is not None else "N/A"
         drop = f"{ev.robustness.accuracy_drop:+.3f}" if ev.robustness.accuracy_drop is not None else "N/A"
         summary_table.add_row(
             ev.model,
             verdict,
+            gb_acc,
             c_acc,
             m_acc,
             drop,

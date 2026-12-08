@@ -8,6 +8,9 @@ from pathlib import Path
 import re
 from typing import List, Optional, Tuple
 from pydantic import BaseModel
+
+from src.config import ReportConfig, ScoringConfig
+from src.llm.base import MAX_JOB_CHARS, apply_scoring_to_result, normalize_embedding_similarity
 from src.models import CVProfile, Job
 
 logger = logging.getLogger("jobmatcher.report")
@@ -62,21 +65,30 @@ def format_posted_date(job: Job, now: datetime) -> str:
         return "date unknown"
 
 
+def _effective_final_score(job: Job) -> Optional[int]:
+    if job.score_result is not None:
+        if job.score_result.final_score is not None:
+            return job.score_result.final_score
+        if job.llm_score is None:
+            return job.score_result.score
+    return job.llm_score
+
+
 def sort_jobs(jobs: List[Job]) -> Tuple[List[Job], List[Job]]:
     """
     Sort scored jobs in code (never by LLM):
-    1. Final LLM score (descending)
+    1. Final score (descending)
     2. Ties broken by embedding similarity (descending)
     3. Ties broken by newest posted_at date (descending)
 
     Returns:
         (scored_jobs, unscored_jobs)
     """
-    scored: List[Job] = [j for j in jobs if j.llm_score is not None]
-    unscored: List[Job] = [j for j in jobs if j.llm_score is None]
+    scored: List[Job] = [j for j in jobs if _effective_final_score(j) is not None]
+    unscored: List[Job] = [j for j in jobs if _effective_final_score(j) is None]
 
     def scored_sort_key(j: Job):
-        score = j.llm_score or 0
+        score = _effective_final_score(j) or 0
         emb = j.embedding_score or -1.0
         posted = j.posted_at or ""
         return (score, emb, posted)
@@ -98,11 +110,17 @@ def generate_markdown_report(
     funnel: FunnelStats,
     output_dir: str | Path = "output",
     timestamp: Optional[datetime] = None,
+    *,
+    scoring_config: Optional[ScoringConfig] = None,
+    report_config: Optional[ReportConfig] = None,
+    max_job_chars: int = MAX_JOB_CHARS,
 ) -> Path:
     """
     Generate and save a Markdown report with evaluated job matches.
 
-    Escapes third-party text and writes to output/jobs-<timestamp>.md.
+    When `scoring_config` is supplied, recomputes `model_score` and `final_score`
+    at report time from each job's raw verified model output, skill coverage, and
+    embedding similarity, and sorts descending by `final_score`.
     """
     now = timestamp or datetime.now(timezone.utc)
     ts_str = now.strftime("%Y%m%d-%H%M%S")
@@ -110,7 +128,30 @@ def generate_markdown_report(
     out_dir.mkdir(parents=True, exist_ok=True)
     report_file = out_dir / f"jobs-{ts_str}.md"
 
-    scored_jobs, unscored_jobs = sort_jobs(jobs)
+    eff_report_cfg = report_config or ReportConfig()
+
+    prepared_jobs: List[Job] = []
+    for job in jobs:
+        if scoring_config is not None and job.score_result is not None:
+            updated_sr = apply_scoring_to_result(
+                job.score_result,
+                profile,
+                job,
+                scoring_config,
+                max_job_chars=max_job_chars,
+            )
+            prepared_jobs.append(
+                job.model_copy(
+                    update={
+                        "llm_score": updated_sr.final_score,
+                        "score_result": updated_sr,
+                    }
+                )
+            )
+        else:
+            prepared_jobs.append(job)
+
+    scored_jobs, unscored_jobs = sort_jobs(prepared_jobs)
 
     lines: List[str] = []
 
@@ -140,7 +181,9 @@ def generate_markdown_report(
         lines.append("")
 
     for idx, job in enumerate(scored_jobs, 1):
-        score_val = job.llm_score if job.llm_score is not None else 0
+        score_val = _effective_final_score(job)
+        if score_val is None:
+            score_val = 0
         esc_title = escape_markdown(job.title)
         esc_company = escape_markdown(job.company)
         esc_location = escape_markdown(job.location or "Not specified")
@@ -156,21 +199,45 @@ def generate_markdown_report(
         lines.append(f"- **URL**: [{esc_title}]({job.url}) (ID: `{safe_id}`)")
 
         if job.score_result:
-            # Matched skills
-            if job.score_result.matched_skills:
-                esc_matched = [escape_markdown(s) for s in job.score_result.matched_skills]
-                lines.append(f"- **Matched Skills**: {', '.join(esc_matched)}")
+            sr = job.score_result
+            model_val = sr.model_score if sr.model_score is not None else sr.score
+            cov_str = (
+                f"{sr.profile_skill_coverage * 100:.0f}%"
+                if sr.profile_skill_coverage is not None
+                else "N/A"
+            )
+            if sr.embedding_similarity_norm is not None:
+                emb_str = f"{sr.embedding_similarity_norm:.2f}"
+            elif job.embedding_score is not None:
+                emb_str = f"{normalize_embedding_similarity(job.embedding_score):.2f}"
             else:
-                lines.append("- **Matched Skills**: None explicitly verified")
+                emb_str = "N/A"
+
+            lines.append(
+                f"- **Score Breakdown**: final={score_val}/100 (model={model_val}, coverage={cov_str}, embedding={emb_str})"
+            )
+
+            if sr.deal_breaker_verified and sr.deal_breaker_quote:
+                lines.append(f"- **Deal-breaker:** {escape_markdown(sr.deal_breaker_quote)}")
+
+            hide_skills = bool(sr.deal_breaker_verified) or (
+                score_val < eff_report_cfg.show_skills_min_score
+            )
+            if not hide_skills:
+                if sr.matched_skills:
+                    esc_matched = [escape_markdown(s) for s in sr.matched_skills]
+                    lines.append(f"- **Matched Skills**: {', '.join(esc_matched)}")
+                else:
+                    lines.append("- **Matched Skills**: None explicitly verified")
 
             # Missing skills
-            if job.score_result.missing_skills:
-                esc_missing = [escape_markdown(s) for s in job.score_result.missing_skills]
+            if sr.missing_skills:
+                esc_missing = [escape_markdown(s) for s in sr.missing_skills]
                 lines.append(f"- **Missing Skills**: {', '.join(esc_missing)}")
 
             # Reason
-            if job.score_result.reason:
-                lines.append(f"- **Match Reason**: {escape_markdown(job.score_result.reason)}")
+            if sr.reason:
+                lines.append(f"- **Match Reason**: {escape_markdown(sr.reason)}")
         elif job.embedding_score is not None:
             lines.append(f"- **Embedding Similarity**: {job.embedding_score:.4f}")
 

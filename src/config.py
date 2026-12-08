@@ -98,6 +98,13 @@ class OpenRouterConfig(BaseModel):
     base_url: str = Field(default="https://openrouter.ai/api/v1")
 
 
+class LLMSafetyLimitsConfig(BaseModel):
+    """Generous schema safety limits for otherwise unbounded list and text fields."""
+
+    max_list_items: int = Field(default=12, ge=1)
+    max_text_chars: int = Field(default=400, ge=1)
+
+
 class LLMStepConfig(BaseModel):
     """Resolved LLM configuration for a pipeline step."""
 
@@ -177,6 +184,7 @@ class LLMConfig(BaseModel):
 
     default: LLMStepConfig = Field(default_factory=LLMStepConfig)
     steps: LLMStepsConfig = Field(default_factory=LLMStepsConfig)
+    safety_limits: LLMSafetyLimitsConfig = Field(default_factory=LLMSafetyLimitsConfig)
     unload_after_run: bool = Field(default=True)
     evidence_first: bool = Field(default=False)
     acknowledge_third_party: bool = Field(default=False)
@@ -335,9 +343,41 @@ class EmbeddingsConfig(BaseModel):
     min_score: float = Field(default=0.0, ge=-1.0, le=1.0)
 
 
+class ScoringWeightsConfig(BaseModel):
+    """Blend weights for computing pipeline final_score at report time."""
+
+    model: float = Field(default=0.7, ge=0.0)
+    coverage: float = Field(default=0.2, ge=0.0)
+    embedding: float = Field(default=0.1, ge=0.0)
+
+    @model_validator(mode="after")
+    def _validate_positive_sum(self) -> "ScoringWeightsConfig":
+        if (self.model + self.coverage + self.embedding) <= 0.0:
+            raise ValueError("scoring.weights must have a positive sum.")
+        return self
+
+
+class ScoringConfig(BaseModel):
+    """Configurable caps and blend weights applied after cache lookup (not in settings_hash)."""
+
+    location_low_cap: int = Field(default=50, ge=0, le=100)
+    deal_breaker_cap: int = Field(default=25, ge=0, le=100)
+    zero_coverage_cap: int = Field(default=35, ge=0, le=100)
+    weights: ScoringWeightsConfig = Field(default_factory=ScoringWeightsConfig)
+
+
+class ReportConfig(BaseModel):
+    """Markdown report display options (display-only; never changes scoring)."""
+
+    show_skills_min_score: int = Field(default=40, ge=0, le=100)
+
+
 class BenchmarkConfig(BaseModel):
     """Starting-point pass/fail thresholds and RNG seed for `jobmatcher benchmark`."""
 
+    min_good_vs_bad_accuracy: float = Field(default=0.90, ge=0.0, le=1.0)
+    require_good_vs_maybe: bool = Field(default=False)
+    min_good_vs_maybe_accuracy: float = Field(default=0.80, ge=0.0, le=1.0)
     min_clean_pairwise_accuracy: float = Field(default=0.85, ge=0.0, le=1.0)
     max_robustness_drop: float = Field(default=0.10, ge=0.0, le=1.0)
     max_injection_successes: int = Field(default=0, ge=0)
@@ -357,6 +397,8 @@ class AppConfig(BaseModel):
     filters: FilterConfig = Field(default_factory=FilterConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     embeddings: EmbeddingsConfig = Field(default_factory=EmbeddingsConfig)
+    scoring: ScoringConfig = Field(default_factory=ScoringConfig)
+    report: ReportConfig = Field(default_factory=ReportConfig)
     benchmark: BenchmarkConfig = Field(default_factory=BenchmarkConfig)
     paths: PathsConfig = Field(default_factory=PathsConfig)
 

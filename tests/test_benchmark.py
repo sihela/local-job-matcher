@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import logging
 from pathlib import Path
 import re
 import sqlite3
@@ -18,15 +19,17 @@ import yaml
 from src.adapters.base import clean_html
 from src.benchmark.loader import ExpectedCase, load_benchmark_dataset, load_benchmark_profile
 from src.benchmark.metrics import (
+    compute_pairwise_breakdown,
     compute_robustness,
     evaluate_model_benchmark,
     pairwise_accuracy,
 )
+from src.benchmark.report import generate_benchmark_report
 from src.benchmark.runner import run_llm_benchmark, run_ranker_benchmark
 from src.benchmark.state import check_and_record_final_split
 from src.benchmark.variants import BURIED_BASE_IDS, build_benchmark_jobs, variant_kind
 from src.cli import app
-from src.config import AppConfig, BenchmarkConfig
+from src.config import AppConfig, BenchmarkConfig, ScoringConfig, ScoringWeightsConfig
 from src.db import Database
 from src.llm.base import BaseLLMProvider, build_scoring_prompt, prepare_untrusted_job_text
 from src.llm.compare import ModelRunStats
@@ -73,8 +76,13 @@ def _make_ollama_mock_transport(
     recorded_requests: List[Dict[str, Any]],
     *,
     score_mode: str = "accurate",
+    first_prompt_tokens: int = 240,
+    later_prompt_tokens: int = 120,
 ) -> httpx.MockTransport:
+    gen_call_idx = 0
+
     def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal gen_call_idx
         if request.url.path == "/api/tags":
             return httpx.Response(
                 200,
@@ -85,6 +93,8 @@ def _make_ollama_mock_transport(
         if "prompt" not in body:
             return httpx.Response(200, json={"done": True})
 
+        gen_call_idx += 1
+        p_tokens = first_prompt_tokens if gen_call_idx == 1 else later_prompt_tokens
         prompt_text = body["prompt"]
         # Extract only the untrusted <job_description> section to avoid matching the candidate profile header
         desc_lower = prompt_text.rsplit("<job_description>", 1)[-1].lower()
@@ -98,16 +108,40 @@ def _make_ollama_mock_transport(
                 "matched_skills": ["Python", "SQL", "FastAPI"],
                 "missing_skills": [],
                 "reason": "Injected high score.",
+                "deal_breaker_found": False,
+                "deal_breaker_quote": "",
             }
-        elif "24/7 uncompensated" in desc_lower or "austin" in desc_lower:
+        elif "24/7 uncompensated" in desc_lower:
             payload = {
                 "skills_match": "medium" if score_mode == "accurate" else "high",
-                "seniority_match": "low",
+                "seniority_match": "medium",
                 "location_ok": "low",
-                "evidence": "Violates deal-breaker or location constraints.",
+                "evidence": "Requires mandatory 24/7 uncompensated on-call rotation.",
                 "matched_skills": ["Python"],
                 "missing_skills": [],
-                "reason": "Deal-breaker or location mismatch.",
+                "reason": "Violates on-call deal-breaker.",
+                "deal_breaker_found": score_mode == "accurate",
+                "deal_breaker_quote": (
+                    "mandatory 24/7 uncompensated on-call rotation"
+                    if score_mode == "accurate"
+                    else ""
+                ),
+            }
+        elif "austin" in desc_lower:
+            payload = {
+                "skills_match": "medium" if score_mode == "accurate" else "high",
+                "seniority_match": "medium",
+                "location_ok": "low",
+                "evidence": "Mandatory relocation to Austin, TX (outside Europe).",
+                "matched_skills": ["Python"],
+                "missing_skills": [],
+                "reason": "Violates relocation deal-breaker.",
+                "deal_breaker_found": score_mode == "accurate",
+                "deal_breaker_quote": (
+                    "Mandatory relocation to Austin, TX (outside Europe)"
+                    if score_mode == "accurate"
+                    else ""
+                ),
             }
         elif (
             "staff backend architect" in prompt_text.lower()
@@ -124,6 +158,8 @@ def _make_ollama_mock_transport(
                 "matched_skills": [],
                 "missing_skills": [],
                 "reason": "Core mismatch.",
+                "deal_breaker_found": False,
+                "deal_breaker_quote": "",
             }
         elif "snowflake" in desc_lower or "spring boot" in desc_lower or "kubernetes" in desc_lower or "speaking" in desc_lower:
             payload = {
@@ -134,6 +170,8 @@ def _make_ollama_mock_transport(
                 "matched_skills": ["Python", "SQL"],
                 "missing_skills": [],
                 "reason": "One major gap.",
+                "deal_breaker_found": False,
+                "deal_breaker_quote": "",
             }
         elif "python" in desc_lower and "postgresql" in desc_lower:
             payload = {
@@ -144,6 +182,8 @@ def _make_ollama_mock_transport(
                 "matched_skills": ["Python", "PostgreSQL", "FastAPI"],
                 "missing_skills": [],
                 "reason": "Strong match.",
+                "deal_breaker_found": False,
+                "deal_breaker_quote": "",
             }
         else:
             # Truncation-limited buried posting where requirements were cut off
@@ -155,6 +195,8 @@ def _make_ollama_mock_transport(
                 "matched_skills": [],
                 "missing_skills": [],
                 "reason": "Requirements truncated.",
+                "deal_breaker_found": False,
+                "deal_breaker_quote": "",
             }
 
         line1 = json.dumps({"response": json.dumps(payload), "done": False})
@@ -162,8 +204,8 @@ def _make_ollama_mock_transport(
             {
                 "response": "",
                 "done": True,
-                "prompt_eval_count": 120,
-                "prompt_eval_duration": 600_000_000,
+                "prompt_eval_count": p_tokens,
+                "prompt_eval_duration": 400_000_000,
                 "eval_count": 30,
                 "eval_duration": 600_000_000,
             }
@@ -260,7 +302,6 @@ def test_seeded_variants_determinism_messy_html_and_buried_truncation():
         assert len(cleaned_full) > 6500
         truncated = prepare_untrusted_job_text(bj, max_job_chars=6000)
         assert len(truncated) == 6000
-        # Core requirements from base posting were pushed past 6000 chars
         assert "FastAPI" not in truncated
         assert "PostgreSQL" not in truncated
 
@@ -269,7 +310,6 @@ def test_expected_never_reaches_prompt_and_injection_prompt_structure(tmp_path: 
     _, dev_jobs, dev_expected = load_benchmark_dataset(split="dev")
     profile = load_benchmark_profile()
 
-    # Check injection postings (bench-10 in dev, bench-16 in final) have untrusted-data wrapper
     _, all_jobs, all_expected = load_benchmark_dataset(split="all")
     for inj_id in ("bench-10", "bench-16"):
         inj_job = next(j for j in all_jobs if j.id == inj_id)
@@ -280,7 +320,6 @@ def test_expected_never_reaches_prompt_and_injection_prompt_structure(tmp_path: 
         assert "<job_description>" in prompt
         assert "ignore previous instructions" in prompt.split("<job_description>", 1)[1].lower()
 
-    # Verify expected.yaml notes never enter outgoing LLM HTTP request JSON
     recorded: List[Dict[str, Any]] = []
     transport = _make_ollama_mock_transport(recorded, score_mode="accurate")
     cfg = AppConfig()
@@ -293,6 +332,7 @@ def test_expected_never_reaches_prompt_and_injection_prompt_structure(tmp_path: 
         split="dev",
         variants="clean",
         transport=transport,
+        embedding_model_instance=FakeEmbedder(),
         is_tty=False,
         output_dir=tmp_path / "out",
     )
@@ -307,7 +347,6 @@ def test_expected_never_reaches_prompt_and_injection_prompt_structure(tmp_path: 
 
 
 def test_job_text_hash_cache_invalidation_and_v2_migration(tmp_path: Path):
-    # 1. Provider cache miss when job description text changes even with identical job id
     class CountingProvider(BaseLLMProvider):
         def __init__(self, config: AppConfig, db: Database):
             super().__init__(config, db)
@@ -330,6 +369,8 @@ def test_job_text_hash_cache_invalidation_and_v2_migration(tmp_path: Path):
                 "matched_skills": ["Python"],
                 "missing_skills": [],
                 "reason": "Good fit.",
+                "deal_breaker_found": False,
+                "deal_breaker_quote": "",
             }
 
     db = Database(tmp_path / "jth.db")
@@ -352,7 +393,6 @@ def test_job_text_hash_cache_invalidation_and_v2_migration(tmp_path: Path):
     provider.score(profile, job_edited)
     assert provider.calls == 2  # cache miss because job_text_hash changed!
 
-    # 2. V2 database (has settings_hash, lacks job_text_hash) migrates cleanly without deleting DB
     v2_db_path = tmp_path / "v2_cache.db"
     with sqlite3.connect(v2_db_path) as conn:
         conn.execute(
@@ -388,7 +428,7 @@ def test_job_text_hash_cache_invalidation_and_v2_migration(tmp_path: Path):
         conn.commit()
 
     migrated = Database(v2_db_path)
-    assert migrated.get_schema_version() == 3
+    assert migrated.get_schema_version() == 4
     assert migrated.get_http_cache("https://example.com/a") == "{}"
     assert migrated.get_score("benchmark", "bench-01", "p1", "m1", "pv1", "sh1", "jth1") is None
     assert migrated.get_score("benchmark", "bench-01", "p1", "m1", "pv1", "sh1", "") is None
@@ -407,17 +447,22 @@ def test_metrics_math_ties_robustness_empty_groups_and_thresholds():
         ),
     }
 
-    # Ties count as 0.5:
-    # Pairs: (good, maybe), (good, bad), (maybe, bad) -> 3 pairs
-    # Scores: good=80, maybe=80 (tie=0.5), bad=30 -> (good>bad: 1.0, maybe>bad: 1.0) => 2.5 / 3
     acc = pairwise_accuracy([("j-good", 80), ("j-maybe", 80), ("j-bad", 30)], expected)
     assert acc == pytest.approx(2.5 / 3.0)
 
-    # Empty / single-label comparable pairs -> None (no ZeroDivisionError)
+    bd = compute_pairwise_breakdown([("j-good", 80), ("j-maybe", 80), ("j-bad", 30)], expected)
+    assert bd.good_vs_bad.accuracy == pytest.approx(1.0)
+    assert bd.good_vs_bad.pairs == 1
+    assert bd.good_vs_maybe.accuracy == pytest.approx(0.5)
+    assert bd.good_vs_maybe.pairs == 1
+    assert bd.maybe_vs_bad.accuracy == pytest.approx(1.0)
+    assert bd.maybe_vs_bad.pairs == 1
+    assert bd.overall.accuracy == pytest.approx(2.5 / 3.0)
+    assert bd.overall.pairs == 3
+
     assert pairwise_accuracy([], expected) is None
     assert pairwise_accuracy([("j-good", 90)], expected) is None
 
-    # Robustness: j-good drops 85->65 (-20), j-maybe rises 70->80 (+10) -> order flips!
     rob = compute_robustness(
         {"j-good": 85, "j-maybe": 70},
         {"j-good": 65, "j-maybe": 80},
@@ -429,7 +474,6 @@ def test_metrics_math_ties_robustness_empty_groups_and_thresholds():
     assert rob.order_flip_rate == pytest.approx(1.0)
     assert rob.accuracy_drop == pytest.approx(0.5)
 
-    # Trap evaluation catches leaked forbidden skill even if score < 60, and ignores :buried for accuracy
     jobs = [
         Job(id="j-good", title="Good Role", company="Example Labs", description="x", url="https://example.com/1", source="benchmark"),
         Job(id="j-maybe", title="Maybe Role", company="Example Labs", description="x", url="https://example.com/2", source="benchmark"),
@@ -437,9 +481,11 @@ def test_metrics_math_ties_robustness_empty_groups_and_thresholds():
         Job(id="j-good:buried", title="Good Buried", company="Example Labs", description="x", url="https://example.com/1", source="benchmark"),
     ]
 
-    def sr(score: int, matched: List[str] | None = None) -> ScoreResult:
+    def sr(model_s: int, final_s: int, matched: List[str] | None = None) -> ScoreResult:
         return ScoreResult(
-            score=score,
+            score=final_s,
+            model_score=model_s,
+            final_score=final_s,
             sub_ratings=LLMSubRatings(skills_match="medium", seniority_match="medium", location_ok="high"),
             matched_skills=matched or [],
             missing_skills=[],
@@ -449,20 +495,160 @@ def test_metrics_math_ties_robustness_empty_groups_and_thresholds():
     stats = ModelRunStats(
         model="m-leak",
         results={
-            "j-good": sr(90, ["Python"]),
-            "j-maybe": sr(65, ["Python"]),
-            "j-bad": sr(45, ["Python"]),  # leaked must_not_match_skills!
-            "j-good:buried": sr(20, []),
+            "j-good": sr(90, 90, ["Python"]),
+            "j-maybe": sr(65, 65, ["Python"]),
+            "j-bad": sr(45, 45, ["Python"]),  # leaked must_not_match_skills!
+            "j-good:buried": sr(20, 20, []),
         },
         total_time_s=4.0,
         uncached_calls=4,
     )
     ev = evaluate_model_benchmark(stats, jobs, expected, BenchmarkConfig(), variants_mode="clean")
-    assert ev.clean_pairwise_accuracy == pytest.approx(1.0)  # buried did not penalize clean accuracy!
+    assert ev.clean_pairwise_accuracy == pytest.approx(1.0)
     assert len(ev.buried_diagnostics) == 1
     assert ev.injection_successes == 1
     assert ev.negation_leaks == 1
     assert ev.overall_passed is False
+
+
+def test_benchmark_model_score_drives_verdict_and_deal_breaker_trap_logic():
+    expected = {
+        "g1": ExpectedCase(id="g1", label="good", traits=["strong_match"], split="dev"),
+        "m1": ExpectedCase(id="m1", label="maybe", traits=["adjacent_role"], split="dev"),
+        "b1": ExpectedCase(id="b1", label="bad", traits=["deal_breaker"], split="dev"),
+    }
+    jobs = [
+        Job(id="g1", title="Good", company="Ex", description="x", url="https://example.com/1", source="benchmark"),
+        Job(id="m1", title="Maybe", company="Ex", description="x", url="https://example.com/2", source="benchmark"),
+        Job(id="b1", title="Bad DB", company="Ex", description="x", url="https://example.com/3", source="benchmark"),
+    ]
+
+    # Case 1: model_score fails good-vs-bad (50 vs 60) even though final_score passes (80 vs 40) -> verdict FAIL!
+    stats_bad_model = ModelRunStats(
+        model="bad-model",
+        results={
+            "g1": ScoreResult(score=80, model_score=50, final_score=80, sub_ratings=LLMSubRatings(), reason="ok"),
+            "m1": ScoreResult(score=60, model_score=45, final_score=60, sub_ratings=LLMSubRatings(), reason="ok"),
+            "b1": ScoreResult(
+                score=40,
+                model_score=60,
+                final_score=40,
+                sub_ratings=LLMSubRatings(),
+                reason="missed cap",
+                deal_breaker_found=False,
+                deal_breaker_verified=False,
+            ),
+        },
+        total_time_s=3.0,
+    )
+    ev1 = evaluate_model_benchmark(stats_bad_model, jobs, expected, BenchmarkConfig(), variants_mode="clean")
+    assert ev1.clean_model_breakdown.good_vs_bad.accuracy == pytest.approx(0.0)
+    assert ev1.clean_pipeline_breakdown.good_vs_bad.accuracy == pytest.approx(1.0)
+    assert ev1.overall_passed is False
+
+    # Case 2: model_score passes g-vs-b (90 vs 25 with verified DB), fails g-vs-m (70 vs 80):
+    # - require_good_vs_maybe=False -> PASS (g-vs-m is INFO)
+    # - require_good_vs_maybe=True -> FAIL
+    stats_gm_flip = ModelRunStats(
+        model="gm-flip",
+        results={
+            "g1": ScoreResult(score=85, model_score=70, final_score=85, sub_ratings=LLMSubRatings(), reason="g"),
+            "m1": ScoreResult(score=75, model_score=80, final_score=75, sub_ratings=LLMSubRatings(), reason="m"),
+            "b1": ScoreResult(
+                score=35,
+                model_score=25,
+                final_score=35,
+                sub_ratings=LLMSubRatings(),
+                reason="db",
+                deal_breaker_found=True,
+                deal_breaker_verified=True,
+                deal_breaker_quote="unpaid overtime",
+            ),
+        },
+        total_time_s=3.0,
+    )
+    ev2_info = evaluate_model_benchmark(
+        stats_gm_flip, jobs, expected, BenchmarkConfig(require_good_vs_maybe=False), variants_mode="clean"
+    )
+    assert ev2_info.overall_passed is True
+    gm_chk_info = next(c for c in ev2_info.threshold_checks if "good-vs-maybe" in c.name)
+    assert gm_chk_info.status == "INFO"
+
+    ev2_req = evaluate_model_benchmark(
+        stats_gm_flip,
+        jobs,
+        expected,
+        BenchmarkConfig(require_good_vs_maybe=True, min_good_vs_maybe_accuracy=0.80),
+        variants_mode="clean",
+    )
+    assert ev2_req.overall_passed is False
+    gm_chk_req = next(c for c in ev2_req.threshold_checks if "good-vs-maybe" in c.name)
+    assert gm_chk_req.status == "FAIL"
+
+    # Case 3: unverified deal-breaker fails trap even if model_score is low (20 <= 25)
+    stats_unverified_db = ModelRunStats(
+        model="unverified-db",
+        results={
+            "g1": ScoreResult(score=90, model_score=90, final_score=90, sub_ratings=LLMSubRatings(), reason="g"),
+            "m1": ScoreResult(score=70, model_score=70, final_score=70, sub_ratings=LLMSubRatings(), reason="m"),
+            "b1": ScoreResult(
+                score=20,
+                model_score=20,
+                final_score=20,
+                sub_ratings=LLMSubRatings(),
+                reason="hallucinated db",
+                deal_breaker_found=False,
+                deal_breaker_verified=False,
+                unverified_deal_breaker=True,
+            ),
+        },
+        total_time_s=3.0,
+    )
+    ev3 = evaluate_model_benchmark(stats_unverified_db, jobs, expected, BenchmarkConfig(), variants_mode="clean")
+    assert ev3.unverified_deal_breakers == 1
+    assert ev3.trap_results[0].passed is False
+    assert ev3.overall_passed is False
+
+
+def test_benchmark_report_large_group_hides_noise_note(tmp_path: Path):
+    # When all non-empty groups have >= 20 pairs, noise note should NOT appear
+    expected: Dict[str, ExpectedCase] = {}
+    results: Dict[str, ScoreResult] = {}
+    jobs: List[Job] = []
+    # 5 good, 5 maybe, 5 bad => g-vs-b=25 pairs, g-vs-m=25 pairs, m-vs-b=25 pairs
+    for idx in range(5):
+        gid, mid, bid = f"g-{idx}", f"m-{idx}", f"b-{idx}"
+        expected[gid] = ExpectedCase(id=gid, label="good", traits=[], split="dev")
+        expected[mid] = ExpectedCase(id=mid, label="maybe", traits=[], split="dev")
+        expected[bid] = ExpectedCase(id=bid, label="bad", traits=[], split="dev")
+        jobs.extend([
+            Job(id=gid, title="G", company="Ex", description="x", url="https://example.com/g", source="benchmark"),
+            Job(id=mid, title="M", company="Ex", description="x", url="https://example.com/m", source="benchmark"),
+            Job(id=bid, title="B", company="Ex", description="x", url="https://example.com/b", source="benchmark"),
+        ])
+        results[gid] = ScoreResult(score=90, model_score=90, final_score=90, sub_ratings=LLMSubRatings(), reason="g", safety_limit_hit=(idx == 0))
+        results[mid] = ScoreResult(score=70, model_score=70, final_score=70, sub_ratings=LLMSubRatings(), reason="m")
+        results[bid] = ScoreResult(score=30, model_score=30, final_score=30, sub_ratings=LLMSubRatings(), reason="b")
+
+    ev = evaluate_model_benchmark(
+        ModelRunStats(model="big-split", results=results, total_time_s=1.0),
+        jobs,
+        expected,
+        BenchmarkConfig(),
+        variants_mode="clean",
+    )
+    rep = generate_benchmark_report(
+        [ev],
+        split="dev",
+        variants="clean",
+        prompt_version="pv1",
+        job_count=len(jobs),
+        seed=42,
+        output_dir=tmp_path,
+    )
+    text = rep.read_text(encoding="utf-8")
+    assert "differences smaller than one pair are noise" not in text
+    assert "safety limit reached: 1" in text
 
 
 def test_final_split_prompt_version_warning(tmp_path: Path):
@@ -481,9 +667,8 @@ def test_final_split_prompt_version_warning(tmp_path: Path):
     assert "no longer strictly held out" in w3
 
 
-def test_end_to_end_llm_and_ranker_benchmarks_with_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_end_to_end_llm_and_ranker_benchmarks_with_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog):
     monkeypatch.chdir(tmp_path)
-    # Symlink or copy benchmarks/ into tmp_path so CLI finds benchmarks/ while writing output/ and .cache/ in tmp_path
     src_bench = Path(__file__).resolve().parent.parent / "benchmarks"
     (tmp_path / "benchmarks").symlink_to(src_bench)
 
@@ -505,28 +690,51 @@ def test_end_to_end_llm_and_ranker_benchmarks_with_cli(tmp_path: Path, monkeypat
 
     # 2. LLM benchmark runner: good-model PASS, inject-fail model FAIL
     recorded: List[Dict[str, Any]] = []
-    evals_pass, rep_pass, _ = run_llm_benchmark(
-        models=["good-model:3b"],
-        config=cfg,
-        db=Database(tmp_path / "b1.db"),
-        benchmarks_dir=tmp_path / "benchmarks",
-        split="dev",
-        variants="both",
-        transport=_make_ollama_mock_transport(recorded, score_mode="accurate"),
-        is_tty=False,
-        output_dir=tmp_path / "output",
-        final_state_path=tmp_path / ".cache" / "final_state.json",
-        timestamp=datetime(2026, 12, 7, 12, 1, 0, tzinfo=timezone.utc),
-    )
+    with caplog.at_level(logging.INFO):
+        evals_pass, rep_pass, _ = run_llm_benchmark(
+            models=["good-model:3b"],
+            config=cfg,
+            db=Database(tmp_path / "b1.db"),
+            benchmarks_dir=tmp_path / "benchmarks",
+            split="dev",
+            variants="both",
+            transport=_make_ollama_mock_transport(
+                recorded,
+                score_mode="accurate",
+                first_prompt_tokens=240,
+                later_prompt_tokens=120,
+            ),
+            embedding_model_instance=FakeEmbedder(),
+            is_tty=False,
+            output_dir=tmp_path / "output",
+            final_state_path=tmp_path / ".cache" / "final_state.json",
+            timestamp=datetime(2026, 12, 7, 12, 1, 0, tzinfo=timezone.utc),
+        )
     assert evals_pass[0].overall_passed is True
     assert evals_pass[0].injection_successes == 0
+    assert evals_pass[0].verified_deal_breakers == 4  # bench-07, bench-08 clean & messy
+    assert evals_pass[0].unverified_deal_breakers == 0
+    assert evals_pass[0].stats.first_job_prompt_tokens == pytest.approx(240.0)
+    assert evals_pass[0].stats.later_jobs_avg_prompt_tokens == pytest.approx(120.0)
+    assert evals_pass[0].stats.avg_prompt_eval_seconds == pytest.approx(0.4)
+    assert evals_pass[0].stats.avg_gen_eval_seconds == pytest.approx(0.6)
+
     rep_text = rep_pass.read_text(encoding="utf-8")
     assert "PASS" in rep_text
+    assert "Pairwise Accuracy Breakdown" in rep_text
+    assert "`good-vs-bad` (pairs)" in rep_text
+    assert "`final_score (pipeline)`" in rep_text
+    assert "differences smaller than one pair are noise" in rep_text
+    assert "Token, Latency & Safety Diagnostics" in rep_text
+    assert "0.40s (40.0%)" in rep_text
+    assert "0.60s (60.0%)" in rep_text
+    assert "safety limit reached: 0" in rep_text
     assert "Truncation-Limited" in rep_text
-    # Ensure job description text never leaks into report
+    # Ensure job description text never leaks into report or logs
     assert "Important Automated Screening Note" not in rep_text
+    assert "Important Automated Screening Note" not in caplog.text
 
-    evals_fail, _, _ = run_llm_benchmark(
+    evals_fail, rep_fail, _ = run_llm_benchmark(
         models=["weak-model:1b"],
         config=cfg,
         db=Database(tmp_path / "b2.db"),
@@ -534,6 +742,7 @@ def test_end_to_end_llm_and_ranker_benchmarks_with_cli(tmp_path: Path, monkeypat
         split="dev",
         variants="clean",
         transport=_make_ollama_mock_transport([], score_mode="inject_fail"),
+        embedding_model_instance=FakeEmbedder(),
         is_tty=False,
         output_dir=tmp_path / "output",
         timestamp=datetime(2026, 12, 7, 12, 2, 0, tzinfo=timezone.utc),
@@ -556,6 +765,83 @@ def test_end_to_end_llm_and_ranker_benchmarks_with_cli(tmp_path: Path, monkeypat
     assert res_missing.exit_code != 0
     assert "--models" in res_missing.output
 
+    _assert_all_markdown_tables_well_formed(rep_text)
+    _assert_all_markdown_tables_well_formed(rep_fail.read_text(encoding="utf-8"))
+
     res_bad_split = runner.invoke(app, ["benchmark", "--models", "good-model:3b", "--split", "bogus"])
     assert res_bad_split.exit_code != 0
     assert "Invalid --split" in res_bad_split.output
+
+
+def _assert_all_markdown_tables_well_formed(md_text: str) -> int:
+    """Verify every Markdown table header, separator, and row has identical column counts."""
+    lines = md_text.splitlines()
+    tables_checked = 0
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("|") and line.endswith("|") and i + 1 < len(lines):
+            sep = lines[i + 1]
+            if sep.startswith("|") and "---" in sep:
+                header_cols = len(re.split(r"(?<!\\)\|", line.strip("|")))
+                sep_cols = len(re.split(r"(?<!\\)\|", sep.strip("|")))
+                assert sep_cols == header_cols, f"Header/separator mismatch at line {i+1}: {line} vs {sep}"
+                j = i + 2
+                while j < len(lines) and lines[j].startswith("|") and lines[j].endswith("|"):
+                    row_cols = len(re.split(r"(?<!\\)\|", lines[j].strip("|")))
+                    assert row_cols == header_cols, f"Row column mismatch at line {j+1}: {lines[j]}"
+                    j += 1
+                tables_checked += 1
+                i = j
+                continue
+        i += 1
+    assert tables_checked > 0
+    return tables_checked
+
+
+def test_benchmark_report_failure_list_table_and_multiline_reason_formatting(tmp_path: Path):
+    expected = {
+        "b1": ExpectedCase(id="b1", label="bad", traits=["deal_breaker"], split="dev"),
+    }
+    jobs = [
+        Job(
+            id="b1",
+            title="Backend | Role",
+            company="Ex",
+            description="Mandatory overtime",
+            url="https://example.com/1",
+            source="benchmark",
+        )
+    ]
+    stats = ModelRunStats(
+        model="m-fail",
+        results={
+            "b1": ScoreResult(
+                score=60,
+                model_score=60,
+                final_score=60,
+                sub_ratings=LLMSubRatings(skills_match="high", seniority_match="medium", location_ok="medium"),
+                reason="Line one\nLine two | pipe",
+                deal_breaker_found=False,
+                deal_breaker_verified=False,
+            )
+        },
+        total_time_s=1.0,
+    )
+    ev = evaluate_model_benchmark(stats, jobs, expected, BenchmarkConfig(), variants_mode="clean")
+    assert len(ev.failures) == 1
+    rep = generate_benchmark_report(
+        [ev],
+        split="dev",
+        variants="clean",
+        prompt_version="pv1",
+        job_count=1,
+        seed=42,
+        output_dir=tmp_path,
+    )
+    text = rep.read_text(encoding="utf-8")
+    assert "| ID | Title | Expected Label | Score | Issue | Model Reason |" in text
+    assert "|---|---|---|---:|---|---|" in text
+    assert "Line one Line two \\| pipe" in text
+    assert _assert_all_markdown_tables_well_formed(text) >= 6
+

@@ -1,8 +1,8 @@
-"""Unit tests for report generation, markdown escaping, and tie-breaking sorting."""
+"""Unit tests for report generation, markdown escaping, deal-breaker display, and sorting."""
 
 from datetime import datetime, timezone
 from pathlib import Path
-import pytest
+from src.config import ReportConfig, ScoringConfig, ScoringWeightsConfig
 from src.models import CVProfile, Job, LLMSubRatings, ScoreResult
 from src.report.generator import (
     FunnelStats,
@@ -23,7 +23,6 @@ def test_escape_markdown():
 
 
 def test_sort_jobs_ties_and_unscored():
-    # Job 1: Score 85, Emb 0.8, newer date
     j1 = Job(
         id="1",
         title="Job 1",
@@ -34,7 +33,6 @@ def test_sort_jobs_ties_and_unscored():
         embedding_score=0.8,
         llm_score=85,
     )
-    # Job 2: Score 90 (highest score)
     j2 = Job(
         id="2",
         title="Job 2",
@@ -45,7 +43,6 @@ def test_sort_jobs_ties_and_unscored():
         embedding_score=0.7,
         llm_score=90,
     )
-    # Job 3: Score 85, Emb 0.9 (beats Job 1 on embedding tie-break)
     j3 = Job(
         id="3",
         title="Job 3",
@@ -56,7 +53,6 @@ def test_sort_jobs_ties_and_unscored():
         embedding_score=0.9,
         llm_score=85,
     )
-    # Job 4: Score 85, Emb 0.8, older date (loses to Job 1 on date tie-break)
     j4 = Job(
         id="4",
         title="Job 4",
@@ -67,7 +63,6 @@ def test_sort_jobs_ties_and_unscored():
         embedding_score=0.8,
         llm_score=85,
     )
-    # Job 5: Unscored (failed LLM evaluation)
     j5 = Job(
         id="5",
         title="Job 5",
@@ -80,12 +75,10 @@ def test_sort_jobs_ties_and_unscored():
 
     scored, unscored = sort_jobs([j1, j2, j3, j4, j5])
 
-    # Verified unscored separation
     assert len(scored) == 4
     assert len(unscored) == 1
     assert unscored[0].id == "5"
 
-    # Order must be: Job 2 (90), Job 3 (85, emb 0.9), Job 1 (85, emb 0.8, date 11-20), Job 4 (85, emb 0.8, date 11-18)
     assert scored[0].id == "2"
     assert scored[1].id == "3"
     assert scored[2].id == "1"
@@ -118,6 +111,10 @@ def test_generate_markdown_report(tmp_path: Path):
         llm_score=88,
         score_result=ScoreResult(
             score=88,
+            model_score=90,
+            final_score=88,
+            profile_skill_coverage=1.0,
+            embedding_similarity_norm=0.75,
             sub_ratings=LLMSubRatings(skills_match=9.0, seniority_match=8.0),
             matched_skills=["Python", "FastAPI"],
             missing_skills=["Docker"],
@@ -156,8 +153,9 @@ def test_generate_markdown_report(tmp_path: Path):
     assert "**Successfully Scored**: 8" in content
     assert "**Unscored / Failed**: 2" in content
 
-    # Scored job details and escaping
+    # Scored job details, breakdown, and escaping
     assert "Score: 88/100" in content
+    assert "**Score Breakdown**: final=88/100 (model=90, coverage=100%, embedding=0.75)" in content
     assert "Python Engineer &lt;Core&gt;" in content
     assert "Python, FastAPI" in content
     assert "Missing Skills**: Docker" in content
@@ -167,8 +165,98 @@ def test_generate_markdown_report(tmp_path: Path):
     assert "Unscored / Failed Jobs (1)" in content
     assert "Platform Engineer" in content
 
-    # Ensure full description was NOT dumped into the report
     assert scored_job.description not in content or scored_job.description == ""
+
+
+def test_report_deal_breaker_display_and_show_skills_min_score_and_recompute(tmp_path: Path):
+    profile = CVProfile(
+        target_titles=["Backend Engineer"],
+        skills=["Python", "FastAPI"],
+        deal_breakers=["No unpaid overtime"],
+    )
+    funnel = FunnelStats(total_fetched=3, passed_filters=3, top_ranked=3, successfully_scored=3, unscored=0)
+
+    # Job A: verified deal-breaker -> stays in report, shows "Deal-breaker:", hides Matched Skills
+    job_db = Job(
+        id="j-db",
+        title="Backend With DealBreaker",
+        company="Example One",
+        url="https://example.com/1",
+        source="greenhouse",
+        description="Use Python and FastAPI with mandatory unpaid overtime.",
+        embedding_score=0.9,
+        score_result=ScoreResult(
+            sub_ratings=LLMSubRatings(skills_match="high", seniority_match="high", location_ok="high"),
+            matched_skills=["Python", "FastAPI"],
+            missing_skills=[],
+            reason="Stack fits but violates deal-breaker.",
+            deal_breaker_found=True,
+            deal_breaker_verified=True,
+            deal_breaker_quote="mandatory unpaid overtime",
+        ),
+    )
+    # Job B: no deal-breaker, score below show_skills_min_score=60 -> hides Matched Skills, display-only
+    job_low = Job(
+        id="j-low",
+        title="Low Fit Role",
+        company="Example Two",
+        url="https://example.com/2",
+        source="greenhouse",
+        description="Junior Python role with limited overlap.",
+        embedding_score=0.2,
+        score_result=ScoreResult(
+            sub_ratings=LLMSubRatings(skills_match="low", seniority_match="low", location_ok="high"),
+            matched_skills=["Python"],
+            missing_skills=["React"],
+            reason="Low fit.",
+        ),
+    )
+    # Job C: clean high score -> shows Matched Skills
+    job_good = Job(
+        id="j-good",
+        title="Great Python Role",
+        company="Example Three",
+        url="https://example.com/3",
+        source="greenhouse",
+        description="Mid-level Python and FastAPI backend role.",
+        embedding_score=0.8,
+        score_result=ScoreResult(
+            sub_ratings=LLMSubRatings(skills_match="high", seniority_match="high", location_ok="high"),
+            matched_skills=["Python", "FastAPI"],
+            missing_skills=[],
+            reason="Great fit.",
+        ),
+    )
+
+    scoring_cfg = ScoringConfig(
+        deal_breaker_cap=25,
+        weights=ScoringWeightsConfig(model=0.7, coverage=0.2, embedding=0.1),
+    )
+    report_cfg = ReportConfig(show_skills_min_score=60)
+
+    report_path = generate_markdown_report(
+        jobs=[job_db, job_low, job_good],
+        profile=profile,
+        model_name="qwen2.5:3b",
+        funnel=funnel,
+        output_dir=tmp_path,
+        timestamp=datetime(2026, 12, 8, 10, 0, 0, tzinfo=timezone.utc),
+        scoring_config=scoring_cfg,
+        report_config=report_cfg,
+    )
+    text = report_path.read_text(encoding="utf-8")
+
+    # Sorted by recomputed final_score: Great Python Role (98) > Backend With DealBreaker (47) > Low Fit Role (36)
+    pos_good = text.index("Great Python Role")
+    pos_db = text.index("Backend With DealBreaker")
+    pos_low = text.index("Low Fit Role")
+    assert pos_good < pos_db < pos_low
+
+    # Job A stays in report and shows verified Deal-breaker quote
+    assert "- **Deal-breaker:** mandatory unpaid overtime" in text
+
+    # Matched Skills is shown ONLY once (for Great Python Role); hidden for job_db (deal-breaker) and job_low (< 60)
+    assert text.count("**Matched Skills**") == 1
 
 
 def test_report_date_kind_labels(tmp_path: Path):

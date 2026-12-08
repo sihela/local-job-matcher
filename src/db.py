@@ -15,11 +15,11 @@ logger = logging.getLogger("jobmatcher.db")
 
 LEGACY_SETTINGS_HASH = "__legacy_no_settings__"
 LEGACY_JOB_TEXT_HASH = "__legacy_no_job_text__"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 class Database:
-    """Manages SQLite cache for HTTP requests, raw jobs, embeddings, ranked runs, and LLM scores."""
+    """Manages SQLite cache for HTTP requests, raw jobs, embeddings, ranked runs, and raw verified LLM outputs."""
 
     def __init__(self, db_path: str | Path = "jobmatcher.db"):
         self.db_path = Path(db_path)
@@ -104,7 +104,7 @@ class Database:
                 """
             )
 
-            # 4. LLM Scores Cache
+            # 4. LLM Scores Cache (stores ONLY raw verified model output; never final scores)
             # Keyed by (source, job_id, profile_hash, model, prompt_version, settings_hash, job_text_hash)
             llm_scores_ddl = """
                 CREATE TABLE IF NOT EXISTS llm_scores (
@@ -115,13 +115,17 @@ class Database:
                     prompt_version TEXT NOT NULL,
                     settings_hash TEXT NOT NULL DEFAULT '',
                     job_text_hash TEXT NOT NULL DEFAULT '',
-                    score INTEGER NOT NULL,
                     sub_ratings TEXT,              -- JSON string
                     matched_skills TEXT NOT NULL,   -- JSON string list
                     missing_skills TEXT NOT NULL,   -- JSON string list
                     reason TEXT NOT NULL,
                     evidence TEXT NOT NULL DEFAULT '',
                     dropped_skills_count INTEGER NOT NULL DEFAULT 0,
+                    deal_breaker_found INTEGER NOT NULL DEFAULT 0,
+                    deal_breaker_quote TEXT NOT NULL DEFAULT '',
+                    deal_breaker_verified INTEGER NOT NULL DEFAULT 0,
+                    unverified_deal_breaker INTEGER NOT NULL DEFAULT 0,
+                    safety_limit_hit INTEGER NOT NULL DEFAULT 0,
                     scored_at TEXT NOT NULL,
                     PRIMARY KEY (source, job_id, profile_hash, model, prompt_version, settings_hash, job_text_hash)
                 );
@@ -137,24 +141,22 @@ class Database:
                     row["name"]
                     for row in conn.execute("PRAGMA table_info(llm_scores);").fetchall()
                 }
-                if "settings_hash" not in existing_cols or "job_text_hash" not in existing_cols:
-                    # Migrate old-format table without deleting DB; tag old rows so lookups ignore them
+                needs_migration = (
+                    "settings_hash" not in existing_cols
+                    or "job_text_hash" not in existing_cols
+                    or "score" in existing_cols
+                    or "deal_breaker_verified" not in existing_cols
+                    or "unverified_deal_breaker" not in existing_cols
+                    or "safety_limit_hit" not in existing_cols
+                )
+                if needs_migration:
+                    # Migrate pre-v4 table without deleting DB; tag old rows so lookups ignore them
                     logger.info(
-                        "Migrating llm_scores table to include settings_hash and job_text_hash in primary key."
+                        "Migrating llm_scores table to v4 (raw verified model output without final scores)."
                     )
                     conn.execute("ALTER TABLE llm_scores RENAME TO llm_scores_legacy;")
                     conn.execute(llm_scores_ddl)
-                    params: List[Any] = []
-                    if "settings_hash" in existing_cols:
-                        settings_expr = "COALESCE(settings_hash, ?)"
-                        params.append(LEGACY_SETTINGS_HASH)
-                    else:
-                        settings_expr = "?"
-                        params.append(LEGACY_SETTINGS_HASH)
-                    # Pre-v3 rows lacked job_text_hash; tag with LEGACY_JOB_TEXT_HASH so stale entries are ignored
-                    job_text_expr = "?"
-                    params.append(LEGACY_JOB_TEXT_HASH)
-
+                    params: List[Any] = [LEGACY_SETTINGS_HASH, LEGACY_JOB_TEXT_HASH]
                     ev_expr = "COALESCE(evidence, '')" if "evidence" in existing_cols else "''"
                     drop_expr = (
                         "COALESCE(dropped_skills_count, 0)"
@@ -165,13 +167,16 @@ class Database:
                         f"""
                         INSERT INTO llm_scores (
                             source, job_id, profile_hash, model, prompt_version, settings_hash, job_text_hash,
-                            score, sub_ratings, matched_skills, missing_skills, reason,
-                            evidence, dropped_skills_count, scored_at
+                            sub_ratings, matched_skills, missing_skills, reason,
+                            evidence, dropped_skills_count,
+                            deal_breaker_found, deal_breaker_quote, deal_breaker_verified,
+                            unverified_deal_breaker, safety_limit_hit, scored_at
                         )
                         SELECT
-                            source, job_id, profile_hash, model, prompt_version, {settings_expr}, {job_text_expr},
-                            score, sub_ratings, matched_skills, missing_skills, reason,
-                            {ev_expr}, {drop_expr}, scored_at
+                            source, job_id, profile_hash, model, prompt_version, ?, ?,
+                            sub_ratings, matched_skills, missing_skills, reason,
+                            {ev_expr}, {drop_expr},
+                            0, '', 0, 0, 0, scored_at
                         FROM llm_scores_legacy;
                         """,
                         params,
@@ -563,7 +568,7 @@ class Database:
             )
             conn.commit()
 
-    # --- LLM Score Cache Operations ---
+    # --- LLM Score Cache Operations (raw verified model output only; never final scores) ---
 
     def get_score(
         self,
@@ -575,12 +580,14 @@ class Database:
         settings_hash: str = "",
         job_text_hash: str = "",
     ) -> Optional[Dict[str, Any]]:
-        """Retrieve cached LLM score for (source, job_id, profile_hash, model, prompt_version, settings_hash, job_text_hash)."""
+        """Retrieve cached raw verified LLM output for the cache key."""
         with self._get_connection() as conn:
             cursor = conn.execute(
                 """
-                SELECT score, sub_ratings, matched_skills, missing_skills, reason,
-                       evidence, dropped_skills_count, scored_at
+                SELECT sub_ratings, matched_skills, missing_skills, reason,
+                       evidence, dropped_skills_count,
+                       deal_breaker_found, deal_breaker_quote, deal_breaker_verified,
+                       unverified_deal_breaker, safety_limit_hit, scored_at
                 FROM llm_scores
                 WHERE source = ? AND job_id = ? AND profile_hash = ?
                   AND model = ? AND prompt_version = ?
@@ -600,13 +607,17 @@ class Database:
                     sub_ratings = None
 
             return {
-                "score": row["score"],
                 "sub_ratings": sub_ratings,
                 "matched_skills": json.loads(row["matched_skills"]),
                 "missing_skills": json.loads(row["missing_skills"]),
                 "reason": row["reason"],
                 "evidence": row["evidence"] or "",
                 "dropped_skills_count": int(row["dropped_skills_count"] or 0),
+                "deal_breaker_found": bool(row["deal_breaker_found"]),
+                "deal_breaker_quote": row["deal_breaker_quote"] or "",
+                "deal_breaker_verified": bool(row["deal_breaker_verified"]),
+                "unverified_deal_breaker": bool(row["unverified_deal_breaker"]),
+                "safety_limit_hit": bool(row["safety_limit_hit"]),
                 "scored_at": row["scored_at"],
             }
 
@@ -617,17 +628,21 @@ class Database:
         profile_hash: str,
         model: str,
         prompt_version: str,
-        score: int,
         matched_skills: List[str],
         missing_skills: List[str],
         reason: str,
         sub_ratings: Optional[Dict[str, Any]] = None,
         evidence: str = "",
         dropped_skills_count: int = 0,
+        deal_breaker_found: bool = False,
+        deal_breaker_quote: str = "",
+        deal_breaker_verified: bool = False,
+        unverified_deal_breaker: bool = False,
+        safety_limit_hit: bool = False,
         settings_hash: str = "",
         job_text_hash: str = "",
     ) -> None:
-        """Store or update LLM score result. Never call on failed runs."""
+        """Store or update raw verified LLM evaluation. Never stores computed scores or failed runs."""
         now = datetime.now(timezone.utc).isoformat()
         sub_ratings_json = json.dumps(sub_ratings) if sub_ratings else None
         with self._get_connection() as conn:
@@ -635,18 +650,24 @@ class Database:
                 """
                 INSERT INTO llm_scores (
                     source, job_id, profile_hash, model, prompt_version, settings_hash, job_text_hash,
-                    score, sub_ratings, matched_skills, missing_skills, reason,
-                    evidence, dropped_skills_count, scored_at
+                    sub_ratings, matched_skills, missing_skills, reason,
+                    evidence, dropped_skills_count,
+                    deal_breaker_found, deal_breaker_quote, deal_breaker_verified,
+                    unverified_deal_breaker, safety_limit_hit, scored_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(source, job_id, profile_hash, model, prompt_version, settings_hash, job_text_hash) DO UPDATE SET
-                    score = excluded.score,
                     sub_ratings = excluded.sub_ratings,
                     matched_skills = excluded.matched_skills,
                     missing_skills = excluded.missing_skills,
                     reason = excluded.reason,
                     evidence = excluded.evidence,
                     dropped_skills_count = excluded.dropped_skills_count,
+                    deal_breaker_found = excluded.deal_breaker_found,
+                    deal_breaker_quote = excluded.deal_breaker_quote,
+                    deal_breaker_verified = excluded.deal_breaker_verified,
+                    unverified_deal_breaker = excluded.unverified_deal_breaker,
+                    safety_limit_hit = excluded.safety_limit_hit,
                     scored_at = excluded.scored_at;
                 """,
                 (
@@ -657,13 +678,17 @@ class Database:
                     prompt_version,
                     settings_hash,
                     job_text_hash,
-                    score,
                     sub_ratings_json,
                     json.dumps(matched_skills),
                     json.dumps(missing_skills),
                     reason,
                     evidence,
                     int(dropped_skills_count),
+                    1 if deal_breaker_found else 0,
+                    deal_breaker_quote,
+                    1 if deal_breaker_verified else 0,
+                    1 if unverified_deal_breaker else 0,
+                    1 if safety_limit_hit else 0,
                     now,
                 ),
             )

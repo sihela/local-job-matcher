@@ -398,3 +398,51 @@ paths:
             )
     assert res_run_live.exit_code == 0
     assert captured_steps[0].timeout_seconds == 23.0
+
+
+def test_ollama_token_and_duration_logging_never_leaks_text(caplog: pytest.LogCaptureFixture):
+    secret_prompt = "SECRET_PROMPT_JOB_TEXT_XYZ"
+    secret_reason = "SECRET_RESPONSE_REASON_XYZ"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload_json = json.dumps({"ok": secret_reason})
+        return httpx.Response(
+            200,
+            content=_ndjson_stream(
+                [
+                    {"response": payload_json, "done": False},
+                    {
+                        "response": "",
+                        "done": True,
+                        "prompt_eval_count": 321,
+                        "prompt_eval_duration": 250_000_000,
+                        "eval_count": 45,
+                        "eval_duration": 750_000_000,
+                    },
+                ]
+            ),
+        )
+
+    ticks = iter([10.0, 10.5, 11.2])
+    cfg = AppConfig()
+    provider = OllamaProvider(
+        cfg,
+        transport=httpx.MockTransport(handler),
+        clock=lambda: next(ticks, 11.2),
+    )
+
+    with caplog.at_level(logging.INFO):
+        provider.call_json_with_retry(secret_prompt, "sys", {"type": "object"})
+
+    assert provider.last_metrics is not None
+    assert provider.last_metrics.prompt_tokens == 321
+    assert provider.last_metrics.gen_tokens == 45
+    assert provider.last_metrics.prompt_eval_seconds == pytest.approx(0.25)
+    assert provider.last_metrics.gen_eval_seconds == pytest.approx(0.75)
+    assert provider.last_metrics.elapsed_seconds == pytest.approx(1.2)
+    assert "prompt=321 tok" in caplog.text
+    assert "gen=45 tok" in caplog.text
+    assert "elapsed=1.20s" in caplog.text
+    assert secret_prompt not in caplog.text
+    assert secret_reason not in caplog.text
+

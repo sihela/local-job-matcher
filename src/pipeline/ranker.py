@@ -106,25 +106,17 @@ class EmbeddingRanker:
             self._model = SentenceTransformer(self.model_name)
         return self._model
 
-    def rank(
+    def compute_similarities(
         self,
         jobs: List[Job],
         profile: UserProfile | Dict[str, Any],
-    ) -> List[Job]:
+    ) -> Dict[str, float]:
         """
-        Rank jobs using max cosine similarity against user profile texts.
-
-        Returns top N jobs (default 30, between 20-50 from config) above min_score.
-        Does NOT call any LLM.
+        Compute max cosine similarity against user profile texts for every job in `jobs`
+        without filtering by min_score or clamping to top_n.
         """
         if not jobs:
-            return []
-
-        logger.info(
-            "Ranking %d filtered jobs using embedding model '%s'",
-            len(jobs),
-            self.model_name,
-        )
+            return {}
 
         # 1. Fetch cached embeddings from SQLite where available
         cached_embeddings: Dict[str, np.ndarray] = {}
@@ -151,7 +143,6 @@ class EmbeddingRanker:
                 len(jobs_to_embed),
                 self.config.batch_size,
             )
-            # Batch encode with normalization
             new_embeddings = self.model.encode(
                 texts_to_embed,
                 batch_size=self.config.batch_size,
@@ -159,7 +150,6 @@ class EmbeddingRanker:
                 show_progress_bar=False,
             )
 
-            # Store in cache
             new_cache_items = []
             for job, emb in zip(jobs_to_embed, new_embeddings):
                 cached_embeddings[job.id] = emb
@@ -174,30 +164,57 @@ class EmbeddingRanker:
             profile_texts,
             normalize_embeddings=True,
             show_progress_bar=False,
-        )  # Shape: (num_profile_texts, embedding_dim)
+        )
 
         # 4. Compute cosine similarity for each job (dot product on normalized vectors)
-        scored_jobs: List[Job] = []
+        similarities_by_id: Dict[str, float] = {}
         for job in jobs:
             job_emb = cached_embeddings.get(job.id)
             if job_emb is None:
                 continue
-
-            # Dot products between all profile vectors and this job vector
-            # (num_profile_texts,)
             similarities = np.dot(profile_embs, job_emb)
             max_sim = float(np.max(similarities))
+            similarities_by_id[job.id] = round(max_sim, 4)
 
+        return similarities_by_id
+
+    def rank(
+        self,
+        jobs: List[Job],
+        profile: UserProfile | Dict[str, Any],
+    ) -> List[Job]:
+        """
+        Rank jobs using max cosine similarity against user profile texts.
+
+        Returns top N jobs (default 30, between 20-50 from config) above min_score.
+        Does NOT call any LLM.
+        """
+        if not jobs:
+            return []
+
+        logger.info(
+            "Ranking %d filtered jobs using embedding model '%s'",
+            len(jobs),
+            self.model_name,
+        )
+
+        similarities_by_id = self.compute_similarities(jobs, profile)
+
+        scored_jobs: List[Job] = []
+        for job in jobs:
+            max_sim = similarities_by_id.get(job.id)
+            if max_sim is None:
+                continue
             if max_sim >= self.config.min_score:
                 scored_job = job.model_copy(
-                    update={"embedding_score": round(max_sim, 4)}
+                    update={"embedding_score": max_sim}
                 )
                 scored_jobs.append(scored_job)
 
-        # 5. Sort descending by embedding similarity score
+        # Sort descending by embedding similarity score
         scored_jobs.sort(key=lambda j: j.embedding_score or 0.0, reverse=True)
 
-        # 6. Keep top N (default 30, bounded 20-50 per skill)
+        # Keep top N (default 30, bounded 20-50)
         top_n = max(20, min(50, self.config.top_n))
         top_jobs = scored_jobs[:top_n]
 

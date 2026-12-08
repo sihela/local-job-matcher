@@ -90,8 +90,15 @@ class ModelRunStats:
     cached_hits: int = 0
     failed_count: int = 0
     dropped_skills_count: int = 0
+    verified_deal_breakers: int = 0
+    unverified_deal_breakers: int = 0
+    safety_limit_hits: int = 0
     prompt_tok_s_samples: List[float] = field(default_factory=list)
     gen_tok_s_samples: List[float] = field(default_factory=list)
+    prompt_tokens_samples: List[int] = field(default_factory=list)
+    gen_tokens_samples: List[int] = field(default_factory=list)
+    prompt_eval_seconds_samples: List[float] = field(default_factory=list)
+    gen_eval_seconds_samples: List[float] = field(default_factory=list)
 
     @property
     def avg_time_per_job_s(self) -> float:
@@ -109,6 +116,43 @@ class ModelRunStats:
         if not self.gen_tok_s_samples:
             return None
         return sum(self.gen_tok_s_samples) / len(self.gen_tok_s_samples)
+
+    @property
+    def avg_prompt_tokens(self) -> Optional[float]:
+        if not self.prompt_tokens_samples:
+            return None
+        return sum(self.prompt_tokens_samples) / len(self.prompt_tokens_samples)
+
+    @property
+    def avg_gen_tokens(self) -> Optional[float]:
+        if not self.gen_tokens_samples:
+            return None
+        return sum(self.gen_tokens_samples) / len(self.gen_tokens_samples)
+
+    @property
+    def avg_prompt_eval_seconds(self) -> Optional[float]:
+        if not self.prompt_eval_seconds_samples:
+            return None
+        return sum(self.prompt_eval_seconds_samples) / len(self.prompt_eval_seconds_samples)
+
+    @property
+    def avg_gen_eval_seconds(self) -> Optional[float]:
+        if not self.gen_eval_seconds_samples:
+            return None
+        return sum(self.gen_eval_seconds_samples) / len(self.gen_eval_seconds_samples)
+
+    @property
+    def first_job_prompt_tokens(self) -> Optional[float]:
+        if not self.prompt_tokens_samples:
+            return None
+        return float(self.prompt_tokens_samples[0])
+
+    @property
+    def later_jobs_avg_prompt_tokens(self) -> Optional[float]:
+        if len(self.prompt_tokens_samples) <= 1:
+            return None
+        later = self.prompt_tokens_samples[1:]
+        return sum(later) / len(later)
 
     def score_distribution(self) -> Optional[Tuple[int, float, int]]:
         scores = [r.score for r in self.results.values()]
@@ -323,6 +367,12 @@ def run_model_comparison(
                         elapsed = max(0.0, clock() - call_start)
                         stats.results[job.id] = res
                         stats.dropped_skills_count += res.dropped_skills_count
+                        if getattr(res, "deal_breaker_verified", False) is True:
+                            stats.verified_deal_breakers += 1
+                        if getattr(res, "unverified_deal_breaker", False) is True:
+                            stats.unverified_deal_breakers += 1
+                        if getattr(res, "safety_limit_hit", False) is True:
+                            stats.safety_limit_hits += 1
 
                         metrics = getattr(provider, "last_metrics", None)
                         if metrics is not None:
@@ -332,6 +382,14 @@ def run_model_comparison(
                                 stats.prompt_tok_s_samples.append(metrics.prompt_tok_s)
                             if metrics.gen_tok_s > 0:
                                 stats.gen_tok_s_samples.append(metrics.gen_tok_s)
+                            if metrics.prompt_tokens > 0:
+                                stats.prompt_tokens_samples.append(metrics.prompt_tokens)
+                            if metrics.gen_tokens > 0:
+                                stats.gen_tokens_samples.append(metrics.gen_tokens)
+                            if getattr(metrics, "prompt_eval_seconds", 0.0) > 0:
+                                stats.prompt_eval_seconds_samples.append(metrics.prompt_eval_seconds)
+                            if getattr(metrics, "gen_eval_seconds", 0.0) > 0:
+                                stats.gen_eval_seconds_samples.append(metrics.gen_eval_seconds)
                         else:
                             stats.cached_hits += 1
                             stats.total_time_s += elapsed
@@ -349,6 +407,12 @@ def run_model_comparison(
                     finally:
                         tracker.finish_job()
 
+            if stats.unverified_deal_breakers > 0:
+                logger.warning(
+                    "Model '%s': unverified_deal_breaker=%d (ignored unverified flags).",
+                    model_name,
+                    stats.unverified_deal_breakers,
+                )
             all_stats.append(stats)
     finally:
         if config.llm.unload_after_run:

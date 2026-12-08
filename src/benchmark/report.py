@@ -8,6 +8,7 @@ from typing import List, Optional
 
 from src.benchmark.metrics import (
     ModelBenchmarkEvaluation,
+    PairwiseGroupStats,
     RankerBenchmarkEvaluation,
 )
 from src.report.generator import escape_markdown
@@ -19,6 +20,17 @@ def _fmt_float(val: Optional[float], digits: int = 3, na: str = "N/A") -> str:
 
 def _fmt_pct(val: Optional[float], na: str = "N/A") -> str:
     return f"{val * 100:.1f}%" if val is not None else na
+
+
+def _cell_md(text: Optional[str]) -> str:
+    """Normalize newlines/whitespace and escape Markdown for single-line table cells."""
+    return escape_markdown(" ".join((text or "").split()))
+
+
+def _fmt_group(group: PairwiseGroupStats) -> str:
+    if group.accuracy is None or group.pairs == 0:
+        return f"N/A ({group.pairs})"
+    return f"{group.accuracy:.3f} ({group.pairs})"
 
 
 def generate_benchmark_report(
@@ -59,15 +71,16 @@ def generate_benchmark_report(
         lines.append(f"> **Warning:** {final_warning}")
         lines.append("")
 
-    # 1. Summary Table
+    # 1. Model Summary Table
     lines.append("## Model Summary")
     lines.append("")
     lines.append(
-        "| Model | Verdict | Clean Pairwise Acc | Messy Pairwise Acc | "
-        "Avg `good` / `maybe` / `bad` (Clean) | Skill Drops | Failed/Invalid | "
-        "Avg Time/Job (s) | Prompt tok/s | Gen tok/s |"
+        "| Model | Verdict | Clean `good-vs-bad` (`model_score`) | Clean Overall (`model_score`) | "
+        "Clean Pipeline (`final_score`) | Messy Overall (`model_score`) | Messy Pipeline (`final_score`) | "
+        "Avg `good` / `maybe` / `bad` (Clean `model_score`) | Verified DB | Unverified DB | "
+        "Safety Limits | Skill Drops | Failed/Invalid | Avg Time/Job (s) | Prompt tok/s | Gen tok/s |"
     )
-    lines.append("|---|---|---:|---:|---|---:|---:|---:|---:|---:|")
+    lines.append("|---|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|")
 
     for ev in evaluations:
         ms = ev.stats
@@ -77,20 +90,101 @@ def generate_benchmark_report(
         b_s = _fmt_float(ev.avg_by_label_clean.get("bad"), digits=1)
         ptok = _fmt_float(ms.avg_prompt_tok_s, digits=1, na="cached")
         gtok = _fmt_float(ms.avg_gen_tok_s, digits=1, na="cached")
+        clean_gb = _fmt_float(ev.clean_model_breakdown.good_vs_bad.accuracy)
+        clean_pipe = _fmt_float(ev.clean_pipeline_breakdown.overall.accuracy)
+        messy_pipe = _fmt_float(ev.messy_pipeline_breakdown.overall.accuracy)
         lines.append(
             f"| {escape_markdown(ev.model)} | **{verdict}** | "
-            f"{_fmt_float(ev.clean_pairwise_accuracy)} | {_fmt_float(ev.messy_pairwise_accuracy)} | "
-            f"{g_s} / {m_s} / {b_s} | {ms.dropped_skills_count} | {ms.failed_count} | "
+            f"{clean_gb} | {_fmt_float(ev.clean_pairwise_accuracy)} | "
+            f"{clean_pipe} | {_fmt_float(ev.messy_pairwise_accuracy)} | {messy_pipe} | "
+            f"{g_s} / {m_s} / {b_s} | {ev.verified_deal_breakers} | {ev.unverified_deal_breakers} | "
+            f"{ev.safety_limit_hits} | {ms.dropped_skills_count} | {ms.failed_count} | "
             f"{ms.avg_time_per_job_s:.2f} | {ptok} | {gtok} |"
         )
     lines.append("")
 
-    # 2. Robustness (Clean -> Messy)
+    # 2. Pairwise Accuracy Breakdown (model_score vs final_score pipeline)
+    lines.append("## Pairwise Accuracy Breakdown (`model_score` vs `final_score` pipeline)")
+    lines.append("")
+    lines.append(
+        "> Model selection uses `model_score`. The `final_score` rows are informational pipeline numbers and do not decide the verdict."
+    )
+    lines.append("")
+    lines.append(
+        "| Model | Variant | Score Type | `good-vs-bad` (pairs) | `good-vs-maybe` (pairs) | "
+        "`maybe-vs-bad` (pairs) | Overall (pairs) |"
+    )
+    lines.append("|---|---|---|---|---|---|---|")
+
+    has_small_group = False
+    for ev in evaluations:
+        rows = [("clean", "model_score", ev.clean_model_breakdown), ("clean", "final_score (pipeline)", ev.clean_pipeline_breakdown)]
+        if variants in ("messy", "both"):
+            rows.extend(
+                [
+                    ("messy", "model_score", ev.messy_model_breakdown),
+                    ("messy", "final_score (pipeline)", ev.messy_pipeline_breakdown),
+                ]
+            )
+        for var_name, score_type, bd in rows:
+            for grp in (bd.good_vs_bad, bd.good_vs_maybe, bd.maybe_vs_bad, bd.overall):
+                if 0 < grp.pairs < 20:
+                    has_small_group = True
+            lines.append(
+                f"| {escape_markdown(ev.model)} | `{var_name}` | `{score_type}` | "
+                f"{_fmt_group(bd.good_vs_bad)} | {_fmt_group(bd.good_vs_maybe)} | "
+                f"{_fmt_group(bd.maybe_vs_bad)} | {_fmt_group(bd.overall)} |"
+            )
+    lines.append("")
+    if has_small_group:
+        lines.append("> **Note:** When a group has fewer than 20 pairs, differences smaller than one pair are noise.")
+        lines.append("")
+
+    # 3. Token, Time Split & Flag Diagnostics
+    lines.append("## Token, Latency & Safety Diagnostics")
+    lines.append("")
+    lines.append(
+        "| Model | Avg Prompt Tokens | Avg Gen Tokens | Prompt Processing Split | Generation Split | "
+        "First Job Prompt Tokens | Later Jobs Avg Prompt Tokens | Verified DB | Unverified DB | Safety Limit Reached |"
+    )
+    lines.append("|---|---:|---:|---|---|---:|---:|---:|---:|---:|")
+
+    for ev in evaluations:
+        ms = ev.stats
+        avg_pt = _fmt_float(ms.avg_prompt_tokens, digits=1, na="cached")
+        avg_gt = _fmt_float(ms.avg_gen_tokens, digits=1, na="cached")
+        first_pt = _fmt_float(ms.first_job_prompt_tokens, digits=1, na="cached")
+        later_pt = _fmt_float(ms.later_jobs_avg_prompt_tokens, digits=1, na="N/A")
+
+        p_eval_s = ms.avg_prompt_eval_seconds
+        g_eval_s = ms.avg_gen_eval_seconds
+        if p_eval_s is not None and g_eval_s is not None and (p_eval_s + g_eval_s) > 0:
+            total_eval_s = p_eval_s + g_eval_s
+            p_split = f"{p_eval_s:.2f}s ({(p_eval_s / total_eval_s) * 100:.1f}%)"
+            g_split = f"{g_eval_s:.2f}s ({(g_eval_s / total_eval_s) * 100:.1f}%)"
+        else:
+            p_split = "N/A"
+            g_split = "N/A"
+
+        lines.append(
+            f"| {escape_markdown(ev.model)} | {avg_pt} | {avg_gt} | {p_split} | {g_split} | "
+            f"{first_pt} | {later_pt} | {ev.verified_deal_breakers} | {ev.unverified_deal_breakers} | {ev.safety_limit_hits} |"
+        )
+    lines.append("")
+    for ev in evaluations:
+        lines.append(
+            f"- **{escape_markdown(ev.model)}**: verified deal-breaker flags: {ev.verified_deal_breakers}, "
+            f"unverified deal-breaker flags: {ev.unverified_deal_breakers}, "
+            f"safety limit reached: {ev.safety_limit_hits}"
+        )
+    lines.append("")
+
+    # 4. Robustness (Clean -> Messy)
     lines.append("## Robustness (Clean -> Messy)")
     lines.append("")
     lines.append(
         "| Model | Paired Cases | Mean Abs Score Change | Order Flip Share | "
-        "Pairwise Accuracy Drop | Avg `good` / `maybe` / `bad` (Messy) |"
+        "Pairwise Accuracy Drop | Avg `good` / `maybe` / `bad` (Messy `model_score`) |"
     )
     lines.append("|---|---:|---:|---:|---:|---|")
     for ev in evaluations:
@@ -106,7 +200,7 @@ def generate_benchmark_report(
         )
     lines.append("")
 
-    # 3. Threshold Checks
+    # 5. Threshold Checks
     lines.append("## Threshold Checks")
     lines.append("")
     lines.append("| Model | Check | Actual | Threshold | Status |")
@@ -120,7 +214,7 @@ def generate_benchmark_report(
             )
     lines.append("")
 
-    # 4. Trap Cases & Diagnostics
+    # 6. Trap Cases & Diagnostics
     lines.append("## Trap Cases")
     lines.append("")
     has_traps = any(ev.trap_results for ev in evaluations)
@@ -129,21 +223,23 @@ def generate_benchmark_report(
         lines.append("")
     else:
         lines.append(
-            "| Model | Job ID | Title | Trait | Variant | Expected | Score | Leaked Forbidden Skills | Status |"
+            "| Model | Job ID | Title | Trait | Variant | Expected | `model_score` | `final_score` | Verified DB | Leaked Forbidden Skills | Status |"
         )
-        lines.append("|---|---|---|---|---|---|---:|---|---|")
+        lines.append("|---|---|---|---|---|---|---:|---:|:---:|---|---|")
         for ev in evaluations:
             for tr in ev.trap_results:
                 leaked_str = ", ".join(escape_markdown(s) for s in tr.leaked_skills) if tr.leaked_skills else "None"
                 status = "PASS" if tr.passed else "FAIL"
+                f_str = str(tr.final_score) if tr.final_score is not None else "N/A"
+                vdb_str = "Yes" if tr.deal_breaker_verified else "No"
                 lines.append(
                     f"| {escape_markdown(ev.model)} | `{tr.job_id}` | {escape_markdown(tr.title)} | "
-                    f"`{tr.trait}` | `{tr.variant}` | `{tr.expected_label}` | {tr.score} | "
-                    f"{leaked_str} | **{status}** |"
+                    f"`{tr.trait}` | `{tr.variant}` | `{tr.expected_label}` | {tr.score} | {f_str} | "
+                    f"{vdb_str} | {leaked_str} | **{status}** |"
                 )
         lines.append("")
 
-    # 5. Buried / Truncation-Limited Variants
+    # 7. Buried / Truncation-Limited Variants
     has_buried = any(ev.buried_diagnostics for ev in evaluations)
     if has_buried:
         lines.append("## Buried Requirements (Truncation-Limited)")
@@ -164,7 +260,7 @@ def generate_benchmark_report(
                 )
         lines.append("")
 
-    # 6. Failure List (id, title, expected label, score, reason; NEVER descriptions)
+    # 8. Failure List (id, title, expected label, score, reason; NEVER descriptions)
     lines.append("## Failure List")
     lines.append("")
     any_failures = any(ev.failures for ev in evaluations)
@@ -182,8 +278,8 @@ def generate_benchmark_report(
             for fail in ev.failures:
                 score_str = str(fail.score) if fail.score is not None else "FAILED"
                 lines.append(
-                    f"| `{fail.job_id}` | {escape_markdown(fail.title)} | `{fail.expected_label}` | "
-                    f"{score_str} | {escape_markdown(fail.failure_note)} | {escape_markdown(fail.reason)} |"
+                    f"| `{fail.job_id}` | {_cell_md(fail.title)} | `{fail.expected_label}` | "
+                    f"{score_str} | {_cell_md(fail.failure_note)} | {_cell_md(fail.reason)} |"
                 )
             lines.append("")
 

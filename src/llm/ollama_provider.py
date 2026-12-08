@@ -163,15 +163,17 @@ class OllamaProvider(BaseLLMProvider):
         eval_count = int(final_data.get("eval_count", tokens_generated) or tokens_generated)
         prompt_eval_dur_ns = float(final_data.get("prompt_eval_duration", 0) or 0)
         eval_dur_ns = float(final_data.get("eval_duration", 0) or 0)
+        prompt_eval_seconds = prompt_eval_dur_ns / 1e9 if prompt_eval_dur_ns > 0 else 0.0
+        gen_eval_seconds = eval_dur_ns / 1e9 if eval_dur_ns > 0 else 0.0
 
         prompt_tok_s = (
-            prompt_eval_count / (prompt_eval_dur_ns / 1e9)
-            if prompt_eval_dur_ns > 0
+            prompt_eval_count / prompt_eval_seconds
+            if prompt_eval_seconds > 0
             else (prompt_eval_count / elapsed if prompt_eval_count > 0 else 0.0)
         )
         gen_tok_s = (
-            eval_count / (eval_dur_ns / 1e9)
-            if eval_dur_ns > 0
+            eval_count / gen_eval_seconds
+            if gen_eval_seconds > 0
             else (eval_count / elapsed if eval_count > 0 else 0.0)
         )
 
@@ -181,14 +183,18 @@ class OllamaProvider(BaseLLMProvider):
             prompt_tok_s=prompt_tok_s,
             gen_tok_s=gen_tok_s,
             elapsed_seconds=elapsed,
+            prompt_eval_seconds=prompt_eval_seconds,
+            gen_eval_seconds=gen_eval_seconds,
         )
         logger.info(
-            "Ollama generation (%s): prompt=%d tok (%.1f tok/s), gen=%d tok (%.1f tok/s), elapsed=%.2fs",
+            "Ollama generation (%s): prompt=%d tok (%.1f tok/s, %.2fs), gen=%d tok (%.1f tok/s, %.2fs), elapsed=%.2fs",
             self.model_name,
             prompt_eval_count,
             prompt_tok_s,
+            prompt_eval_seconds,
             eval_count,
             gen_tok_s,
+            gen_eval_seconds,
             elapsed,
         )
 
@@ -205,7 +211,6 @@ class OllamaProvider(BaseLLMProvider):
         schema: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Send streaming generation request to Ollama /api/generate endpoint."""
-        # Ensure previous different model loaded by this tool is unloaded first
         self.lifecycle.before_model_use(self.host, self.model_name)
 
         url = f"{self.host}/api/generate"
@@ -253,7 +258,6 @@ class OllamaProvider(BaseLLMProvider):
                     return result
                 raise ValueError(f"Expected dict response from Ollama, got {type(result)}")
             except LLMTimeoutError:
-                # Never retry on timeout
                 raise
             except Exception as exc:
                 last_err = exc

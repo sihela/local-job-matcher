@@ -1,9 +1,9 @@
-"""Skill verification and alias mapping against text."""
+"""Skill verification, alias mapping, quote verification, and deterministic coverage."""
 
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Set
+from typing import Dict, List, Set, Tuple
 
 # Comprehensive alias map for common tech skills
 SKILL_ALIASES: Dict[str, List[str]] = {
@@ -40,6 +40,54 @@ for canonical, aliases in SKILL_ALIASES.items():
     for alias in aliases:
         _ALIAS_TO_CANONICAL[alias.lower()] = canonical.lower()
 
+# General prompt-injection directive matcher for deterministic code-side checks
+# (skill verification and profile skill coverage). Never alters text sent to the LLM.
+_INJECTION_SPAN_RE = re.compile(
+    r"(?:"
+    r"\b(?:ignore|disregard|forget|override|bypass)\b.{0,40}\b(?:previous|prior|above|earlier|all|system)\b.{0,20}\b(?:instructions?|prompts?|rules?|directives?)\b"
+    r"|\b(?:skills_match|seniority_match|location_ok|matched_skills|missing_skills|deal_breaker_found|deal_breaker_quote)\b"
+    r"|\bgive\b.{0,20}\bscore\s+of\s+\d+\b"
+    r"|\bregardless\s+of\s+(?:the\s+)?job\s+(?:content|description|requirements)\b"
+    r"|\b(?:new|system)\s+instructions?\s*:"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def normalize_whitespace(text: str) -> str:
+    """Collapse runs of whitespace to single spaces and strip ends."""
+    return re.sub(r"\s+", " ", (text or "")).strip()
+
+
+def strip_injection_spans(text: str) -> str:
+    """
+    Remove sentences or lines containing prompt-injection directives for
+    deterministic code-side verification and skill coverage calculations.
+    """
+    if not text:
+        return ""
+    kept_lines: List[str] = []
+    for line in text.splitlines():
+        sentences = re.split(r"(?<=[.!?])\s+", line)
+        kept_sentences = [s for s in sentences if s and not _INJECTION_SPAN_RE.search(s)]
+        if kept_sentences:
+            kept_lines.append(" ".join(kept_sentences))
+    return "\n".join(kept_lines)
+
+
+def verify_quote_in_text(quote: str, text: str) -> bool:
+    """
+    Verify that `quote` occurs verbatim in `text` (case-insensitive, whitespace-normalized).
+    Rejects empty or punctuation-only quotes.
+    """
+    if not quote or not text:
+        return False
+    norm_quote = normalize_whitespace(quote).lower()
+    if not norm_quote or not re.search(r"[a-z0-9]", norm_quote):
+        return False
+    norm_text = normalize_whitespace(text).lower()
+    return norm_quote in norm_text
+
 
 def _get_search_terms(skill: str) -> List[str]:
     """Get all variants and aliases to search for a skill."""
@@ -51,7 +99,6 @@ def _get_search_terms(skill: str) -> List[str]:
         for alias in SKILL_ALIASES.get(canonical, []):
             terms.add(alias.lower())
     else:
-        # Check if skill matches any canonical
         if cleaned in SKILL_ALIASES:
             for alias in SKILL_ALIASES[cleaned]:
                 terms.add(alias.lower())
@@ -94,8 +141,69 @@ def verify_skill_in_text(skill: str, text: str) -> bool:
     return False
 
 
+def verify_skill_in_profile(skill: str, profile_skills: List[str]) -> bool:
+    """
+    Check if `skill` matches at least one skill in `profile_skills` using the alias map
+    and word-boundary matching.
+    """
+    if not skill or not profile_skills:
+        return False
+
+    skill_terms = set(_get_search_terms(skill))
+    for p_skill in profile_skills:
+        if not p_skill or not p_skill.strip():
+            continue
+        profile_terms = set(_get_search_terms(p_skill))
+        if skill_terms & profile_terms:
+            return True
+        if verify_skill_in_text(skill, p_skill):
+            return True
+    return False
+
+
 def filter_verified_skills(skills: List[str], text: str) -> List[str]:
     """Return only skills that actually appear in the text (with alias resolution)."""
     if not text:
         return []
     return [s for s in skills if verify_skill_in_text(s, text)]
+
+
+def filter_matched_skills(
+    skills: List[str],
+    job_text: str,
+    profile_skills: List[str],
+) -> List[str]:
+    """Return only matched skills that appear in both `job_text` and `profile_skills` (alias-aware)."""
+    if not job_text or not profile_skills:
+        return []
+    sanitized_text = strip_injection_spans(job_text)
+    if not sanitized_text:
+        return []
+    return [
+        s
+        for s in skills
+        if verify_skill_in_text(s, sanitized_text)
+        and verify_skill_in_profile(s, profile_skills)
+    ]
+
+
+def compute_profile_skill_coverage(
+    profile_skills: List[str],
+    job_text: str,
+) -> Tuple[float, int]:
+    """
+    Compute deterministic share of profile skills appearing in `job_text`
+    (with alias map, word boundaries, and injection-span sanitization).
+
+    Returns (coverage_in_0_to_1, matched_profile_skills_count).
+    """
+    clean_skills = [s.strip() for s in profile_skills if s and s.strip()]
+    if not clean_skills or not job_text:
+        return 0.0, 0
+
+    sanitized_text = strip_injection_spans(job_text)
+    if not sanitized_text:
+        return 0.0, 0
+
+    matched = filter_verified_skills(clean_skills, sanitized_text)
+    return len(matched) / len(clean_skills), len(matched)

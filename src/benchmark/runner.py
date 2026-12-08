@@ -68,6 +68,7 @@ def run_llm_benchmark(
     lifecycle: Optional[ModelLifecycleManager] = None,
     transport: Optional[httpx.BaseTransport] = None,
     provider_factory: Optional[Callable[[str], BaseLLMProvider]] = None,
+    embedding_model_instance: Any = None,
     clock: Callable[[], float] = time.monotonic,
     is_tty: Optional[bool] = None,
     output_dir: str | Path = "output",
@@ -76,8 +77,9 @@ def run_llm_benchmark(
     preloaded_data: Optional[Tuple[Any, List[Job], Dict[str, ExpectedCase], int]] = None,
 ) -> Tuple[List[ModelBenchmarkEvaluation], Path, Optional[str]]:
     """
-    Execute the synthetic LLM benchmark across `models`, check thresholds, track `--split final`
-    held-out state, and write `output/benchmark-<timestamp>.md`.
+    Execute the synthetic LLM benchmark across `models`, compute embedding similarities
+    for `final_score`, check thresholds, track `--split final` held-out state,
+    and write `output/benchmark-<timestamp>.md`.
     """
     if preloaded_data is not None:
         profile, bench_jobs, expected_map, eff_seed = preloaded_data
@@ -90,7 +92,24 @@ def run_llm_benchmark(
             seed=seed,
         )
 
-    prompt_version = compute_prompt_version(evidence_first=bool(config.llm.evidence_first))
+    # Populate embedding similarities identically to `run` (db=None so variants stay independent)
+    ranker = EmbeddingRanker(
+        config=config.embeddings,
+        db=None,
+        model_instance=embedding_model_instance,
+    )
+    similarities = ranker.compute_similarities(bench_jobs, profile)
+    bench_jobs = [
+        job.model_copy(update={"embedding_score": similarities.get(job.id, job.embedding_score)})
+        for job in bench_jobs
+    ]
+
+    safety_limits = config.llm.safety_limits
+    prompt_version = compute_prompt_version(
+        evidence_first=bool(config.llm.evidence_first),
+        max_list_items=safety_limits.max_list_items,
+        max_text_chars=safety_limits.max_text_chars,
+    )
     final_warning: Optional[str] = None
     if split in ("final", "all"):
         final_warning = check_and_record_final_split(
@@ -121,6 +140,7 @@ def run_llm_benchmark(
             expected_map=expected_map,
             bench_cfg=config.benchmark,
             variants_mode=variants,
+            scoring_config=config.scoring,
         )
         for ms in model_stats
     ]

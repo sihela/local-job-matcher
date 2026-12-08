@@ -43,10 +43,22 @@ def test_load_config_example():
     assert cfg.llm.ollama.num_predict == 1024
     assert cfg.llm.ollama.temperature == 0.0
     assert cfg.llm.default.temperature == 0.0
+    assert cfg.llm.safety_limits.max_list_items == 12
+    assert cfg.llm.safety_limits.max_text_chars == 400
     assert cfg.llm.get_step_config("extract").model == "qwen2.5:1.5b"
     assert cfg.llm.get_step_config("extract").temperature == 0.0
     assert cfg.llm.get_step_config("score").model == "qwen2.5:3b"
     assert cfg.llm.get_step_config("score").temperature == 0.0
+    assert cfg.scoring.location_low_cap == 50
+    assert cfg.scoring.deal_breaker_cap == 25
+    assert cfg.scoring.zero_coverage_cap == 35
+    assert cfg.scoring.weights.model == 0.7
+    assert cfg.scoring.weights.coverage == 0.2
+    assert cfg.scoring.weights.embedding == 0.1
+    assert cfg.report.show_skills_min_score == 40
+    assert cfg.benchmark.min_good_vs_bad_accuracy == 0.90
+    assert cfg.benchmark.require_good_vs_maybe is False
+    assert cfg.benchmark.min_good_vs_maybe_accuracy == 0.80
     assert cfg.filters.max_age_days == 14
     assert "gitlab" in cfg.sources.greenhouse.companies
     assert "netlify" in cfg.sources.lever.companies
@@ -238,3 +250,8 @@ llm:
     assert scr.backend == "openrouter"
     assert scr.model == "synthetic/model-name"
     assert scr.base_url == "https://openrouter.example/api/v1"
+
+
+def test_scoring_weights_must_have_positive_sum():
+    with pytest.raises(ValidationError, match="positive sum"):
+        AppConfig.model_validate({"scoring": {"weights": {"model": 0.0, "coverage": 0.0, "embedding": 0.0}}})
