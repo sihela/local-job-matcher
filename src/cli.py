@@ -16,6 +16,7 @@ import typer
 
 from src.adapters.greenhouse import GreenhouseAdapter
 from src.adapters.lever import LeverAdapter
+from src.benchmark.diagnostics import run_prefix_cache_check
 from src.benchmark.runner import prepare_benchmark_cases, run_llm_benchmark, run_ranker_benchmark
 from src.config import AppConfig, LLMStepConfig, load_config
 from src.cv.extractor import extract_cv_text
@@ -466,6 +467,104 @@ def check_speed(
     finally:
         if cfg.llm.unload_after_run:
             lifecycle.unload_all()
+
+
+@app.command("check-prefix-cache")
+def check_prefix_cache(
+    model: Optional[str] = typer.Option(
+        None, "--model", "-m", help="Ollama model name to probe (defaults to score step model)"
+    ),
+    keep_alive: Optional[str] = typer.Option(
+        None, "--keep-alive", help="Override Ollama keep_alive (defaults to score step config)"
+    ),
+    num_ctx: Optional[int] = typer.Option(
+        None, "--num-ctx", min=128, help="Override Ollama num_ctx (defaults to score step config)"
+    ),
+    use_format: bool = typer.Option(
+        True, "--format/--no-format", help="Send scoring JSON schema in `format` (default: --format)"
+    ),
+    host: Optional[str] = typer.Option(
+        None, "--host", help="Override Ollama host URL (defaults to score step config)"
+    ),
+    timeout: Optional[float] = typer.Option(
+        None, "--timeout", help="Override idle timeout in seconds"
+    ),
+    config_path: Optional[str] = typer.Option(
+        None, "--config", "-c", help="Path to configuration file"
+    ),
+) -> None:
+    """Test whether Ollama reuses KV/prompt prefixes across three synthetic requests."""
+    setup_logging()
+    try:
+        cfg = load_config(config_path)
+    except Exception as exc:
+        console.print(f"[red]Config Error:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    score_cfg = cfg.llm.get_step_config("score")
+    eff_model = model or score_cfg.model
+    eff_host = (host or score_cfg.host).rstrip("/")
+    eff_keep_alive = keep_alive if keep_alive is not None else score_cfg.keep_alive
+    eff_num_ctx = num_ctx if num_ctx is not None else score_cfg.num_ctx
+    eff_timeout = float(timeout) if timeout is not None else float(score_cfg.timeout_seconds)
+
+    ok, _ = check_ollama_models_available(eff_host, [eff_model])
+    if not ok:
+        console.print(f"[red]Preflight Check Failed:[/red] Model '{eff_model}' is not available in Ollama.")
+        raise typer.Exit(code=1)
+
+    console.print(
+        f"[cyan]Prefix-cache check:[/cyan] model={eff_model}, host={eff_host}, "
+        f"keep_alive={eff_keep_alive}, num_ctx={eff_num_ctx}, format={'on' if use_format else 'off'}"
+    )
+
+    try:
+        report = run_prefix_cache_check(
+            eff_model,
+            host=eff_host,
+            keep_alive=eff_keep_alive,
+            num_ctx=eff_num_ctx,
+            num_predict=score_cfg.num_predict,
+            temperature=float(score_cfg.temperature),
+            thinking=bool(score_cfg.thinking),
+            use_format=use_format,
+            evidence_first=bool(cfg.llm.evidence_first),
+            max_list_items=cfg.llm.safety_limits.max_list_items,
+            max_text_chars=cfg.llm.safety_limits.max_text_chars,
+            timeout_seconds=eff_timeout,
+        )
+    except Exception as exc:
+        console.print(f"[red]Prefix cache check failed:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    table = Table(title=f"Prefix-Reuse Probe ({report.model})")
+    table.add_column("Call", style="cyan")
+    table.add_column("Prompt Chars", justify="right")
+    table.add_column("prompt_eval_count", justify="right", style="green")
+    table.add_column("prompt_eval_duration (s)", justify="right", style="yellow")
+    table.add_column("eval_count", justify="right")
+    table.add_column("Wall (s)", justify="right")
+
+    for call in report.calls:
+        table.add_row(
+            call.label,
+            str(call.prompt_chars),
+            str(call.prompt_eval_count),
+            f"{call.prompt_eval_duration_s:.3f}",
+            str(call.eval_count),
+            f"{call.wall_seconds:.3f}",
+        )
+    console.print(table)
+    for call in report.calls:
+        console.print(
+            f"  {call.label}: prompt_eval_count={call.prompt_eval_count}, "
+            f"prompt_eval_duration={call.prompt_eval_duration_s:.3f}s"
+        )
+
+    console.print(f"\n[bold]Prefix reused:[/bold] {report.verdict}")
+    console.print("\n[bold cyan]Request options that can differ between calls:[/bold cyan]")
+    for opt_name, opt_effect in report.option_differences:
+        console.print(f"  - [bold]{opt_name}[/bold]: {opt_effect}", soft_wrap=True)
 
 
 REGISTERED_SOURCES = [
@@ -1108,6 +1207,12 @@ def benchmark(
     debug_quotes: bool = typer.Option(
         False, "--debug-quotes", help="Include unverified deal-breaker quote diagnostics in the benchmark report"
     ),
+    timing_detail: bool = typer.Option(
+        False, "--timing-detail", help="Include per-job timing detail table in the benchmark report"
+    ),
+    explanations_test: bool = typer.Option(
+        False, "--explanations-test", help="Compare scoring with and without evidence/reason when schema order allows"
+    ),
     timeout: Optional[float] = typer.Option(
         None, "--timeout", help="Override LLM idle timeout in seconds"
     ),
@@ -1257,6 +1362,8 @@ def benchmark(
         preloaded_data=preloaded,
         baseline=baseline,
         debug_quotes=debug_quotes,
+        timing_detail=timing_detail,
+        explanations_test=explanations_test,
     )
 
     if final_warning:
@@ -1293,6 +1400,21 @@ def benchmark(
                 f"{ev.stats.avg_time_per_job_s:.2f}",
             )
         console.print(summary_table)
+
+        if explanations_test:
+            for ev in evaluations:
+                et = ev.explanations_test
+                if et is None:
+                    continue
+                console.print(f"[cyan]Schema Field Order:[/cyan] {', '.join(et.schema_field_order)}")
+                if not et.executed:
+                    console.print(f"[yellow]Explanations-Off Test skipped:[/yellow] {et.skip_reason}")
+                    break
+                console.print(
+                    f"[cyan]Explanations-Off Test ({et.model}):[/cyan] "
+                    f"identical={et.all_identical} ({et.matched_jobs}/{et.total_jobs})"
+                )
+
     if baseline:
         console.print("[cyan]Baseline:[/cyan] `code only (no model)` included in pairwise breakdown.")
     console.print(

@@ -8,8 +8,10 @@ from src.db import Database
 from src.llm.base import (
     BaseLLMProvider,
     LLMCallMetrics,
+    LLMResponseError,
     LLMTimeoutError,
     ScoreResult,
+    classify_failure_reason,
     compute_job_text_hash,
     compute_settings_hash,
     strip_think_blocks,
@@ -68,6 +70,7 @@ def get_llm_provider(
 __all__ = [
     "BaseLLMProvider",
     "LLMCallMetrics",
+    "LLMResponseError",
     "LLMTimeoutError",
     "LLMProgressTracker",
     "ModelLifecycleManager",
@@ -76,6 +79,7 @@ __all__ = [
     "OllamaProvider",
     "OpenRouterProvider",
     "check_ollama_models_available",
+    "classify_failure_reason",
     "compute_job_text_hash",
     "compute_settings_hash",
     "confirm_openrouter_usage",

@@ -17,7 +17,7 @@ from src.config import AppConfig
 from src.db import Database
 from src.labels import VALID_LABELS, load_labels_yaml, summarize_labels
 from src.llm import get_llm_provider
-from src.llm.base import BaseLLMProvider
+from src.llm.base import BaseLLMProvider, classify_failure_reason, compute_settings_hash
 from src.llm.lifecycle import ModelLifecycleManager, get_ollama_running_model_info
 from src.llm.ollama_provider import OllamaProvider
 from src.llm.progress import LLMProgressTracker
@@ -29,6 +29,7 @@ logger = logging.getLogger("jobmatcher.llm.compare")
 __all__ = [
     "VALID_LABELS",
     "load_labels_yaml",
+    "JobTimingEntry",
     "ModelRunStats",
     "PairwiseComparison",
     "assign_average_ranks",
@@ -109,6 +110,22 @@ def spearman_correlation(xs: List[float], ys: List[float]) -> Optional[float]:
 
 
 @dataclass
+class JobTimingEntry:
+    """Per-job timing measurement recorded during model comparison/benchmark."""
+
+    job_id: str
+    cached: bool
+    load_seconds: float
+    prompt_eval_seconds: float
+    gen_eval_seconds: float
+    wall_seconds: float
+    retry_seconds: float = 0.0
+    swap_unload_seconds: float = 0.0
+    failed: bool = False
+    failure_reason: Optional[str] = None
+
+
+@dataclass
 class ModelRunStats:
     """Aggregated scoring metrics for one model across the comparison job set."""
 
@@ -129,6 +146,12 @@ class ModelRunStats:
     prompt_eval_seconds_samples: List[float] = field(default_factory=list)
     gen_eval_seconds_samples: List[float] = field(default_factory=list)
     load_seconds_samples: List[float] = field(default_factory=list)
+    # Failure & detailed timing breakdown
+    failed_reasons: Dict[str, str] = field(default_factory=dict)
+    job_timings: List[JobTimingEntry] = field(default_factory=list)
+    retry_seconds_total: float = 0.0
+    swap_unload_seconds_total: float = 0.0
+    failed_call_seconds_total: float = 0.0
     # In-memory benchmark diagnostics only (never logged or written outside benchmark reports)
     raw_outputs: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     unverified_deal_breaker_quotes: Dict[str, str] = field(default_factory=dict)
@@ -139,8 +162,17 @@ class ModelRunStats:
     model_vram_bytes: Optional[int] = None
 
     @property
+    def _timing_denom(self) -> int:
+        active = self.uncached_calls + self.failed_count
+        if active > 0:
+            return active
+        if self.job_timings:
+            return len(self.job_timings)
+        return len(self.results) + self.failed_count
+
+    @property
     def avg_time_per_job_s(self) -> float:
-        denom = self.uncached_calls if self.uncached_calls > 0 else len(self.results) + self.failed_count
+        denom = self._timing_denom
         return self.total_time_s / denom if denom > 0 else 0.0
 
     @property
@@ -196,6 +228,103 @@ class ModelRunStats:
         if -1e-9 < rem < 0.0:
             return 0.0
         return rem
+
+    @property
+    def one_time_load_swap_seconds(self) -> Optional[float]:
+        """First call's model load time plus any explicit preload/unload requests."""
+        non_cached = [t for t in self.job_timings if not t.cached]
+        if non_cached:
+            first_load = non_cached[0].load_seconds
+            return first_load + self.swap_unload_seconds_total
+        if self.load_seconds_samples:
+            return self.load_seconds_samples[0] + self.swap_unload_seconds_total
+        if self.swap_unload_seconds_total > 0:
+            return self.swap_unload_seconds_total
+        return None
+
+    @property
+    def steady_state_avg_seconds(self) -> Optional[float]:
+        """Average wall seconds per job excluding the first job (steady-state speed)."""
+        non_cached = [t for t in self.job_timings if not t.cached]
+        if len(non_cached) >= 2:
+            later = non_cached[1:]
+            return sum(t.wall_seconds for t in later) / len(later)
+        if len(self.job_timings) >= 2 and not non_cached:
+            later = self.job_timings[1:]
+            return sum(t.wall_seconds for t in later) / len(later)
+        return None
+
+    @property
+    def failure_reason_counts(self) -> Dict[str, int]:
+        counts: Dict[str, int] = {}
+        for reason in self.failed_reasons.values():
+            counts[reason] = counts.get(reason, 0) + 1
+        return counts
+
+    def timing_breakdown(self) -> Dict[str, Optional[float]]:
+        """
+        Return wall-time breakdown where per-job parts sum exactly to `avg_time_per_job_s`:
+        prompt_eval_per_job + gen_eval_per_job + load_per_job + unaccounted_per_job == avg_time_per_job_s,
+        and unaccounted = preload_unload + retries + failed_call + other.
+        """
+        denom = self._timing_denom
+        if denom <= 0:
+            return {
+                "denom": 0.0,
+                "avg_time_per_job_s": 0.0,
+                "prompt_eval_per_job_s": 0.0,
+                "gen_eval_per_job_s": 0.0,
+                "load_per_job_s": 0.0,
+                "unaccounted_per_job_s": 0.0,
+                "unaccounted_total_s": 0.0,
+                "preload_unload_total_s": 0.0,
+                "preload_unload_per_job_s": 0.0,
+                "retries_total_s": 0.0,
+                "retries_per_job_s": 0.0,
+                "failed_call_total_s": 0.0,
+                "failed_call_per_job_s": 0.0,
+                "other_total_s": 0.0,
+                "other_per_job_s": 0.0,
+                "one_time_load_swap_s": None,
+                "steady_state_avg_s": None,
+            }
+
+        total_prompt = sum(self.prompt_eval_seconds_samples)
+        total_gen = sum(self.gen_eval_seconds_samples)
+        total_load = sum(self.load_seconds_samples)
+        api_total = total_prompt + total_gen + total_load
+
+        unaccounted_total = self.total_time_s - api_total
+        if -1e-9 < unaccounted_total < 0.0:
+            unaccounted_total = 0.0
+
+        preload_unload_total = self.swap_unload_seconds_total
+        retries_total = self.retry_seconds_total
+        failed_call_total = self.failed_call_seconds_total
+        other_total = unaccounted_total - (preload_unload_total + retries_total + failed_call_total)
+        if -1e-9 < other_total < 0.0:
+            other_total = 0.0
+
+        d = float(denom)
+        return {
+            "denom": d,
+            "avg_time_per_job_s": self.total_time_s / d,
+            "prompt_eval_per_job_s": total_prompt / d,
+            "gen_eval_per_job_s": total_gen / d,
+            "load_per_job_s": total_load / d,
+            "unaccounted_per_job_s": unaccounted_total / d,
+            "unaccounted_total_s": unaccounted_total,
+            "preload_unload_total_s": preload_unload_total,
+            "preload_unload_per_job_s": preload_unload_total / d,
+            "retries_total_s": retries_total,
+            "retries_per_job_s": retries_total / d,
+            "failed_call_total_s": failed_call_total,
+            "failed_call_per_job_s": failed_call_total / d,
+            "other_total_s": other_total,
+            "other_per_job_s": other_total / d,
+            "one_time_load_swap_s": self.one_time_load_swap_seconds,
+            "steady_state_avg_s": self.steady_state_avg_seconds,
+        }
 
     @property
     def first_job_prompt_tokens(self) -> Optional[float]:
@@ -373,6 +502,7 @@ def run_model_comparison(
     db: Optional[Database] = None,
     *,
     timeout_override: Optional[float] = None,
+    omit_explanations: Optional[bool] = None,
     lifecycle: Optional[ModelLifecycleManager] = None,
     transport: Optional[httpx.BaseTransport] = None,
     provider_factory: Optional[Callable[[str], BaseLLMProvider]] = None,
@@ -383,7 +513,7 @@ def run_model_comparison(
     Score every job with each model sequentially using ModelLifecycleManager.
     Results use the normal SQLite score cache so interrupted runs resume cleanly.
     """
-    mgr = lifecycle or ModelLifecycleManager(transport=transport)
+    mgr = lifecycle or ModelLifecycleManager(transport=transport, clock=clock)
     all_stats: List[ModelRunStats] = []
     base_score_cfg = config.llm.get_step_config("score")
 
@@ -392,10 +522,19 @@ def run_model_comparison(
             stats = ModelRunStats(model=model_name)
             if provider_factory is not None:
                 provider = provider_factory(model_name)
+                if omit_explanations is not None:
+                    provider.omit_explanations = bool(omit_explanations)
+                    upd_cfg = provider.step_config.model_copy(
+                        update={"omit_explanations": bool(omit_explanations)}
+                    )
+                    provider.step_config = upd_cfg
+                    provider.settings_hash = compute_settings_hash(upd_cfg)
             else:
                 updates: Dict[str, Any] = {"model": model_name}
                 if timeout_override is not None:
                     updates["timeout_seconds"] = float(timeout_override)
+                if omit_explanations is not None:
+                    updates["omit_explanations"] = bool(omit_explanations)
                 step_cfg = base_score_cfg.model_copy(update=updates)
                 provider = get_llm_provider(
                     config,
@@ -445,10 +584,16 @@ def run_model_comparison(
                         if isinstance(last_prompt, str) and last_prompt:
                             seen_prompts.append(last_prompt)
 
+                        retry_s = float(getattr(provider, "last_retry_seconds", 0.0) or 0.0)
+                        swap_s = float(getattr(provider, "last_swap_unload_seconds", 0.0) or 0.0)
+                        stats.retry_seconds_total += retry_s
+                        stats.swap_unload_seconds_total += swap_s
+
                         metrics = getattr(provider, "last_metrics", None)
                         if metrics is not None:
                             stats.uncached_calls += 1
-                            stats.total_time_s += metrics.elapsed_seconds
+                            wall_s = max(elapsed, metrics.elapsed_seconds) if (retry_s == 0.0 and swap_s == 0.0) else elapsed
+                            stats.total_time_s += wall_s
                             if metrics.prompt_tok_s > 0:
                                 stats.prompt_tok_s_samples.append(metrics.prompt_tok_s)
                             if metrics.gen_tok_s > 0:
@@ -457,24 +602,73 @@ def run_model_comparison(
                                 stats.prompt_tokens_samples.append(metrics.prompt_tokens)
                             if metrics.gen_tokens > 0:
                                 stats.gen_tokens_samples.append(metrics.gen_tokens)
-                            if getattr(metrics, "prompt_eval_seconds", 0.0) > 0:
-                                stats.prompt_eval_seconds_samples.append(metrics.prompt_eval_seconds)
-                            if getattr(metrics, "gen_eval_seconds", 0.0) > 0:
-                                stats.gen_eval_seconds_samples.append(metrics.gen_eval_seconds)
-                            stats.load_seconds_samples.append(
-                                float(getattr(metrics, "load_seconds", 0.0) or 0.0)
+                            p_eval = float(getattr(metrics, "prompt_eval_seconds", 0.0) or 0.0)
+                            g_eval = float(getattr(metrics, "gen_eval_seconds", 0.0) or 0.0)
+                            l_eval = float(getattr(metrics, "load_seconds", 0.0) or 0.0)
+                            if p_eval > 0:
+                                stats.prompt_eval_seconds_samples.append(p_eval)
+                            if g_eval > 0:
+                                stats.gen_eval_seconds_samples.append(g_eval)
+                            stats.load_seconds_samples.append(l_eval)
+                            stats.job_timings.append(
+                                JobTimingEntry(
+                                    job_id=job.id,
+                                    cached=False,
+                                    load_seconds=l_eval,
+                                    prompt_eval_seconds=p_eval,
+                                    gen_eval_seconds=g_eval,
+                                    wall_seconds=wall_s,
+                                    retry_seconds=retry_s,
+                                    swap_unload_seconds=swap_s,
+                                    failed=False,
+                                )
                             )
                         else:
                             stats.cached_hits += 1
                             stats.total_time_s += elapsed
+                            stats.job_timings.append(
+                                JobTimingEntry(
+                                    job_id=job.id,
+                                    cached=True,
+                                    load_seconds=0.0,
+                                    prompt_eval_seconds=0.0,
+                                    gen_eval_seconds=0.0,
+                                    wall_seconds=elapsed,
+                                    failed=False,
+                                )
+                            )
                     except Exception as exc:
                         elapsed = max(0.0, clock() - call_start)
                         stats.total_time_s += elapsed
                         stats.failed_count += 1
+                        swap_s = float(getattr(provider, "last_swap_unload_seconds", 0.0) or 0.0)
+                        swap_s += mgr.consume_unload_seconds()
+                        stats.swap_unload_seconds_total += swap_s
+                        stats.failed_call_seconds_total += max(0.0, elapsed - swap_s)
+
+                        reason = classify_failure_reason(
+                            exc,
+                            truncated=bool(getattr(provider, "last_call_truncated", False)),
+                        )
+                        stats.failed_reasons[job.id] = reason
+                        stats.job_timings.append(
+                            JobTimingEntry(
+                                job_id=job.id,
+                                cached=False,
+                                load_seconds=0.0,
+                                prompt_eval_seconds=0.0,
+                                gen_eval_seconds=0.0,
+                                wall_seconds=elapsed,
+                                swap_unload_seconds=swap_s,
+                                failed=True,
+                                failure_reason=reason,
+                            )
+                        )
                         logger.error(
-                            "Compare scoring failed for model=%s job=%s (%s): %s",
+                            "Compare scoring failed for model=%s job=%s reason=%s (%s): %s",
                             model_name,
                             job.id,
+                            reason,
                             type(exc).__name__,
                             exc,
                         )

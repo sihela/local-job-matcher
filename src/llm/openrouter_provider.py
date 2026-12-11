@@ -15,6 +15,7 @@ from src.db import Database
 from src.llm.base import (
     BaseLLMProvider,
     LLMCallMetrics,
+    LLMResponseError,
     LLMTimeoutError,
     strip_think_blocks,
 )
@@ -208,6 +209,7 @@ class OpenRouterProvider(BaseLLMProvider):
         if not self.api_key:
             raise RuntimeError("OPENROUTER_API_KEY environment variable is required for OpenRouter.")
 
+        self.last_call_truncated = False
         url = f"{self.base_url}/chat/completions"
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -267,6 +269,12 @@ class OpenRouterProvider(BaseLLMProvider):
         usage = data.get("usage") or {}
         prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
         gen_tokens = int(usage.get("completion_tokens", 0) or 0)
+        finish_reason = str(choices[0].get("finish_reason") or "").strip().lower()
+        is_truncated = (finish_reason == "length") or (
+            self.num_predict > 0 and gen_tokens >= self.num_predict
+        )
+        self.last_call_truncated = is_truncated
+
         prompt_tok_s = prompt_tokens / elapsed if prompt_tokens > 0 else 0.0
         gen_tok_s = gen_tokens / elapsed if gen_tokens > 0 else 0.0
         self.last_metrics = LLMCallMetrics(
@@ -286,7 +294,15 @@ class OpenRouterProvider(BaseLLMProvider):
 
         content = choices[0].get("message", {}).get("content", "")
         cleaned = strip_think_blocks(content)
-        return json.loads(cleaned)
+        try:
+            return json.loads(cleaned)
+        except json.JSONDecodeError as exc:
+            if is_truncated:
+                raise LLMResponseError(
+                    f"OpenRouter output truncated at num_predict ({gen_tokens}/{self.num_predict})",
+                    reason="truncated at num_predict",
+                ) from exc
+            raise
 
     def call_json_with_retry(
         self,
@@ -298,8 +314,10 @@ class OpenRouterProvider(BaseLLMProvider):
         max_attempts = 3
         delay = 1.0
         last_exc: Optional[Exception] = None
+        self.last_retry_seconds = 0.0
 
         for attempt in range(1, max_attempts + 1):
+            attempt_start = self.clock()
             try:
                 return self._call_openrouter_api(prompt, system, schema)
             except LLMTimeoutError:
@@ -316,5 +334,6 @@ class OpenRouterProvider(BaseLLMProvider):
                 if attempt < max_attempts:
                     time.sleep(delay)
                     delay *= 2
+                    self.last_retry_seconds += max(0.0, self.clock() - attempt_start)
 
         raise RuntimeError(f"OpenRouter call failed after retries: {type(last_exc).__name__}") from last_exc

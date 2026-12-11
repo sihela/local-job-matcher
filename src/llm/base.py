@@ -9,10 +9,13 @@ import json
 import logging
 import re
 from typing import Any, Dict, List, Optional
+import httpx
+from pydantic import ValidationError
 from src.adapters.base import clean_html
 from src.config import AppConfig, LLMSafetyLimitsConfig, LLMStepConfig, ScoringConfig
 from src.db import Database
 from src.llm.progress import LLMProgressTracker
+from src.llm.prompts import scoring_v2
 from src.llm.prompts.scoring_v2 import (
     SCORING_PROMPT_TEMPLATE,
     SYSTEM_INSTRUCTION,
@@ -32,8 +35,16 @@ from src.models import CVProfile, Job, LLMSubRatings, ScoreResult
 logger = logging.getLogger("jobmatcher.llm")
 
 MAX_JOB_CHARS = 6000  # ~1,500 tokens
+QUOTE_VERIFICATION_VERSION = 2
 PROMPT_VERSION = compute_prompt_version(evidence_first=False)
 SCORING_JSON_SCHEMA: Dict[str, Any] = build_scoring_schema(evidence_first=False)
+
+FAILURE_REASONS = (
+    "timeout",
+    "truncated at num_predict",
+    "schema violation or invalid JSON",
+    "connection error",
+)
 
 _ENUM_TO_NUMERIC: Dict[str, float] = {
     "low": 2.0,
@@ -44,8 +55,9 @@ _ENUM_TO_NUMERIC: Dict[str, float] = {
 
 def compute_settings_hash(step_config: LLMStepConfig) -> str:
     """
-    Compute a deterministic hash of LLM generation settings that affect output:
-    temperature, num_ctx, num_predict, max_job_chars, thinking.
+    Compute a deterministic hash of LLM generation/verification settings that affect output:
+    temperature, num_ctx, num_predict, max_job_chars, thinking, omit_explanations,
+    and quote_verification_version.
     Excludes operational keys (timeouts, keep_alive, host) and scoring weights/caps.
     """
     payload = json.dumps(
@@ -55,6 +67,8 @@ def compute_settings_hash(step_config: LLMStepConfig) -> str:
             "num_predict": int(step_config.num_predict),
             "max_job_chars": int(step_config.max_job_chars),
             "thinking": bool(step_config.thinking),
+            "omit_explanations": bool(getattr(step_config, "omit_explanations", False)),
+            "quote_verification_version": QUOTE_VERIFICATION_VERSION,
         },
         sort_keys=True,
     )
@@ -96,6 +110,70 @@ class LLMTimeoutError(TimeoutError):
             "switch to a smaller model, or use `jobmatcher extract-cv --template` for manual profile setup."
         )
         super().__init__(detail)
+
+
+class LLMResponseError(RuntimeError):
+    """Raised when an LLM response fails with a classified failure reason."""
+
+    def __init__(self, message: str, *, reason: str):
+        super().__init__(message)
+        self.failure_reason = reason
+
+
+def classify_failure_reason(exc: BaseException, *, truncated: bool = False) -> str:
+    """
+    Classify an LLM scoring exception into one of:
+    - 'timeout'
+    - 'truncated at num_predict'
+    - 'connection error'
+    - 'schema violation or invalid JSON'
+    """
+    chain: List[BaseException] = []
+    seen_ids: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen_ids:
+        seen_ids.add(id(cur))
+        chain.append(cur)
+        cur = cur.__cause__ or cur.__context__
+
+    for item in chain:
+        if isinstance(item, (LLMTimeoutError, TimeoutError, httpx.TimeoutException)):
+            return "timeout"
+        if getattr(item, "failure_reason", None) == "truncated at num_predict":
+            return "truncated at num_predict"
+
+    if truncated:
+        return "truncated at num_predict"
+
+    for item in chain:
+        explicit = getattr(item, "failure_reason", None)
+        if explicit in FAILURE_REASONS:
+            return str(explicit)
+        if isinstance(
+            item,
+            (
+                httpx.ConnectError,
+                httpx.ConnectTimeout,
+                httpx.NetworkError,
+                httpx.RemoteProtocolError,
+                httpx.ProxyError,
+                httpx.HTTPStatusError,
+                ConnectionError,
+                OSError,
+            ),
+        ):
+            return "connection error"
+        if isinstance(item, (json.JSONDecodeError, ValidationError, ValueError, TypeError, KeyError)):
+            return "schema violation or invalid JSON"
+
+    msg_low = str(exc).lower()
+    if "timeout" in msg_low or "timed out" in msg_low:
+        return "timeout"
+    if "num_predict" in msg_low or "truncated" in msg_low:
+        return "truncated at num_predict"
+    if "connect" in msg_low or "network" in msg_low:
+        return "connection error"
+    return "schema violation or invalid JSON"
 
 
 @dataclass
@@ -355,6 +433,7 @@ class BaseLLMProvider(abc.ABC):
         self.step = step
         self.step_config = step_config or config.llm.get_step_config(step)
         self.evidence_first = bool(getattr(config.llm, "evidence_first", False))
+        self.omit_explanations = bool(getattr(self.step_config, "omit_explanations", False))
         self.safety_limits = getattr(config.llm, "safety_limits", LLMSafetyLimitsConfig())
         self.prompt_version = compute_prompt_version(
             evidence_first=self.evidence_first,
@@ -365,6 +444,9 @@ class BaseLLMProvider(abc.ABC):
         self.last_metrics: Optional[LLMCallMetrics] = None
         self.last_raw_output: Optional[Dict[str, Any]] = None
         self.last_prompt: Optional[str] = None
+        self.last_call_truncated: bool = False
+        self.last_retry_seconds: float = 0.0
+        self.last_swap_unload_seconds: float = 0.0
         self.progress_tracker: Optional[LLMProgressTracker] = None
 
     @property
@@ -400,10 +482,14 @@ class BaseLLMProvider(abc.ABC):
         self.last_metrics = None
         self.last_raw_output = None
         self.last_prompt = None
+        self.last_call_truncated = False
+        self.last_retry_seconds = 0.0
+        self.last_swap_unload_seconds = 0.0
 
         max_chars = getattr(self.step_config, "max_job_chars", MAX_JOB_CHARS)
         job_text = prepare_untrusted_job_text(job, max_job_chars=max_chars)
         job_text_hash = compute_job_text_hash(job, job_text)
+        full_job_context = f"{job.title}\n{job_text}" if job_text else job.title
 
         # 1. Check cache (stores raw verified model output only, never computed scores)
         if self.db:
@@ -419,6 +505,13 @@ class BaseLLMProvider(abc.ABC):
             if cached:
                 logger.debug("Cache hit for job %s score", job.id)
                 sub_r = LLMSubRatings.model_validate(cached.get("sub_ratings") or {})
+                cached_db_verified = bool(cached.get("deal_breaker_verified", False))
+                cached_db_quote = str(cached.get("deal_breaker_quote", "") or "")
+                cached_unverified = bool(cached.get("unverified_deal_breaker", False))
+                if cached_db_verified and not verify_quote_in_text(cached_db_quote, full_job_context):
+                    cached_db_verified = False
+                    cached_unverified = True
+                    cached_db_quote = ""
                 raw_result = ScoreResult(
                     score=0,
                     sub_ratings=sub_r,
@@ -427,10 +520,10 @@ class BaseLLMProvider(abc.ABC):
                     evidence=cached.get("evidence", ""),
                     reason=cached["reason"],
                     dropped_skills_count=cached.get("dropped_skills_count", 0),
-                    deal_breaker_found=bool(cached.get("deal_breaker_verified", False)),
-                    deal_breaker_verified=bool(cached.get("deal_breaker_verified", False)),
-                    unverified_deal_breaker=bool(cached.get("unverified_deal_breaker", False)),
-                    deal_breaker_quote=cached.get("deal_breaker_quote", ""),
+                    deal_breaker_found=cached_db_verified,
+                    deal_breaker_verified=cached_db_verified,
+                    unverified_deal_breaker=cached_unverified,
+                    deal_breaker_quote=cached_db_quote,
                     safety_limit_hit=bool(cached.get("safety_limit_hit", False)),
                 )
                 return apply_scoring_to_result(
@@ -442,13 +535,13 @@ class BaseLLMProvider(abc.ABC):
                 )
 
         # 2. Prepare prompt (static first, untrusted job text last)
-        full_job_context = f"{job.title}\n{job_text}"
         sanitized_job_context = strip_injection_spans(full_job_context)
 
-        schema = build_scoring_schema(
+        schema = scoring_v2.build_scoring_schema(
             evidence_first=self.evidence_first,
             max_list_items=self.safety_limits.max_list_items,
             max_text_chars=self.safety_limits.max_text_chars,
+            omit_explanations=self.omit_explanations,
         )
         prompt = build_scoring_prompt(
             profile,
@@ -464,6 +557,8 @@ class BaseLLMProvider(abc.ABC):
             system=SYSTEM_INSTRUCTION,
             schema=schema,
         )
+        if not isinstance(raw_output, dict):
+            raise ValueError(f"Expected dict JSON response, got {type(raw_output)}")
         self.last_raw_output = raw_output
 
         safety_limit_hit = _check_safety_limits_reached(raw_output, self.safety_limits)
@@ -480,8 +575,8 @@ class BaseLLMProvider(abc.ABC):
         llm_matched = [str(s) for s in raw_matched] if isinstance(raw_matched, list) else []
         raw_missing = raw_output.get("missing_skills", [])
         llm_missing = [str(s) for s in raw_missing] if isinstance(raw_missing, list) else []
-        evidence = str(raw_output.get("evidence", "")).strip()
-        reason = str(raw_output.get("reason", "")).strip() or evidence
+        evidence = str(raw_output.get("evidence", "") or "").strip()
+        reason = str(raw_output.get("reason", "") or "").strip() or evidence
 
         # 4. Skill verification:
         #    - matched_skills must appear in BOTH the job text and the profile's skills (alias map)
@@ -490,7 +585,7 @@ class BaseLLMProvider(abc.ABC):
         verified_missing = filter_verified_skills(llm_missing, sanitized_job_context)
         dropped_count = max(0, len(llm_matched) - len(verified_matched))
 
-        # 5. Deal-breaker quote verification (case-insensitive, whitespace-normalized)
+        # 5. Deal-breaker quote verification (normalized contiguous >=3 words)
         raw_db_flag = bool(raw_output.get("deal_breaker_found", False))
         raw_db_quote = str(raw_output.get("deal_breaker_quote", "") or "").strip()
         deal_breaker_verified = False

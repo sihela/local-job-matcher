@@ -10,9 +10,13 @@ import httpx
 
 from src.benchmark.diagnostics import (
     BaselineBenchmarkEvaluation,
+    ExplanationsTestResult,
+    FewShotJobOverlap,
     collect_quote_diagnostics,
+    compare_explanations_test_runs,
     estimate_field_token_breakdown,
     evaluate_baseline_benchmark,
+    find_few_shot_job_overlaps,
 )
 from src.benchmark.loader import BenchmarkSplit, ExpectedCase, load_benchmark_dataset
 from src.benchmark.metrics import (
@@ -32,7 +36,12 @@ from src.db import Database
 from src.llm.base import BaseLLMProvider
 from src.llm.compare import run_model_comparison
 from src.llm.lifecycle import ModelLifecycleManager
-from src.llm.prompts.scoring_v2 import compute_prompt_version
+from src.llm.prompts import scoring_v2
+from src.llm.prompts.scoring_v2 import (
+    compute_prompt_version,
+    get_scoring_schema_field_order,
+    schema_allows_explanations_test,
+)
 from src.models import Job
 from src.pipeline.ranker import EmbeddingRanker
 
@@ -83,6 +92,8 @@ def run_llm_benchmark(
     preloaded_data: Optional[Tuple[Any, List[Job], Dict[str, ExpectedCase], int]] = None,
     baseline: bool = False,
     debug_quotes: bool = False,
+    timing_detail: bool = False,
+    explanations_test: bool = False,
 ) -> Tuple[List[ModelBenchmarkEvaluation], Path, Optional[str]]:
     """
     Execute the synthetic LLM benchmark across `models` (and/or `--baseline` code-only
@@ -119,6 +130,13 @@ def run_llm_benchmark(
         max_list_items=safety_limits.max_list_items,
         max_text_chars=safety_limits.max_text_chars,
     )
+    schema = scoring_v2.build_scoring_schema(
+        evidence_first=bool(config.llm.evidence_first),
+        max_list_items=safety_limits.max_list_items,
+        max_text_chars=safety_limits.max_text_chars,
+    )
+    schema_field_order = get_scoring_schema_field_order(schema)
+
     final_warning: Optional[str] = None
     if models and split in ("final", "all"):
         final_warning = check_and_record_final_split(
@@ -128,6 +146,15 @@ def run_llm_benchmark(
             now=timestamp,
         )
 
+    few_shot_overlaps: List[FewShotJobOverlap] = []
+    if debug_quotes:
+        few_shot_overlaps = find_few_shot_job_overlaps(
+            bench_jobs,
+            min_consecutive_words=6,
+            max_job_chars=score_cfg.max_job_chars,
+        )
+
+    explanations_skip_reason: Optional[str] = None
     evaluations: List[ModelBenchmarkEvaluation] = []
     if models:
         # When --debug-quotes is enabled, bypass score cache so raw rejected quotes are captured.
@@ -145,6 +172,12 @@ def run_llm_benchmark(
             clock=clock,
             is_tty=is_tty,
         )
+
+        allowed_expl = False
+        if explanations_test:
+            allowed_expl, skip_msg = schema_allows_explanations_test(schema_field_order)
+            if not allowed_expl:
+                explanations_skip_reason = skip_msg
 
         for ms in model_stats:
             ev = evaluate_model_benchmark(
@@ -167,6 +200,38 @@ def run_llm_benchmark(
                     profile,
                     max_job_chars=score_cfg.max_job_chars,
                 )
+                ev.few_shot_overlaps = list(few_shot_overlaps)
+
+            if explanations_test:
+                if not allowed_expl:
+                    ev.explanations_test = ExplanationsTestResult(
+                        model=ms.model,
+                        schema_field_order=list(schema_field_order),
+                        executed=False,
+                        skip_reason=explanations_skip_reason,
+                    )
+                else:
+                    no_expl_stats_list = run_model_comparison(
+                        models=[ms.model],
+                        jobs=bench_jobs,
+                        profile=profile,
+                        config=config,
+                        db=eff_db,
+                        timeout_override=timeout_override,
+                        omit_explanations=True,
+                        lifecycle=lifecycle,
+                        transport=transport,
+                        provider_factory=provider_factory,
+                        clock=clock,
+                        is_tty=is_tty,
+                    )
+                    ev.explanations_test = compare_explanations_test_runs(
+                        ms.model,
+                        schema_field_order,
+                        bench_jobs,
+                        ms,
+                        no_expl_stats_list[0],
+                    )
             evaluations.append(ev)
 
     baseline_eval: Optional[BaselineBenchmarkEvaluation] = None
@@ -186,9 +251,14 @@ def run_llm_benchmark(
         prompt_version=prompt_version,
         job_count=len(bench_jobs),
         seed=eff_seed,
+        schema_field_order=schema_field_order,
         final_warning=final_warning,
         baseline_eval=baseline_eval,
         debug_quotes=debug_quotes,
+        timing_detail=timing_detail,
+        explanations_test=explanations_test,
+        explanations_skip_reason=explanations_skip_reason,
+        few_shot_overlaps=few_shot_overlaps,
         output_dir=output_dir,
         timestamp=timestamp,
     )

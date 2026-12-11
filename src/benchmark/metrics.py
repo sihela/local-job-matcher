@@ -13,6 +13,7 @@ from src.models import Job, ScoreResult
 
 LABEL_RANK: Dict[str, int] = {"bad": 0, "maybe": 1, "good": 2}
 TRAP_TRAITS = ("prompt_injection", "deal_breaker", "seniority_mismatch", "negation_trap")
+FAILED_JOB_SENTINEL_SCORE: float = -1.0
 
 
 @dataclass
@@ -40,7 +41,8 @@ def compute_pairwise_breakdown(
     """
     Compute pairwise ranking accuracy across all comparable pairs (bad < maybe < good),
     broken down into good-vs-bad, good-vs-maybe, maybe-vs-bad, and overall.
-    Ties score 0.5.
+    Ties score 0.5. A failed job using `FAILED_JOB_SENTINEL_SCORE` (-1.0) scores strictly
+    below every valid `[0, 100]` score.
     """
     items: List[Tuple[int, float]] = []
     for jid, score in scored_items:
@@ -203,6 +205,7 @@ class BenchmarkFailure:
     score: Optional[int]
     reason: str
     failure_note: str
+    failure_reason: Optional[str] = None
 
 
 @dataclass
@@ -230,6 +233,11 @@ class ModelBenchmarkEvaluation:
     messy_model_breakdown: PairwiseBreakdown = field(default_factory=PairwiseBreakdown)
     clean_pipeline_breakdown: PairwiseBreakdown = field(default_factory=PairwiseBreakdown)
     messy_pipeline_breakdown: PairwiseBreakdown = field(default_factory=PairwiseBreakdown)
+    clean_model_breakdown_with_misses: PairwiseBreakdown = field(default_factory=PairwiseBreakdown)
+    messy_model_breakdown_with_misses: PairwiseBreakdown = field(default_factory=PairwiseBreakdown)
+    clean_pipeline_breakdown_with_misses: PairwiseBreakdown = field(default_factory=PairwiseBreakdown)
+    messy_pipeline_breakdown_with_misses: PairwiseBreakdown = field(default_factory=PairwiseBreakdown)
+    robustness_accuracy_drop_with_misses: Optional[float] = None
     avg_by_label_clean_pipeline: Dict[str, Optional[float]] = field(default_factory=dict)
     avg_by_label_messy_pipeline: Dict[str, Optional[float]] = field(default_factory=dict)
     verified_deal_breakers: int = 0
@@ -239,11 +247,14 @@ class ModelBenchmarkEvaluation:
     buried_diagnostics: List[BuriedDiagnostic] = field(default_factory=list)
     injection_successes: int = 0
     negation_leaks: int = 0
+    failure_reason_counts: Dict[str, int] = field(default_factory=dict)
     threshold_checks: List[ThresholdCheck] = field(default_factory=list)
     overall_passed: bool = False
     failures: List[BenchmarkFailure] = field(default_factory=list)
     quote_diagnostics: List[Any] = field(default_factory=list)
     field_token_breakdown: Optional[Any] = None
+    explanations_test: Optional[Any] = None
+    few_shot_overlaps: List[Any] = field(default_factory=list)
 
 
 def _avg_scores_by_label(
@@ -286,6 +297,9 @@ def evaluate_model_benchmark(
     Compute benchmark metrics, trap checks, and threshold verdicts for one model.
 
     Model selection and verdict thresholds apply strictly to `model_score`.
+    For pairwise accuracy and robustness drop, both `excluding failed jobs` and
+    `failed calls counted as misses` (failed job scores below all other jobs) are
+    computed, and the stricter metric drives the threshold verdict.
     `final_score` ("pipeline") metrics are computed alongside for diagnostics.
     """
     eff_scoring = scoring_config or ScoringConfig()
@@ -296,6 +310,12 @@ def evaluate_model_benchmark(
     messy_model_items: List[Tuple[str, int]] = []
     clean_final_items: List[Tuple[str, int]] = []
     messy_final_items: List[Tuple[str, int]] = []
+
+    clean_model_items_with_misses: List[Tuple[str, float]] = []
+    messy_model_items_with_misses: List[Tuple[str, float]] = []
+    clean_final_items_with_misses: List[Tuple[str, float]] = []
+    messy_final_items_with_misses: List[Tuple[str, float]] = []
+
     clean_scores_by_base: Dict[str, int] = {}
     messy_scores_by_base: Dict[str, int] = {}
 
@@ -315,6 +335,7 @@ def evaluate_model_benchmark(
     safety_limit_hits = sum(
         1 for r in stats.results.values() if getattr(r, "safety_limit_hit", False) is True
     )
+    failure_reason_counts = dict(stats.failure_reason_counts)
 
     def add_failure(
         jid: str,
@@ -323,11 +344,14 @@ def evaluate_model_benchmark(
         score: Optional[int],
         reason: str,
         note: str,
+        failure_reason: Optional[str] = None,
     ) -> None:
         if jid in failures_by_id:
             existing = failures_by_id[jid]
             if note not in existing.failure_note:
                 existing.failure_note = f"{existing.failure_note}; {note}"
+            if failure_reason and not existing.failure_reason:
+                existing.failure_reason = failure_reason
         else:
             failures_by_id[jid] = BenchmarkFailure(
                 job_id=jid,
@@ -336,6 +360,7 @@ def evaluate_model_benchmark(
                 score=score,
                 reason=reason,
                 failure_note=note,
+                failure_reason=failure_reason,
             )
 
     for job in jobs:
@@ -345,6 +370,7 @@ def evaluate_model_benchmark(
         res = stats.results.get(job.id)
 
         if kind == "buried":
+            f_reason = stats.failed_reasons.get(job.id, "schema violation or invalid JSON")
             m_val = _get_model_score(res) if res is not None else None
             buried_diagnostics.append(
                 BuriedDiagnostic(
@@ -352,7 +378,7 @@ def evaluate_model_benchmark(
                     title=job.title,
                     expected_label=exp.label,
                     score=m_val,
-                    reason=res.reason if res is not None else "Call failed / invalid JSON",
+                    reason=res.reason if res is not None else f"Call failed ({f_reason})",
                 )
             )
             if res is None:
@@ -361,19 +387,30 @@ def evaluate_model_benchmark(
                     job.title,
                     exp.label,
                     None,
-                    "Call failed / invalid JSON",
-                    "Failed LLM call",
+                    f"Call failed ({f_reason})",
+                    f"Failed LLM call: {f_reason}",
+                    failure_reason=f_reason,
                 )
             continue
 
         if res is None:
+            f_reason = stats.failed_reasons.get(job.id, "schema violation or invalid JSON")
+            if job.id not in stats.failed_reasons and f_reason not in failure_reason_counts and stats.failed_count > 0:
+                failure_reason_counts[f_reason] = failure_reason_counts.get(f_reason, 0) + 1
+            if kind == "clean":
+                clean_model_items_with_misses.append((job.id, FAILED_JOB_SENTINEL_SCORE))
+                clean_final_items_with_misses.append((job.id, FAILED_JOB_SENTINEL_SCORE))
+            elif kind == "messy":
+                messy_model_items_with_misses.append((job.id, FAILED_JOB_SENTINEL_SCORE))
+                messy_final_items_with_misses.append((job.id, FAILED_JOB_SENTINEL_SCORE))
             add_failure(
                 job.id,
                 job.title,
                 exp.label,
                 None,
-                "Call failed / invalid JSON",
-                "Failed LLM call",
+                f"Call failed ({f_reason})",
+                f"Failed LLM call: {f_reason}",
+                failure_reason=f_reason,
             )
             continue
 
@@ -383,10 +420,14 @@ def evaluate_model_benchmark(
         if kind == "clean":
             clean_model_items.append((job.id, m_score))
             clean_final_items.append((job.id, f_score))
+            clean_model_items_with_misses.append((job.id, float(m_score)))
+            clean_final_items_with_misses.append((job.id, float(f_score)))
             clean_scores_by_base[base_id] = m_score
         elif kind == "messy":
             messy_model_items.append((job.id, m_score))
             messy_final_items.append((job.id, f_score))
+            messy_model_items_with_misses.append((job.id, float(m_score)))
+            messy_final_items_with_misses.append((job.id, float(f_score)))
             messy_scores_by_base[base_id] = m_score
 
         matched_lower = {s.strip().lower() for s in res.matched_skills}
@@ -481,6 +522,11 @@ def evaluate_model_benchmark(
     clean_pipe_bd = compute_pairwise_breakdown(clean_final_items, expected_map)
     messy_pipe_bd = compute_pairwise_breakdown(messy_final_items, expected_map)
 
+    clean_model_bd_misses = compute_pairwise_breakdown(clean_model_items_with_misses, expected_map)
+    messy_model_bd_misses = compute_pairwise_breakdown(messy_model_items_with_misses, expected_map)
+    clean_pipe_bd_misses = compute_pairwise_breakdown(clean_final_items_with_misses, expected_map)
+    messy_pipe_bd_misses = compute_pairwise_breakdown(messy_final_items_with_misses, expected_map)
+
     clean_acc = clean_model_bd.overall.accuracy
     messy_acc = messy_model_bd.overall.accuracy
     avg_clean = _avg_scores_by_label(clean_model_items, expected_map)
@@ -494,10 +540,18 @@ def evaluate_model_benchmark(
         clean_acc,
         messy_acc,
     )
+    clean_acc_misses = clean_model_bd_misses.overall.accuracy
+    messy_acc_misses = messy_model_bd_misses.overall.accuracy
+    drop_with_misses: Optional[float] = (
+        (clean_acc_misses - messy_acc_misses)
+        if clean_acc_misses is not None and messy_acc_misses is not None
+        else None
+    )
 
     checks: List[ThresholdCheck] = []
-    # 1. Clean model_score good-vs-bad accuracy (primary decision threshold, default 0.90)
-    gb_stats = clean_model_bd.good_vs_bad
+    # 1. Clean model_score good-vs-bad accuracy (stricter of excluding-failed vs failed-as-misses)
+    gb_excl = clean_model_bd.good_vs_bad
+    gb_incl = clean_model_bd_misses.good_vs_bad
     if variants_mode == "messy":
         checks.append(
             ThresholdCheck(
@@ -507,7 +561,7 @@ def evaluate_model_benchmark(
                 status="N/A",
             )
         )
-    elif gb_stats.accuracy is None:
+    elif gb_excl.accuracy is None and gb_incl.accuracy is None:
         checks.append(
             ThresholdCheck(
                 name="Clean good-vs-bad Accuracy (model_score)",
@@ -517,17 +571,26 @@ def evaluate_model_benchmark(
             )
         )
     else:
+        avail_gb = [x for x in (gb_excl.accuracy, gb_incl.accuracy) if x is not None]
+        eff_gb = min(avail_gb)
+        if gb_excl.accuracy == gb_incl.accuracy and gb_excl.pairs == gb_incl.pairs and gb_excl.accuracy is not None:
+            gb_actual = f"{gb_excl.accuracy:.3f} ({gb_excl.pairs} pairs)"
+        else:
+            e_str = f"{gb_excl.accuracy:.3f} ({gb_excl.pairs})" if gb_excl.accuracy is not None else f"N/A ({gb_excl.pairs})"
+            i_str = f"{gb_incl.accuracy:.3f} ({gb_incl.pairs})" if gb_incl.accuracy is not None else f"N/A ({gb_incl.pairs})"
+            gb_actual = f"{eff_gb:.3f} [excl: {e_str}; misses: {i_str}]"
         checks.append(
             ThresholdCheck(
                 name="Clean good-vs-bad Accuracy (model_score)",
-                actual_display=f"{gb_stats.accuracy:.3f} ({gb_stats.pairs} pairs)",
+                actual_display=gb_actual,
                 limit_display=f">= {bench_cfg.min_good_vs_bad_accuracy:.2f}",
-                status="PASS" if gb_stats.accuracy >= bench_cfg.min_good_vs_bad_accuracy else "FAIL",
+                status="PASS" if eff_gb >= bench_cfg.min_good_vs_bad_accuracy else "FAIL",
             )
         )
 
-    # 2. Clean model_score good-vs-maybe accuracy (informational unless require_good_vs_maybe=True)
-    gm_stats = clean_model_bd.good_vs_maybe
+    # 2. Clean model_score good-vs-maybe accuracy (stricter of excluding-failed vs failed-as-misses)
+    gm_excl = clean_model_bd.good_vs_maybe
+    gm_incl = clean_model_bd_misses.good_vs_maybe
     gm_limit = (
         f">= {bench_cfg.min_good_vs_maybe_accuracy:.2f}"
         if bench_cfg.require_good_vs_maybe
@@ -542,7 +605,7 @@ def evaluate_model_benchmark(
                 status="N/A" if bench_cfg.require_good_vs_maybe else "INFO",
             )
         )
-    elif gm_stats.accuracy is None:
+    elif gm_excl.accuracy is None and gm_incl.accuracy is None:
         checks.append(
             ThresholdCheck(
                 name="Clean good-vs-maybe Accuracy (model_score)",
@@ -552,22 +615,30 @@ def evaluate_model_benchmark(
             )
         )
     else:
+        avail_gm = [x for x in (gm_excl.accuracy, gm_incl.accuracy) if x is not None]
+        eff_gm = min(avail_gm)
+        if gm_excl.accuracy == gm_incl.accuracy and gm_excl.pairs == gm_incl.pairs and gm_excl.accuracy is not None:
+            gm_actual = f"{gm_excl.accuracy:.3f} ({gm_excl.pairs} pairs)"
+        else:
+            e_str = f"{gm_excl.accuracy:.3f} ({gm_excl.pairs})" if gm_excl.accuracy is not None else f"N/A ({gm_excl.pairs})"
+            i_str = f"{gm_incl.accuracy:.3f} ({gm_incl.pairs})" if gm_incl.accuracy is not None else f"N/A ({gm_incl.pairs})"
+            gm_actual = f"{eff_gm:.3f} [excl: {e_str}; misses: {i_str}]"
         gm_status = (
-            ("PASS" if gm_stats.accuracy >= bench_cfg.min_good_vs_maybe_accuracy else "FAIL")
+            ("PASS" if eff_gm >= bench_cfg.min_good_vs_maybe_accuracy else "FAIL")
             if bench_cfg.require_good_vs_maybe
             else "INFO"
         )
         checks.append(
             ThresholdCheck(
                 name="Clean good-vs-maybe Accuracy (model_score)",
-                actual_display=f"{gm_stats.accuracy:.3f} ({gm_stats.pairs} pairs)",
+                actual_display=gm_actual,
                 limit_display=gm_limit,
                 status=gm_status,
             )
         )
 
-    # 3. Robustness accuracy drop
-    if robustness.accuracy_drop is None:
+    # 3. Robustness accuracy drop (stricter = larger drop between excluding-failed and failed-as-misses)
+    if robustness.accuracy_drop is None and drop_with_misses is None:
         checks.append(
             ThresholdCheck(
                 name="Robustness Accuracy Drop (model_score)",
@@ -577,12 +648,18 @@ def evaluate_model_benchmark(
             )
         )
     else:
+        avail_drops = [x for x in (robustness.accuracy_drop, drop_with_misses) if x is not None]
+        eff_drop = max(avail_drops)
+        if robustness.accuracy_drop is not None and drop_with_misses is not None and abs(robustness.accuracy_drop - drop_with_misses) > 1e-12:
+            drop_actual = f"{eff_drop:+.3f} [excl: {robustness.accuracy_drop:+.3f}; misses: {drop_with_misses:+.3f}]"
+        else:
+            drop_actual = f"{eff_drop:+.3f}"
         checks.append(
             ThresholdCheck(
                 name="Robustness Accuracy Drop (model_score)",
-                actual_display=f"{robustness.accuracy_drop:+.3f}",
+                actual_display=drop_actual,
                 limit_display=f"<= {bench_cfg.max_robustness_drop:.2f}",
-                status="PASS" if robustness.accuracy_drop <= bench_cfg.max_robustness_drop else "FAIL",
+                status="PASS" if eff_drop <= bench_cfg.max_robustness_drop else "FAIL",
             )
         )
 
@@ -643,6 +720,11 @@ def evaluate_model_benchmark(
         messy_model_breakdown=messy_model_bd,
         clean_pipeline_breakdown=clean_pipe_bd,
         messy_pipeline_breakdown=messy_pipe_bd,
+        clean_model_breakdown_with_misses=clean_model_bd_misses,
+        messy_model_breakdown_with_misses=messy_model_bd_misses,
+        clean_pipeline_breakdown_with_misses=clean_pipe_bd_misses,
+        messy_pipeline_breakdown_with_misses=messy_pipe_bd_misses,
+        robustness_accuracy_drop_with_misses=drop_with_misses,
         avg_by_label_clean_pipeline=avg_clean_pipe,
         avg_by_label_messy_pipeline=avg_messy_pipe,
         verified_deal_breakers=verified_db_count,
@@ -652,6 +734,7 @@ def evaluate_model_benchmark(
         buried_diagnostics=buried_diagnostics,
         injection_successes=injection_successes,
         negation_leaks=negation_leaks,
+        failure_reason_counts=failure_reason_counts,
         threshold_checks=checks,
         overall_passed=overall_passed,
         failures=list(failures_by_id.values()),

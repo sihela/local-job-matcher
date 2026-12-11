@@ -124,12 +124,15 @@ def build_scoring_schema(
     *,
     max_list_items: int = 12,
     max_text_chars: int = 400,
+    omit_explanations: bool = False,
 ) -> Dict[str, Any]:
     """
     Build the scoring JSON schema with enum ratings and generous safety limits
     on otherwise unbounded list and free-text fields.
 
     When evidence_first is True, 'evidence' appears before the rating enums.
+    When omit_explanations is True (used only by `--explanations-test`), 'evidence'
+    and 'reason' are removed from the schema.
     """
     ratings_props = [
         (
@@ -214,6 +217,9 @@ def build_scoring_schema(
     else:
         ordered_items = ratings_props + [evidence_prop] + tail_props
 
+    if omit_explanations:
+        ordered_items = [(k, v) for k, v in ordered_items if k not in ("evidence", "reason")]
+
     properties = OrderedDict(ordered_items)
     required = list(properties.keys())
 
@@ -222,6 +228,54 @@ def build_scoring_schema(
         "properties": dict(properties),
         "required": required,
     }
+
+
+def get_scoring_schema_field_order(schema: Dict[str, Any]) -> List[str]:
+    """Return the exact ordered list of scoring schema field names as sent."""
+    props = schema.get("properties")
+    if isinstance(props, dict):
+        return list(props.keys())
+    return []
+
+
+def schema_allows_explanations_test(field_order: List[str]) -> Tuple[bool, str]:
+    """
+    Check whether all ratings ('skills_match', 'seniority_match', 'location_ok') and
+    deal-breaker fields ('deal_breaker_found', 'deal_breaker_quote') appear BEFORE
+    'evidence' and 'reason' in `field_order`.
+    """
+    decision_fields = (
+        "skills_match",
+        "seniority_match",
+        "location_ok",
+        "deal_breaker_found",
+        "deal_breaker_quote",
+    )
+    explanation_fields = ("evidence", "reason")
+
+    missing = [f for f in (*decision_fields, *explanation_fields) if f not in field_order]
+    if missing:
+        return False, f"Schema is missing expected field(s): {', '.join(missing)}."
+
+    pos = {name: idx for idx, name in enumerate(field_order)}
+    later_decisions = [f for f in decision_fields if any(pos[f] > pos[e] for e in explanation_fields)]
+    if later_decisions:
+        preceding_expl = [
+            f"{e} (pos {pos[e]})"
+            for e in explanation_fields
+            if any(pos[e] < pos[d] for d in decision_fields)
+        ]
+        following_dec = [f"{d} (pos {pos[d]})" for d in later_decisions]
+        return (
+            False,
+            "Explanation field(s) "
+            + ", ".join(preceding_expl)
+            + " appear before "
+            + ", ".join(following_dec)
+            + "; removing explanations would alter upstream autoregressive conditioning.",
+        )
+
+    return True, "All ratings and deal-breaker fields precede `evidence` and `reason`."
 
 
 def _order_example_output(output: Dict[str, Any], evidence_first: bool) -> Dict[str, Any]:

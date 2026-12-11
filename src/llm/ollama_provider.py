@@ -12,6 +12,7 @@ from src.db import Database
 from src.llm.base import (
     BaseLLMProvider,
     LLMCallMetrics,
+    LLMResponseError,
     LLMTimeoutError,
     strip_think_blocks,
 )
@@ -44,9 +45,10 @@ class OllamaProvider(BaseLLMProvider):
         self.thinking = bool(self.step_config.thinking)
         self.keep_alive = self.step_config.keep_alive
         self.transport = transport
-        self.lifecycle = lifecycle or ModelLifecycleManager(transport=transport)
+        self.lifecycle = lifecycle or ModelLifecycleManager(transport=transport, clock=clock)
         self.clock = clock
         self._supports_think = True
+        self._last_attempt_elapsed = 0.0
 
     @property
     def model_name(self) -> str:
@@ -79,6 +81,7 @@ class OllamaProvider(BaseLLMProvider):
         Returns (parsed_json_or_none, think_rejected).
         Raises LLMTimeoutError on idle or total timeout.
         """
+        self.last_call_truncated = False
         req_payload = dict(payload)
         if include_think and self._supports_think:
             req_payload["think"] = bool(self.thinking)
@@ -100,6 +103,7 @@ class OllamaProvider(BaseLLMProvider):
         tokens_generated = 0
         response_parts = []
         final_data: Dict[str, Any] = {}
+        stream_finished = False
 
         try:
             with httpx.Client(**client_kwargs) as client:
@@ -152,15 +156,30 @@ class OllamaProvider(BaseLLMProvider):
                             final_data = chunk
                             last_token_time = self.clock()
         except httpx.TimeoutException as exc:
+            self._last_attempt_elapsed += max(0.0, self.clock() - call_start)
             raise LLMTimeoutError(
                 "Ollama request timed out waiting for tokens",
                 timeout_seconds=self.timeout_seconds,
                 kind="idle",
             ) from exc
+        except LLMTimeoutError:
+            raise
+        except Exception:
+            self._last_attempt_elapsed += max(0.0, self.clock() - call_start)
+            raise
 
-        elapsed = max(1e-6, self.clock() - call_start)
+        raw_elapsed = max(0.0, self.clock() - call_start)
+        self._last_attempt_elapsed += raw_elapsed
+        stream_finished = True
+        elapsed = max(1e-6, raw_elapsed)
         prompt_eval_count = int(final_data.get("prompt_eval_count", 0) or 0)
         eval_count = int(final_data.get("eval_count", tokens_generated) or tokens_generated)
+        done_reason = str(final_data.get("done_reason") or "").strip().lower()
+        is_truncated = (done_reason == "length") or (
+            self.num_predict > 0 and eval_count >= self.num_predict
+        )
+        self.last_call_truncated = is_truncated
+
         prompt_eval_dur_ns = float(final_data.get("prompt_eval_duration", 0) or 0)
         eval_dur_ns = float(final_data.get("eval_duration", 0) or 0)
         load_dur_ns = float(final_data.get("load_duration", 0) or 0)
@@ -207,7 +226,15 @@ class OllamaProvider(BaseLLMProvider):
 
         raw_response = "".join(response_parts)
         cleaned = strip_think_blocks(raw_response)
-        return json.loads(cleaned), False
+        try:
+            return json.loads(cleaned), False
+        except json.JSONDecodeError as exc:
+            if is_truncated:
+                raise LLMResponseError(
+                    f"Ollama output truncated at num_predict ({eval_count}/{self.num_predict})",
+                    reason="truncated at num_predict",
+                ) from exc
+            raise
 
     def _call_ollama_generate(
         self,
@@ -216,6 +243,7 @@ class OllamaProvider(BaseLLMProvider):
         schema: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Send streaming generation request to Ollama /api/generate endpoint."""
+        self._last_attempt_elapsed = 0.0
         self.lifecycle.before_model_use(self.host, self.model_name)
 
         url = f"{self.host}/api/generate"
@@ -245,6 +273,11 @@ class OllamaProvider(BaseLLMProvider):
             parsed, _ = self._stream_generate_once(url, payload, include_think=False)
 
         if not isinstance(parsed, dict):
+            if self.last_call_truncated:
+                raise LLMResponseError(
+                    "Ollama output truncated at num_predict before returning dict JSON",
+                    reason="truncated at num_predict",
+                )
             raise ValueError(f"Expected dict JSON response from Ollama, got {type(parsed)}")
         return parsed
 
@@ -256,15 +289,24 @@ class OllamaProvider(BaseLLMProvider):
     ) -> Dict[str, Any]:
         """Execute request and retry once on JSON parsing/validation error (never on timeout)."""
         last_err: Optional[Exception] = None
+        self.last_retry_seconds = 0.0
+        self.last_swap_unload_seconds = 0.0
+        self.lifecycle.consume_unload_seconds()
+
         for attempt in (1, 2):
             try:
                 result = self._call_ollama_generate(prompt, system, schema)
+                self.last_swap_unload_seconds += self.lifecycle.consume_unload_seconds()
                 if isinstance(result, dict):
                     return result
                 raise ValueError(f"Expected dict response from Ollama, got {type(result)}")
             except LLMTimeoutError:
+                self.last_swap_unload_seconds += self.lifecycle.consume_unload_seconds()
                 raise
             except Exception as exc:
+                self.last_swap_unload_seconds += self.lifecycle.consume_unload_seconds()
+                if attempt == 1:
+                    self.last_retry_seconds += self._last_attempt_elapsed
                 last_err = exc
                 logger.warning(
                     "Ollama call attempt %d failed (%s). %s",

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import httpx
 
 logger = logging.getLogger("jobmatcher.llm.lifecycle")
@@ -152,10 +153,22 @@ class ModelLifecycleManager:
       this tool are unloaded.
     """
 
-    def __init__(self, transport: Optional[httpx.BaseTransport] = None):
+    def __init__(
+        self,
+        transport: Optional[httpx.BaseTransport] = None,
+        clock: Callable[[], float] = time.monotonic,
+    ):
         self.transport = transport
+        self.clock = clock
         self.loaded_models: List[Tuple[str, str]] = []
         self.active_model: Optional[Tuple[str, str]] = None
+        self._pending_unload_seconds: float = 0.0
+
+    def consume_unload_seconds(self) -> float:
+        """Return and reset accumulated wall time from explicit unload/preload requests."""
+        val = self._pending_unload_seconds
+        self._pending_unload_seconds = 0.0
+        return val
 
     def before_model_use(self, host: str, model: str) -> None:
         """If a different tool-loaded model is currently active, unload it first."""
@@ -191,6 +204,7 @@ class ModelLifecycleManager:
             client_kwargs["transport"] = self.transport
 
         ok = False
+        t0 = self.clock()
         try:
             with httpx.Client(**client_kwargs) as client:  # type: ignore[arg-type]
                 resp = client.post(url, json=payload)
@@ -200,6 +214,7 @@ class ModelLifecycleManager:
         except Exception as exc:
             logger.warning("Failed to unload Ollama model '%s': %s", model, exc)
         finally:
+            self._pending_unload_seconds += max(0.0, self.clock() - t0)
             if target in self.loaded_models:
                 self.loaded_models.remove(target)
             if self.active_model == target:

@@ -1,4 +1,4 @@
-"""Measurement-only benchmark diagnostics: --debug-quotes, --baseline, token & prefix analysis."""
+"""Measurement-only benchmark diagnostics: --debug-quotes, --baseline, token, prefix & timing analysis."""
 
 from __future__ import annotations
 
@@ -7,7 +7,9 @@ from difflib import SequenceMatcher
 import json
 import os
 import re
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+import time
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+import httpx
 
 from src.adapters.base import clean_html
 from src.benchmark.loader import ExpectedCase
@@ -20,44 +22,50 @@ from src.llm.base import (
     normalize_embedding_similarity,
 )
 from src.llm.compare import ModelRunStats, extract_prompt_section_order, shared_prefix_length
-from src.llm.skill_verifier import compute_profile_skill_coverage, normalize_whitespace
+from src.llm.prompts.scoring_v2 import (
+    FEW_SHOT_EXAMPLES,
+    SYSTEM_INSTRUCTION,
+    build_scoring_schema,
+)
+from src.llm.skill_verifier import (
+    UNICODE_CHAR_MAP,
+    compute_profile_skill_coverage,
+    normalize_quote_for_verification,
+    normalize_unicode_ascii,
+    normalize_whitespace,
+)
 from src.models import CVProfile, Job
 
 CHARS_PER_TOKEN_ESTIMATE = 4.0
 
-_UNICODE_CHAR_MAP = str.maketrans(
-    {
-        "\u2018": "'",
-        "\u2019": "'",
-        "\u201a": "'",
-        "\u201b": "'",
-        "\u02bc": "'",
-        "\u02bb": "'",
-        "\u2032": "'",
-        "\u00b4": "'",
-        "\u201c": '"',
-        "\u201d": '"',
-        "\u201e": '"',
-        "\u201f": '"',
-        "\u00ab": '"',
-        "\u00bb": '"',
-        "\u2033": '"',
-        "\u2010": "-",
-        "\u2011": "-",
-        "\u2012": "-",
-        "\u2013": "-",
-        "\u2014": "-",
-        "\u2015": "-",
-        "\u2212": "-",
-        "\ufe58": "-",
-        "\ufe63": "-",
-        "\uff0d": "-",
-        "\u00a0": " ",
-        "\u200b": " ",
-        "\u200c": " ",
-        "\u200d": " ",
-        "\ufeff": " ",
-    }
+# Backwards-compatible alias referencing the shared map in skill_verifier
+_UNICODE_CHAR_MAP = UNICODE_CHAR_MAP
+
+_WORD_TOKEN_RE = re.compile(r"[a-z0-9]+(?:['/-][a-z0-9]+)*")
+
+
+# Request options that can differ between calls and affect Ollama KV/prefix caching
+PREFIX_CACHE_OPTION_DIFFERENCES: Tuple[Tuple[str, str], ...] = (
+    (
+        "keep_alive",
+        "Scoring sends `keep_alive` (e.g. `'10m'`), whereas unload requests send `keep_alive: 0` (and short/0 keep-alive evicts the model and KV cache between calls, causing cold reloads and full prompt re-evaluation).",
+    ),
+    (
+        "num_ctx",
+        "Sent inside `options.num_ctx` (4096 for `score`, omitted on unload); changing `num_ctx` between calls reallocates the KV cache for the new window size and discards cached prompt prefixes.",
+    ),
+    (
+        "options",
+        "Scoring sends `options` (`temperature`, `num_ctx`, `num_predict`) plus `think` (stripped on 400/422 retry), whereas `check-speed` uses `num_predict=64` and unload omits `options`; runner/option or `think` differences can prevent runner/prefix reuse.",
+    ),
+    (
+        "format",
+        "Production scoring sends a JSON schema dict in `format` (and `--explanations-test` sends a smaller schema when allowed), whereas `check-speed` and unload omit `format`; toggling or changing `format` can force grammar/template resets or bypass prefix caching in some Ollama runners.",
+    ),
+    (
+        "endpoint",
+        "Production scoring and `check-speed` call `/api/generate` (prompt+system template), unload calls `/api/generate` without `prompt`, and third-party backends (OpenRouter) use chat completions; switching endpoints/payload modes does not share KV state.",
+    ),
 )
 
 
@@ -68,7 +76,7 @@ def normalize_loose(text: str) -> str:
     """
     if not text:
         return ""
-    mapped = text.translate(_UNICODE_CHAR_MAP).lower()
+    mapped = normalize_unicode_ascii(text).lower()
     no_punct = re.sub(r"[^\w\s]|_", " ", mapped)
     return normalize_whitespace(no_punct)
 
@@ -82,6 +90,26 @@ def loose_quote_matches_text(quote: str, text: str) -> bool:
         return False
     norm_t = normalize_loose(text)
     return norm_q in norm_t
+
+
+def _extract_word_tokens(text: str) -> List[str]:
+    """Tokenize text into normalized word tokens (preserving internal '/', '-', apostrophes)."""
+    if not text:
+        return []
+    ascii_lower = normalize_unicode_ascii(text).lower()
+    return _WORD_TOKEN_RE.findall(ascii_lower)
+
+
+def longest_contiguous_word_match(words_a: List[str], words_b: List[str]) -> Tuple[int, int, int]:
+    """
+    Find the longest contiguous matching sequence of word tokens between `words_a` and `words_b`.
+    Returns `(start_a, start_b, length)`.
+    """
+    if not words_a or not words_b:
+        return 0, 0, 0
+    sm = SequenceMatcher(None, words_a, words_b, autojunk=False)
+    m = sm.find_longest_match(0, len(words_a), 0, len(words_b))
+    return m.a, m.b, m.size
 
 
 def find_closest_text_span(quote: str, text: str) -> Tuple[str, float]:
@@ -197,6 +225,150 @@ def best_profile_deal_breaker_match(
     return best_entry, round(max(0.0, best_score), 4)
 
 
+def _job_context_text(job: Job, max_job_chars: int = MAX_JOB_CHARS) -> str:
+    clean_desc = clean_html(job.description)
+    if len(clean_desc) > max_job_chars:
+        clean_desc = clean_desc[:max_job_chars]
+    return f"{job.title}\n{clean_desc}" if clean_desc else job.title
+
+
+def classify_quote_source(
+    quote: str,
+    target_job_id: str,
+    jobs: List[Job],
+    profile: CVProfile,
+    max_job_chars: int = MAX_JOB_CHARS,
+) -> Tuple[str, str, float, int]:
+    """
+    Attribute an unverified deal-breaker quote to its closest matching source
+    by longest contiguous word-sequence match:
+      - `another benchmark job` (returns `job_id`)
+      - `few-shot example` (returns example label)
+      - `profile entry` (returns matched profile field/entry)
+      - `nothing` (when no meaningful contiguous match exists)
+
+    Returns `(source_kind, source_detail, match_ratio, shared_word_count)`.
+    """
+    q_words = _extract_word_tokens(quote)
+    if not q_words:
+        return "nothing", "", 0.0, 0
+
+    candidates: List[Tuple[str, str, str]] = []
+
+    for ex in FEW_SHOT_EXAMPLES:
+        ex_text = " ".join(
+            [
+                str(ex.get("profile_summary") or ""),
+                str(ex.get("job_summary") or ""),
+                json.dumps(ex.get("output") or {}, ensure_ascii=False),
+            ]
+        )
+        candidates.append(("few-shot example", str(ex.get("label") or "few-shot example"), ex_text))
+
+    for db_entry in profile.deal_breakers:
+        if db_entry and db_entry.strip():
+            candidates.append(("profile entry", f"deal_breakers: {db_entry.strip()}", db_entry))
+    for loc_entry in profile.locations:
+        if loc_entry and loc_entry.strip():
+            candidates.append(("profile entry", f"locations: {loc_entry.strip()}", loc_entry))
+    for title_entry in profile.target_titles:
+        if title_entry and title_entry.strip():
+            candidates.append(("profile entry", f"target_titles: {title_entry.strip()}", title_entry))
+    if profile.summary and profile.summary.strip():
+        candidates.append(("profile entry", "summary", profile.summary))
+
+    for j in jobs:
+        if j.id == target_job_id:
+            continue
+        candidates.append(("another benchmark job", j.id, _job_context_text(j, max_job_chars=max_job_chars)))
+
+    best_kind = "nothing"
+    best_detail = ""
+    best_len = 0
+    best_ratio = 0.0
+    best_char_sim = 0.0
+    q_norm = normalize_loose(quote)
+
+    for src_kind, src_detail, src_text in candidates:
+        s_words = _extract_word_tokens(src_text)
+        _, _, match_len = longest_contiguous_word_match(q_words, s_words)
+        if match_len <= 0:
+            continue
+        ratio = match_len / len(q_words)
+        char_sim = SequenceMatcher(None, q_norm, normalize_loose(src_text)).ratio() if match_len == len(q_words) else ratio
+        key = (match_len, ratio, char_sim)
+        best_key = (best_len, best_ratio, best_char_sim)
+        if key > best_key:
+            best_len = match_len
+            best_ratio = ratio
+            best_char_sim = char_sim
+            best_kind = src_kind
+            best_detail = src_detail
+
+    # Require a meaningful contiguous sequence so single common words like "in"/"work" report "nothing".
+    if len(q_words) == 1:
+        is_meaningful = best_len == 1 and len(q_words[0]) >= 3 and q_words[0] not in _STOPWORDS
+    else:
+        is_meaningful = (best_len >= 3) or (best_len >= 2 and best_ratio >= 0.40)
+
+    if not is_meaningful:
+        return "nothing", "", 0.0, 0
+
+    return best_kind, best_detail, round(best_ratio, 4), best_len
+
+
+@dataclass
+class FewShotJobOverlap:
+    """Record of a few-shot prompt example sharing >= N consecutive words with a benchmark job."""
+
+    example_label: str
+    job_id: str
+    shared_word_count: int
+    shared_phrase: str
+
+
+def find_few_shot_job_overlaps(
+    jobs: List[Job],
+    *,
+    min_consecutive_words: int = 6,
+    max_job_chars: int = MAX_JOB_CHARS,
+) -> List[FewShotJobOverlap]:
+    """
+    Find every few-shot example in `FEW_SHOT_EXAMPLES` whose text shares at least
+    `min_consecutive_words` consecutive words with any benchmark job.
+    """
+    overlaps: List[FewShotJobOverlap] = []
+    for ex in FEW_SHOT_EXAMPLES:
+        ex_label = str(ex.get("label") or "few-shot example")
+        ex_text = " ".join(
+            [
+                str(ex.get("profile_summary") or ""),
+                str(ex.get("job_summary") or ""),
+                str((ex.get("output") or {}).get("evidence") or ""),
+                str((ex.get("output") or {}).get("reason") or ""),
+                str((ex.get("output") or {}).get("deal_breaker_quote") or ""),
+            ]
+        )
+        ex_words = _extract_word_tokens(ex_text)
+        if len(ex_words) < min_consecutive_words:
+            continue
+
+        for job in jobs:
+            job_words = _extract_word_tokens(_job_context_text(job, max_job_chars=max_job_chars))
+            start_a, _, match_len = longest_contiguous_word_match(ex_words, job_words)
+            if match_len >= min_consecutive_words:
+                phrase = " ".join(ex_words[start_a : start_a + match_len])
+                overlaps.append(
+                    FewShotJobOverlap(
+                        example_label=ex_label,
+                        job_id=job.id,
+                        shared_word_count=match_len,
+                        shared_phrase=phrase,
+                    )
+                )
+    return overlaps
+
+
 @dataclass
 class QuoteDebugEntry:
     """Diagnostic breakdown for one unverified deal_breaker_found flag."""
@@ -211,6 +383,10 @@ class QuoteDebugEntry:
     verdict: str  # "verification too strict" or "model paraphrased"
     matched_deal_breaker: Optional[str]
     deal_breaker_similarity: float
+    quote_source_kind: str = "nothing"
+    quote_source_detail: str = ""
+    quote_source_ratio: float = 0.0
+    quote_source_words: int = 0
 
 
 def collect_quote_diagnostics(
@@ -238,16 +414,20 @@ def collect_quote_diagnostics(
             else:
                 raw_quote = str(getattr(res, "deal_breaker_quote", "") or "").strip()
 
-        norm_quote = normalize_whitespace(raw_quote).lower()
-        clean_desc = clean_html(job.description)
-        if len(clean_desc) > max_job_chars:
-            clean_desc = clean_desc[:max_job_chars]
-        full_job_context = f"{job.title}\n{clean_desc}" if clean_desc else job.title
+        norm_quote = normalize_quote_for_verification(raw_quote)
+        full_job_context = _job_context_text(job, max_job_chars=max_job_chars)
 
         closest_span, span_sim = find_closest_text_span(raw_quote, full_job_context)
         loose_match = loose_quote_matches_text(raw_quote, full_job_context)
         verdict = "verification too strict" if loose_match else "model paraphrased"
         matched_db, db_sim = best_profile_deal_breaker_match(raw_quote, profile.deal_breakers)
+        src_kind, src_detail, src_ratio, src_words = classify_quote_source(
+            raw_quote,
+            job.id,
+            jobs,
+            profile,
+            max_job_chars=max_job_chars,
+        )
 
         entries.append(
             QuoteDebugEntry(
@@ -261,6 +441,10 @@ def collect_quote_diagnostics(
                 verdict=verdict,
                 matched_deal_breaker=matched_db,
                 deal_breaker_similarity=db_sim,
+                quote_source_kind=src_kind,
+                quote_source_detail=src_detail,
+                quote_source_ratio=src_ratio,
+                quote_source_words=src_words,
             )
         )
     return entries
@@ -289,10 +473,7 @@ def compute_baseline_score(
     then apply `zero_coverage_cap`.
     """
     cfg = scoring_config or ScoringConfig()
-    job_text = clean_html(job.description)
-    if len(job_text) > max_job_chars:
-        job_text = job_text[:max_job_chars]
-    full_job_context = f"{job.title}\n{job_text}" if job_text else job.title
+    full_job_context = _job_context_text(job, max_job_chars=max_job_chars)
 
     has_profile_skills = any(s.strip() for s in profile.skills)
     coverage, matched_count = compute_profile_skill_coverage(profile.skills, full_job_context)
@@ -511,20 +692,347 @@ def analyze_prompt_prefixes(prompts: List[str]) -> PromptPrefixDiagnostics:
     )
 
 
+@dataclass
+class PrefixCacheCallResult:
+    """Metrics returned by one Ollama /api/generate call in `check-prefix-cache`."""
+
+    label: str
+    prompt_chars: int
+    prompt_eval_count: int
+    prompt_eval_duration_s: float
+    eval_count: int
+    eval_duration_s: float
+    load_duration_s: float
+    wall_seconds: float
+
+
+@dataclass
+class PrefixCacheCheckReport:
+    """Result of the 3-call `jobmatcher check-prefix-cache` probe."""
+
+    model: str
+    host: str
+    keep_alive: str | int
+    num_ctx: int
+    use_format: bool
+    calls: List[PrefixCacheCallResult]
+    reused_exact_repeat: bool
+    reused_shared_prefix: bool
+    prefix_reused: bool
+    verdict: str
+    option_differences: List[Tuple[str, str]] = field(
+        default_factory=lambda: list(PREFIX_CACHE_OPTION_DIFFERENCES)
+    )
+
+
+def _send_ollama_probe(
+    *,
+    host: str,
+    model: str,
+    prompt: str,
+    system: str,
+    keep_alive: str | int,
+    num_ctx: int,
+    num_predict: int,
+    temperature: float,
+    thinking: bool,
+    schema: Optional[Dict[str, Any]],
+    timeout_seconds: float,
+    transport: Optional[httpx.BaseTransport],
+    clock: Callable[[], float],
+) -> PrefixCacheCallResult:
+    url = f"{host.rstrip('/')}/api/generate"
+    base_payload: Dict[str, Any] = {
+        "model": model,
+        "prompt": prompt,
+        "system": system,
+        "stream": True,
+        "keep_alive": keep_alive,
+        "options": {
+            "temperature": temperature,
+            "num_ctx": num_ctx,
+            "num_predict": num_predict,
+        },
+        "think": bool(thinking),
+    }
+    if schema is not None:
+        base_payload["format"] = schema
+
+    timeout_cfg = httpx.Timeout(connect=10.0, read=timeout_seconds, write=30.0, pool=10.0)
+    client_kwargs: Dict[str, Any] = {"timeout": timeout_cfg}
+    if transport is not None:
+        client_kwargs["transport"] = transport
+
+    def _run_once(payload_dict: Dict[str, Any]) -> Tuple[Dict[str, Any], float, bool]:
+        t0 = clock()
+        final_data: Dict[str, Any] = {}
+        with httpx.Client(**client_kwargs) as client:
+            with client.stream("POST", url, json=payload_dict) as resp:
+                if resp.status_code in (400, 422) and "think" in payload_dict:
+                    return {}, max(0.0, clock() - t0), True
+                resp.raise_for_status()
+                for line in resp.iter_lines():
+                    if not line or not line.strip():
+                        continue
+                    chunk = json.loads(line.strip())
+                    if chunk.get("error"):
+                        raise RuntimeError(f"Ollama API error: {chunk['error']}")
+                    if chunk.get("done"):
+                        final_data = chunk
+        return final_data, max(0.0, clock() - t0), False
+
+    final_data, wall_s, think_rejected = _run_once(dict(base_payload))
+    if think_rejected:
+        no_think = dict(base_payload)
+        no_think.pop("think", None)
+        final_data, wall_s, _ = _run_once(no_think)
+
+    p_cnt = int(final_data.get("prompt_eval_count", 0) or 0)
+    p_dur_s = float(final_data.get("prompt_eval_duration", 0) or 0) / 1e9
+    g_cnt = int(final_data.get("eval_count", 0) or 0)
+    g_dur_s = float(final_data.get("eval_duration", 0) or 0) / 1e9
+    l_dur_s = float(final_data.get("load_duration", 0) or 0) / 1e9
+
+    return PrefixCacheCallResult(
+        label="",
+        prompt_chars=len(prompt),
+        prompt_eval_count=p_cnt,
+        prompt_eval_duration_s=p_dur_s,
+        eval_count=g_cnt,
+        eval_duration_s=g_dur_s,
+        load_duration_s=l_dur_s,
+        wall_seconds=wall_s,
+    )
+
+
+def _is_prefix_reused(baseline: PrefixCacheCallResult, probe: PrefixCacheCallResult) -> bool:
+    """Detect prefix cache reuse from reduced prompt_eval_count or substantially faster prompt_eval_duration."""
+    if baseline.prompt_eval_count > 0 and probe.prompt_eval_count <= baseline.prompt_eval_count * 0.85:
+        return True
+    if baseline.prompt_eval_duration_s >= 0.05 and probe.prompt_eval_duration_s <= baseline.prompt_eval_duration_s * 0.50:
+        return True
+    return False
+
+
+def run_prefix_cache_check(
+    model: str,
+    *,
+    host: str = "http://localhost:11434",
+    keep_alive: str | int = "10m",
+    num_ctx: int = 4096,
+    num_predict: int = 512,
+    temperature: float = 0.0,
+    thinking: bool = False,
+    use_format: bool = True,
+    evidence_first: bool = False,
+    max_list_items: int = 12,
+    max_text_chars: int = 400,
+    timeout_seconds: float = 120.0,
+    transport: Optional[httpx.BaseTransport] = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> PrefixCacheCheckReport:
+    """
+    Send 3 synthetic requests to Ollama `/api/generate` using scorer options:
+      1. A long synthetic prompt
+      2. The exact same prompt again
+      3. A prompt with the same long first part and a different ending
+    and report whether the server reused the prompt prefix.
+    """
+    shared_prefix = (
+        "INSTRUCTIONS:\n"
+        "Evaluate the synthetic candidate profile against the synthetic job description below.\n"
+        "Use low, medium, or high ratings and return strict JSON conforming to the schema.\n\n"
+        + (
+            "SYNTHETIC PROFILE & RUBRIC CONTEXT: Python, FastAPI, PostgreSQL, Docker, Linux, Git, "
+            "REST APIs, integration testing, schema migrations, distributed telemetry, 4 years backend experience, "
+            "Berlin Germany hybrid or remote within Europe.\n"
+            * 45
+        )
+        + "\n<job_description>\n"
+    )
+    prompt_a = shared_prefix + "Role A: Build Python FastAPI APIs with PostgreSQL in Berlin (hybrid).\n</job_description>"
+    prompt_b = shared_prefix + "Role B: Lead embedded C++ RTOS firmware architecture onsite in Austin TX.\n</job_description>"
+
+    schema = (
+        build_scoring_schema(
+            evidence_first=evidence_first,
+            max_list_items=max_list_items,
+            max_text_chars=max_text_chars,
+        )
+        if use_format
+        else None
+    )
+
+    specs = [
+        ("1. long synthetic prompt", prompt_a),
+        ("2. exact same prompt", prompt_a),
+        ("3. same prefix, different ending", prompt_b),
+    ]
+    calls: List[PrefixCacheCallResult] = []
+    for label, prompt_text in specs:
+        res = _send_ollama_probe(
+            host=host,
+            model=model,
+            prompt=prompt_text,
+            system=SYSTEM_INSTRUCTION,
+            keep_alive=keep_alive,
+            num_ctx=num_ctx,
+            num_predict=num_predict,
+            temperature=temperature,
+            thinking=thinking,
+            schema=schema,
+            timeout_seconds=timeout_seconds,
+            transport=transport,
+            clock=clock,
+        )
+        res.label = label
+        calls.append(res)
+
+    c1, c2, c3 = calls
+    reused_exact = _is_prefix_reused(c1, c2)
+    reused_diff_end = _is_prefix_reused(c1, c3)
+    prefix_reused = reused_exact or reused_diff_end
+
+    if reused_exact and reused_diff_end:
+        verdict = (
+            "YES — Ollama reused the prompt prefix on both the exact repeat "
+            "and the shared-prefix prompt with a different ending."
+        )
+    elif reused_exact and not reused_diff_end:
+        verdict = (
+            "PARTIAL — Ollama reused the exact repeated prompt, "
+            "but did NOT reuse the shared prefix when the ending changed."
+        )
+    elif reused_diff_end:
+        verdict = (
+            "PARTIAL — Ollama reused the shared prefix when the ending changed, "
+            "but did NOT show reuse on the exact repeat."
+        )
+    else:
+        verdict = (
+            "NO — Ollama did NOT reuse the prompt prefix "
+            "(calls 2 and 3 re-evaluated roughly the full prompt)."
+        )
+
+    return PrefixCacheCheckReport(
+        model=model,
+        host=host,
+        keep_alive=keep_alive,
+        num_ctx=num_ctx,
+        use_format=use_format,
+        calls=calls,
+        reused_exact_repeat=reused_exact,
+        reused_shared_prefix=reused_diff_end,
+        prefix_reused=prefix_reused,
+        verdict=verdict,
+    )
+
+
+@dataclass
+class ExplanationsTestResult:
+    """Measurement-only `--explanations-test` equivalence check result for one model."""
+
+    model: str
+    schema_field_order: List[str]
+    executed: bool
+    skip_reason: Optional[str] = None
+    total_jobs: int = 0
+    matched_jobs: int = 0
+    all_identical: bool = False
+    mismatched_job_ids: List[str] = field(default_factory=list)
+    normal_avg_gen_tokens: Optional[float] = None
+    no_expl_avg_gen_tokens: Optional[float] = None
+    normal_avg_seconds: Optional[float] = None
+    no_expl_avg_seconds: Optional[float] = None
+
+
+def compare_explanations_test_runs(
+    model: str,
+    schema_field_order: List[str],
+    jobs: List[Job],
+    normal_stats: ModelRunStats,
+    no_expl_stats: ModelRunStats,
+) -> ExplanationsTestResult:
+    """
+    Compare normal scoring outputs against `--explanations-test` (evidence & reason omitted)
+    across ratings, deal-breaker fields, `model_score`, and verified `matched_skills`.
+    """
+    mismatched: List[str] = []
+    matched = 0
+
+    for job in jobs:
+        r_norm = normal_stats.results.get(job.id)
+        r_no = no_expl_stats.results.get(job.id)
+        if r_norm is None and r_no is None:
+            matched += 1
+            continue
+        if r_norm is None or r_no is None:
+            mismatched.append(job.id)
+            continue
+
+        same_ratings = (
+            r_norm.sub_ratings.skills_match == r_no.sub_ratings.skills_match
+            and r_norm.sub_ratings.seniority_match == r_no.sub_ratings.seniority_match
+            and r_norm.sub_ratings.location_ok == r_no.sub_ratings.location_ok
+        )
+        same_db = (
+            bool(r_norm.deal_breaker_found) == bool(r_no.deal_breaker_found)
+            and bool(r_norm.deal_breaker_verified) == bool(r_no.deal_breaker_verified)
+            and normalize_quote_for_verification(r_norm.deal_breaker_quote)
+            == normalize_quote_for_verification(r_no.deal_breaker_quote)
+        )
+        same_score = (
+            (r_norm.model_score if r_norm.model_score is not None else r_norm.score)
+            == (r_no.model_score if r_no.model_score is not None else r_no.score)
+        )
+        same_skills = [s.strip().lower() for s in r_norm.matched_skills] == [
+            s.strip().lower() for s in r_no.matched_skills
+        ]
+
+        if same_ratings and same_db and same_score and same_skills:
+            matched += 1
+        else:
+            mismatched.append(job.id)
+
+    return ExplanationsTestResult(
+        model=model,
+        schema_field_order=list(schema_field_order),
+        executed=True,
+        total_jobs=len(jobs),
+        matched_jobs=matched,
+        all_identical=(len(mismatched) == 0),
+        mismatched_job_ids=mismatched,
+        normal_avg_gen_tokens=normal_stats.avg_gen_tokens,
+        no_expl_avg_gen_tokens=no_expl_stats.avg_gen_tokens,
+        normal_avg_seconds=normal_stats.avg_time_per_job_s,
+        no_expl_avg_seconds=no_expl_stats.avg_time_per_job_s,
+    )
+
+
 __all__ = [
     "BaselineBenchmarkEvaluation",
+    "ExplanationsTestResult",
+    "FewShotJobOverlap",
     "FieldTokenBreakdown",
+    "PREFIX_CACHE_OPTION_DIFFERENCES",
+    "PrefixCacheCallResult",
+    "PrefixCacheCheckReport",
     "PromptPrefixDiagnostics",
     "QuoteDebugEntry",
     "analyze_prompt_prefixes",
     "best_profile_deal_breaker_match",
+    "classify_quote_source",
     "collect_quote_diagnostics",
+    "compare_explanations_test_runs",
     "compute_baseline_score",
     "estimate_field_token_breakdown",
     "evaluate_baseline_benchmark",
     "extract_prompt_section_order",
     "find_closest_text_span",
+    "find_few_shot_job_overlaps",
+    "longest_contiguous_word_match",
     "loose_quote_matches_text",
     "normalize_loose",
+    "run_prefix_cache_check",
     "shared_prefix_length",
 ]

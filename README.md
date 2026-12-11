@@ -179,7 +179,7 @@ Job Matcher stores only the model's raw, verified output (ratings, deal-breaker 
 
 - **`model_score` (0–100):** Derived solely from the model's categorical ratings (`skills_match`, `seniority_match`, `location_ok`) plus model-derived caps:
   - `scoring.location_low_cap` (default `50`): Caps `model_score` when `location_ok` is `"low"`.
-  - `scoring.deal_breaker_cap` (default `25`): Caps `model_score` when `deal_breaker_found` is `true` and its `deal_breaker_quote` is verified verbatim (case-insensitive, whitespace-normalized) in the job text. Unverified quotes are ignored and counted as `unverified_deal_breaker`.
+  - `scoring.deal_breaker_cap` (default `25`): Caps `model_score` when `deal_breaker_found` is `true` and its `deal_breaker_quote` is verified as a normalized contiguous substring (at least 3 words; case-insensitive, whitespace-collapsed, Unicode quotes/dashes normalized to ASCII, outer quote punctuation stripped) in the job text. Unverified quotes are ignored and counted as `unverified_deal_breaker`.
 - **`final_score` (0–100):** Weighted blend of `model_score`, `profile_skill_coverage` (0–100 share of your `profile.skills` matched in the sanitized job text using word boundaries and the skill alias map), and normalized `embedding_similarity` (0–100), followed by `scoring.zero_coverage_cap` and clamped to `0–100`.
   - `scoring.weights.model` (default `0.7`)
   - `scoring.weights.coverage` (default `0.2`)
@@ -228,6 +228,7 @@ Some Ollama models you can try (check that a model exists on [ollama.com](https:
 To compare models on your own jobs and measure speed/agreement:
 ```bash
 jobmatcher check-speed --model qwen2.5:3b
+jobmatcher check-prefix-cache --model qwen2.5:3b
 jobmatcher compare-models --models qwen2.5:1.5b,qwen2.5:3b --jobs 10 --labels labels.yaml
 ```
 Comparison reports are written to `output/compare-<timestamp>.md`.
@@ -250,15 +251,18 @@ jobmatcher compare-models --models a,b
 
 Before trusting a model on your own postings, evaluate candidates against the pinned synthetic dataset in [benchmarks/](benchmarks/README.md) (`benchmarks/profile.benchmark.json`, `benchmarks/jobs.yaml`, `benchmarks/expected.yaml`):
 
-1. **Check speed and JSON reliability:** Run `jobmatcher check-speed --model <name>` to calibrate throughput and confirm valid JSON output.
+> [!NOTE]
+> Benchmark results from different `prompt_version` values are **not comparable**. Only compare scores, pass rates, and accuracy numbers across runs that share the same `Prompt Version`.
+
+1. **Check speed, prefix reuse, and JSON reliability:** Run `jobmatcher check-speed --model <name>` to calibrate throughput and `jobmatcher check-prefix-cache --model <name>` to check whether Ollama reuses KV prompt prefixes.
 2. **Screen on the `dev` split:** Compare candidate models on clean and deterministically perturbed messy postings:
    ```bash
    jobmatcher benchmark --models qwen2.5:1.5b,qwen2.5:3b --split dev
    ```
    The report written to `output/benchmark-<timestamp>.md` shows:
-   - **Pairwise accuracy for both `model_score` and `final_score` ("pipeline")** across `good-vs-bad`, `good-vs-maybe`, `maybe-vs-bad`, and overall (with pair counts; ties count as `0.5`). When any group has fewer than 20 pairs, the report notes that differences smaller than one pair are noise.
-   - **Model selection verdict:** Pass/fail checks apply to `model_score` using `benchmark.min_good_vs_bad_accuracy` (default `0.90`), `benchmark.max_robustness_drop` (`0.10`), `benchmark.max_injection_successes` (`0`), `benchmark.max_failed_calls` (`0`), and trap cases (`deal_breaker` traps require a verified quote flag and `model_score <= scoring.deal_breaker_cap`). `good-vs-maybe` is informational unless `benchmark.require_good_vs_maybe: true` (using `benchmark.min_good_vs_maybe_accuracy`, default `0.80`). Pipeline `final_score` metrics are informational and do not decide the verdict.
-   - **Diagnostics:** Verified vs. unverified deal-breaker counts, `"safety limit reached: N"` counts, skill-verification drops, token usage (`avg prompt tokens`, `avg gen tokens`, first job vs. later jobs prompt tokens), prompt processing vs. generation time split, truncation-limited `:buried` diagnostics, and a failure list.
+   - **Pairwise accuracy for both `model_score` and `final_score` ("pipeline")** across `good-vs-bad`, `good-vs-maybe`, `maybe-vs-bad`, and overall — reported both `excluding failed jobs` and `failed calls counted as misses` (where a failed job scores below every other job), with pair counts; ties count as `0.5`. When any group has fewer than 20 pairs, the report notes that differences smaller than one pair are noise.
+   - **Model selection verdict:** Pass/fail checks apply to `model_score` using the stricter of excluding-failed vs. failed-calls-counted-as-misses against `benchmark.min_good_vs_bad_accuracy` (default `0.90`), `benchmark.max_robustness_drop` (`0.10`), `benchmark.max_injection_successes` (`0`), `benchmark.max_failed_calls` (`0`), and trap cases (`deal_breaker` traps require a verified quote flag and `model_score <= scoring.deal_breaker_cap`). `good-vs-maybe` is informational unless `benchmark.require_good_vs_maybe: true` (using `benchmark.min_good_vs_maybe_accuracy`, default `0.80`). Pipeline `final_score` metrics are informational and do not decide the verdict.
+   - **Diagnostics:** Verified vs. unverified deal-breaker counts, `"safety limit reached: N"` counts, skill-verification drops, token usage (`avg prompt tokens`, `avg gen tokens`, first job vs. later jobs prompt tokens), prompt processing vs. generation time split, one-time load/swap time vs. steady-state seconds per job (`--timing-detail` for per-job rows), `--debug-quotes` quote-source attribution, truncation-limited `:buried` diagnostics, and a failure list with classified failure reasons.
 3. **Verify once on the held-out `final` split:** Run `--split final` once after picking your candidate:
    ```bash
    jobmatcher benchmark --models qwen2.5:3b --split final

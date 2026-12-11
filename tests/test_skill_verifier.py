@@ -73,6 +73,40 @@ def test_verify_quote_in_text():
     assert verify_quote_in_text("...", job_text) is False
 
 
+def test_verify_quote_normalization_punctuation_unicode_and_strict_bounds():
+    # 1. Quote differing from text only by trailing period vs semicolon passes
+    text_semi = "Work involves mandatory unpaid overtime; weekend releases are expected."
+    assert verify_quote_in_text("mandatory unpaid overtime.", text_semi) is True
+    assert verify_quote_in_text("“mandatory unpaid overtime;”", text_semi.replace(";", ".")) is True
+    assert verify_quote_in_text("weekend releases are expected;", text_semi) is True
+
+    # 2. Curly quotes and en/em dashes normalize cleanly in both directions
+    text_unicode = "Join our \u201c24/7 on\u2014call rotation\u201d with team\u2019s pager duties."
+    assert verify_quote_in_text('"24/7 on-call rotation" with team\'s pager', text_unicode) is True
+    text_ascii = 'Join our "24/7 on-call rotation" with team\'s pager duties.'
+    assert verify_quote_in_text("\u201c24/7 on\u2013call rotation\u201d with team\u2019s pager", text_ascii) is True
+
+    # 3. Paraphrase fails (no fuzzy matching)
+    assert verify_quote_in_text("employees must perform extra unpaid hours", text_semi) is False
+
+    # 4. Two stitched non-contiguous fragments fail
+    long_text = (
+        "Engineers handle mandatory on-call duties once per quarter. "
+        "We also support modern cloud observability without extra compensation."
+    )
+    assert verify_quote_in_text("mandatory on-call duties without extra compensation", long_text) is False
+
+    # 5. Quote under 3 words fails (even with surrounding punctuation)
+    assert verify_quote_in_text("unpaid overtime", text_semi) is False
+    assert verify_quote_in_text("...unpaid overtime...", text_semi) is False
+    assert verify_quote_in_text("overtime", text_semi) is False
+
+    # 6. Quote equal to a profile deal-breaker entry (3+ words) but absent from text fails
+    profile_db_entry = "relocation outside Europe"
+    clean_europe_text = "Hybrid Backend Engineer in Berlin, Germany with flexible hours."
+    assert verify_quote_in_text(profile_db_entry, clean_europe_text) is False
+
+
 def test_filter_matched_skills_requires_both_job_and_profile_and_resists_injection():
     profile_skills = ["Python", "PostgreSQL", "Docker"]
     assert verify_skill_in_profile("postgres", profile_skills) is True

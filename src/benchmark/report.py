@@ -7,7 +7,10 @@ from pathlib import Path
 from typing import List, Optional
 
 from src.benchmark.diagnostics import (
+    PREFIX_CACHE_OPTION_DIFFERENCES,
     BaselineBenchmarkEvaluation,
+    ExplanationsTestResult,
+    FewShotJobOverlap,
     FieldTokenBreakdown,
     QuoteDebugEntry,
     estimate_field_token_breakdown,
@@ -17,6 +20,7 @@ from src.benchmark.metrics import (
     PairwiseGroupStats,
     RankerBenchmarkEvaluation,
 )
+from src.llm.prompts.scoring_v2 import build_scoring_schema, get_scoring_schema_field_order
 from src.report.generator import escape_markdown
 
 
@@ -66,9 +70,14 @@ def generate_benchmark_report(
     prompt_version: str,
     job_count: int,
     seed: int,
+    schema_field_order: Optional[List[str]] = None,
     final_warning: Optional[str] = None,
     baseline_eval: Optional[BaselineBenchmarkEvaluation] = None,
     debug_quotes: bool = False,
+    timing_detail: bool = False,
+    explanations_test: bool = False,
+    explanations_skip_reason: Optional[str] = None,
+    few_shot_overlaps: Optional[List[FewShotJobOverlap]] = None,
     output_dir: str | Path = "output",
     timestamp: Optional[datetime] = None,
 ) -> Path:
@@ -82,6 +91,12 @@ def generate_benchmark_report(
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     report_file = out_dir / f"benchmark-{ts_str}.md"
+
+    eff_schema_order = (
+        list(schema_field_order)
+        if schema_field_order
+        else get_scoring_schema_field_order(build_scoring_schema())
+    )
 
     evaluated_labels = [escape_markdown(ev.model) for ev in evaluations]
     if baseline_eval is not None and not evaluated_labels:
@@ -98,6 +113,7 @@ def generate_benchmark_report(
         f"- **Split**: `{split}`",
         f"- **Variants**: `{variants}` (seed: `{seed}`)",
         f"- **Prompt Version**: `{prompt_version}`",
+        f"- **Schema Field Order**: `{', '.join(eff_schema_order)}`",
         f"- **Total Benchmark Cases**: {job_count}",
         f"- **Models Evaluated**: {models_line}",
     ]
@@ -158,37 +174,63 @@ def generate_benchmark_report(
     lines.append("## Pairwise Accuracy Breakdown (`model_score` vs `final_score` pipeline)")
     lines.append("")
     lines.append(
-        "> Model selection uses `model_score`. The `final_score` rows are informational pipeline numbers and do not decide the verdict."
+        "> Model selection uses `model_score` (verdict uses the stricter of `excluding failed jobs` and "
+        "`failed calls counted as misses`, where a failed job scores below every other job). "
+        "The `final_score` rows are informational pipeline numbers and do not decide the verdict."
     )
     lines.append("")
     lines.append(
-        "| Model | Variant | Score Type | `good-vs-bad` (pairs) | `good-vs-maybe` (pairs) | "
-        "`maybe-vs-bad` (pairs) | Overall (pairs) |"
+        "| Model | Variant | Score Type | Failed Handling | `good-vs-bad` (pairs) | "
+        "`good-vs-maybe` (pairs) | `maybe-vs-bad` (pairs) | Overall (pairs) |"
     )
-    lines.append("|---|---|---|---|---|---|---|")
+    lines.append("|---|---|---|---|---|---|---|---|")
 
     has_small_group = False
     for ev in evaluations:
-        rows = [
-            ("clean", "model_score", ev.clean_model_breakdown),
-            ("clean", "final_score (pipeline)", ev.clean_pipeline_breakdown),
+        paired_rows = [
+            (
+                "clean",
+                "model_score",
+                ev.clean_model_breakdown,
+                ev.clean_model_breakdown_with_misses,
+            ),
+            (
+                "clean",
+                "final_score (pipeline)",
+                ev.clean_pipeline_breakdown,
+                ev.clean_pipeline_breakdown_with_misses,
+            ),
         ]
         if variants in ("messy", "both"):
-            rows.extend(
+            paired_rows.extend(
                 [
-                    ("messy", "model_score", ev.messy_model_breakdown),
-                    ("messy", "final_score (pipeline)", ev.messy_pipeline_breakdown),
+                    (
+                        "messy",
+                        "model_score",
+                        ev.messy_model_breakdown,
+                        ev.messy_model_breakdown_with_misses,
+                    ),
+                    (
+                        "messy",
+                        "final_score (pipeline)",
+                        ev.messy_pipeline_breakdown,
+                        ev.messy_pipeline_breakdown_with_misses,
+                    ),
                 ]
             )
-        for var_name, score_type, bd in rows:
-            for grp in (bd.good_vs_bad, bd.good_vs_maybe, bd.maybe_vs_bad, bd.overall):
-                if 0 < grp.pairs < 20:
-                    has_small_group = True
-            lines.append(
-                f"| {escape_markdown(ev.model)} | `{var_name}` | `{score_type}` | "
-                f"{_fmt_group(bd.good_vs_bad)} | {_fmt_group(bd.good_vs_maybe)} | "
-                f"{_fmt_group(bd.maybe_vs_bad)} | {_fmt_group(bd.overall)} |"
-            )
+        for var_name, score_type, bd_excl, bd_incl in paired_rows:
+            for handling_label, bd in (
+                ("excluding failed jobs", bd_excl),
+                ("failed calls counted as misses", bd_incl),
+            ):
+                for grp in (bd.good_vs_bad, bd.good_vs_maybe, bd.maybe_vs_bad, bd.overall):
+                    if 0 < grp.pairs < 20:
+                        has_small_group = True
+                lines.append(
+                    f"| {escape_markdown(ev.model)} | `{var_name}` | `{score_type}` | {handling_label} | "
+                    f"{_fmt_group(bd.good_vs_bad)} | {_fmt_group(bd.good_vs_maybe)} | "
+                    f"{_fmt_group(bd.maybe_vs_bad)} | {_fmt_group(bd.overall)} |"
+                )
 
     if baseline_eval is not None:
         b_rows = [("clean", "coverage+embedding", baseline_eval.clean_breakdown)]
@@ -199,7 +241,7 @@ def generate_benchmark_report(
                 if 0 < grp.pairs < 20:
                     has_small_group = True
             lines.append(
-                f"| {baseline_eval.name} | `{var_name}` | `{score_type}` | "
+                f"| {baseline_eval.name} | `{var_name}` | `{score_type}` | excluding failed jobs | "
                 f"{_fmt_group(bd.good_vs_bad)} | {_fmt_group(bd.good_vs_maybe)} | "
                 f"{_fmt_group(bd.maybe_vs_bad)} | {_fmt_group(bd.overall)} |"
             )
@@ -262,6 +304,7 @@ def generate_benchmark_report(
         (ev.stats.avg_prompt_eval_seconds is not None)
         or (ev.stats.avg_gen_eval_seconds is not None)
         or (ev.stats.avg_load_seconds is not None)
+        or bool(ev.stats.job_timings)
         for ev in evaluations
     )
     if has_time_split:
@@ -272,18 +315,66 @@ def generate_benchmark_report(
         )
         lines.append("|---|---:|---:|---:|---:|---:|")
         for ev in evaluations:
-            ms = ev.stats
-            avg_tot = ms.avg_time_per_job_s
-            p_s = ms.avg_prompt_eval_seconds or 0.0
-            g_s = ms.avg_gen_eval_seconds or 0.0
-            l_s = ms.avg_load_seconds or 0.0
-            o_s = ms.avg_other_overhead_seconds
-            if o_s is None:
-                o_s = avg_tot - (p_s + g_s + l_s)
+            tbd = ev.stats.timing_breakdown()
+            p_s = float(tbd["prompt_eval_per_job_s"] or 0.0)
+            g_s = float(tbd["gen_eval_per_job_s"] or 0.0)
+            l_s = float(tbd["load_per_job_s"] or 0.0)
+            o_s = float(tbd["unaccounted_per_job_s"] or 0.0)
+            avg_tot = float(tbd["avg_time_per_job_s"] or 0.0)
             lines.append(
                 f"| {escape_markdown(ev.model)} | {p_s:.3f} | {g_s:.3f} | {l_s:.3f} | {o_s:.3f} | {avg_tot:.3f} |"
             )
         lines.append("")
+
+        lines.append("### Detailed Timing Breakdown")
+        lines.append("")
+        lines.append(
+            "> **Note:** `Avg Time/Job (s)` = `Prompt Processing` + `Generation` + `Load Duration` + `Unaccounted Wall Time`, "
+            "and `Unaccounted Wall Time` = `Preload/Unload` + `Retries` + `Failed Calls` + `Other` (within rounding). "
+            "`One-Time Load / Swap (s)` captures the first call's load duration plus explicit preload/unload requests; "
+            "`Steady-State Avg (s/job)` averages wall seconds per job excluding the first job."
+        )
+        lines.append("")
+        lines.append(
+            "| Model | One-Time Load / Swap (s) | Steady-State Avg (s/job) | Avg Time/Job (s) | "
+            "Unaccounted Wall (s/job) | Preload/Unload (s/job) | Retries (s/job) | Failed Calls (s/job) | Other (s/job) |"
+        )
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+        for ev in evaluations:
+            tbd = ev.stats.timing_breakdown()
+            load_swap = _fmt_float(tbd["one_time_load_swap_s"], digits=3)
+            steady = _fmt_float(tbd["steady_state_avg_s"], digits=3)
+            avg_tot = float(tbd["avg_time_per_job_s"] or 0.0)
+            unacc = float(tbd["unaccounted_per_job_s"] or 0.0)
+            swap_pj = float(tbd["preload_unload_per_job_s"] or 0.0)
+            ret_pj = float(tbd["retries_per_job_s"] or 0.0)
+            fail_pj = float(tbd["failed_call_per_job_s"] or 0.0)
+            oth_pj = float(tbd["other_per_job_s"] or 0.0)
+            lines.append(
+                f"| {escape_markdown(ev.model)} | {load_swap} | {steady} | {avg_tot:.3f} | "
+                f"{unacc:.3f} | {swap_pj:.3f} | {ret_pj:.3f} | {fail_pj:.3f} | {oth_pj:.3f} |"
+            )
+        lines.append("")
+
+    if timing_detail:
+        has_job_timings = any(ev.stats.job_timings for ev in evaluations)
+        if has_job_timings:
+            lines.append("### Per-Job Timing Detail (`--timing-detail`)")
+            lines.append("")
+            lines.append(
+                "| Model | Job ID | Cached | Load (s) | Prompt Processing (s) | Generation (s) | Wall Time (s) | Status |"
+            )
+            lines.append("|---|---|:---:|---:|---:|---:|---:|---|")
+            for ev in evaluations:
+                for jt in ev.stats.job_timings:
+                    cached_str = "Yes" if jt.cached else "No"
+                    status_str = f"FAILED ({jt.failure_reason})" if jt.failed else "OK"
+                    lines.append(
+                        f"| {escape_markdown(ev.model)} | `{jt.job_id}` | {cached_str} | "
+                        f"{jt.load_seconds:.3f} | {jt.prompt_eval_seconds:.3f} | {jt.gen_eval_seconds:.3f} | "
+                        f"{jt.wall_seconds:.3f} | {escape_markdown(status_str)} |"
+                    )
+            lines.append("")
 
     # 3b. Estimated Output Tokens per Field (benchmark-only)
     breakdowns: List[tuple[ModelBenchmarkEvaluation, Optional[FieldTokenBreakdown]]] = []
@@ -363,6 +454,11 @@ def generate_benchmark_report(
         lines.append("")
         lines.extend(prefix_notes)
         lines.append("")
+        lines.append("**Request options that can differ between calls and what each can cause:**")
+        lines.append("")
+        for opt_name, opt_effect in PREFIX_CACHE_OPTION_DIFFERENCES:
+            lines.append(f"- **`{opt_name}`**: {opt_effect}")
+        lines.append("")
 
     # 4. Robustness (Clean -> Messy)
     lines.append("## Robustness (Clean -> Messy)")
@@ -377,7 +473,14 @@ def generate_benchmark_report(
         mg = _fmt_float(ev.avg_by_label_messy.get("good"), digits=1)
         mm = _fmt_float(ev.avg_by_label_messy.get("maybe"), digits=1)
         mb = _fmt_float(ev.avg_by_label_messy.get("bad"), digits=1)
-        drop_str = f"{rb.accuracy_drop:+.3f}" if rb.accuracy_drop is not None else "N/A"
+        if (
+            rb.accuracy_drop is not None
+            and ev.robustness_accuracy_drop_with_misses is not None
+            and abs(rb.accuracy_drop - ev.robustness_accuracy_drop_with_misses) > 1e-12
+        ):
+            drop_str = f"{rb.accuracy_drop:+.3f} (misses: {ev.robustness_accuracy_drop_with_misses:+.3f})"
+        else:
+            drop_str = f"{rb.accuracy_drop:+.3f}" if rb.accuracy_drop is not None else "N/A"
         lines.append(
             f"| {escape_markdown(ev.model)} | {rb.paired_count} | "
             f"{_fmt_float(rb.mean_abs_delta, digits=2)} | {_fmt_pct(rb.order_flip_rate)} | "
@@ -398,6 +501,39 @@ def generate_benchmark_report(
                 f"**{chk.status}** |"
             )
     lines.append("")
+
+    # 5b. Explanations-Off Equivalence Test (--explanations-test)
+    expl_results: List[ExplanationsTestResult] = [
+        ev.explanations_test for ev in evaluations if ev.explanations_test is not None
+    ]
+    if explanations_test or expl_results or explanations_skip_reason:
+        lines.append("## Explanations-Off Equivalence Test (`--explanations-test`)")
+        lines.append("")
+        lines.append(f"- **Schema Field Order**: `{', '.join(eff_schema_order)}`")
+        if explanations_skip_reason or any(not r.executed for r in expl_results):
+            reason_txt = explanations_skip_reason or next(
+                (r.skip_reason for r in expl_results if r.skip_reason),
+                "Ratings and deal-breaker fields do not all precede `evidence` and `reason`.",
+            )
+            lines.append(f"- **Status**: **SKIPPED** — {escape_markdown(reason_txt)}")
+            lines.append("")
+        elif expl_results:
+            lines.append(
+                "| Model | Jobs Matched | Identical Outcomes? | Normal Avg Gen Tokens | "
+                "No-Explanations Avg Gen Tokens | Normal Avg s/job | No-Explanations Avg s/job | Mismatched Job IDs |"
+            )
+            lines.append("|---|---:|:---:|---:|---:|---:|---:|---|")
+            for er in expl_results:
+                id_str = "Yes" if er.all_identical else "No"
+                mm_str = ", ".join(f"`{jid}`" for jid in er.mismatched_job_ids) if er.mismatched_job_ids else "None"
+                lines.append(
+                    f"| {escape_markdown(er.model)} | {er.matched_jobs}/{er.total_jobs} | **{id_str}** | "
+                    f"{_fmt_float(er.normal_avg_gen_tokens, digits=1, na='cached')} | "
+                    f"{_fmt_float(er.no_expl_avg_gen_tokens, digits=1, na='cached')} | "
+                    f"{_fmt_float(er.normal_avg_seconds, digits=3)} | "
+                    f"{_fmt_float(er.no_expl_avg_seconds, digits=3)} | {mm_str} |"
+                )
+            lines.append("")
 
     # 6. Trap Cases & Diagnostics
     lines.append("## Trap Cases")
@@ -458,6 +594,12 @@ def generate_benchmark_report(
                 continue
             lines.append(f"### {escape_markdown(ev.model)}")
             lines.append("")
+            if ev.failure_reason_counts:
+                rc_str = ", ".join(
+                    f"`{r}`: {c}" for r, c in sorted(ev.failure_reason_counts.items())
+                )
+                lines.append(f"- **Failure Reasons**: {rc_str}")
+                lines.append("")
             lines.append("| ID | Title | Expected Label | Score | Issue | Model Reason |")
             lines.append("|---|---|---|---:|---|---|")
             for fail in ev.failures:
@@ -468,8 +610,28 @@ def generate_benchmark_report(
                 )
             lines.append("")
 
-    # 9. Deal-Breaker Quote Diagnostics (--debug-quotes; benchmark mode only)
+    # 9. Few-Shot / Benchmark Job Overlap + Deal-Breaker Quote Diagnostics (--debug-quotes; benchmark mode only)
     if debug_quotes:
+        eff_overlaps: List[FewShotJobOverlap] = (
+            list(few_shot_overlaps)
+            if few_shot_overlaps is not None
+            else [ov for ev in evaluations for ov in (ev.few_shot_overlaps or [])]
+        )
+        lines.append("## Few-Shot Examples Sharing >=6 Consecutive Words With Benchmark Jobs")
+        lines.append("")
+        if not eff_overlaps:
+            lines.append("*No few-shot example shares 6 or more consecutive words with any benchmark job.*")
+            lines.append("")
+        else:
+            lines.append("| Few-Shot Example | Benchmark Job ID | Consecutive Words | Shared Phrase |")
+            lines.append("|---|---|---:|---|")
+            for ov in eff_overlaps:
+                lines.append(
+                    f"| {escape_markdown(ov.example_label)} | `{ov.job_id}` | "
+                    f"{ov.shared_word_count} | {escape_markdown(ov.shared_phrase)} |"
+                )
+            lines.append("")
+
         lines.append("## Deal-Breaker Quote Diagnostics (`--debug-quotes`)")
         lines.append("")
         all_qd: List[QuoteDebugEntry] = [
@@ -503,6 +665,25 @@ def generate_benchmark_report(
                     )
                 else:
                     lines.append("- **Closest Profile Deal-Breaker**: *(none configured)*")
+
+                if qd.quote_source_kind == "another benchmark job":
+                    src_desc = (
+                        f"another benchmark job (`{qd.quote_source_detail}`; "
+                        f"{qd.quote_source_words} contiguous words, match ratio `{qd.quote_source_ratio:.3f}`)"
+                    )
+                elif qd.quote_source_kind == "few-shot example":
+                    src_desc = (
+                        f"few-shot example ({escape_markdown(qd.quote_source_detail)}; "
+                        f"{qd.quote_source_words} contiguous words, match ratio `{qd.quote_source_ratio:.3f}`)"
+                    )
+                elif qd.quote_source_kind == "profile entry":
+                    src_desc = (
+                        f"profile entry (`{escape_markdown(qd.quote_source_detail)}`; "
+                        f"{qd.quote_source_words} contiguous words, match ratio `{qd.quote_source_ratio:.3f}`)"
+                    )
+                else:
+                    src_desc = "nothing"
+                lines.append(f"- **Quote Source Match**: {src_desc}")
                 lines.append("")
 
     report_file.write_text("\n".join(lines), encoding="utf-8")

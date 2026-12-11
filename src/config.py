@@ -120,6 +120,7 @@ class LLMStepConfig(BaseModel):
     temperature: float = Field(default=0.0)
     thinking: bool = Field(default=False)
     keep_alive: Union[str, int] = Field(default="10m")
+    omit_explanations: bool = Field(default=False)
 
     @field_validator("temperature", mode="before")
     @classmethod
@@ -147,6 +148,7 @@ class LLMStepOverride(BaseModel):
     temperature: Optional[float] = None
     thinking: Optional[bool] = None
     keep_alive: Optional[Union[str, int]] = None
+    omit_explanations: Optional[bool] = None
 
     @field_validator("temperature", mode="before")
     @classmethod
@@ -176,6 +178,7 @@ _FLAT_STEP_KEYS = (
     "temperature",
     "thinking",
     "keep_alive",
+    "omit_explanations",
 )
 
 

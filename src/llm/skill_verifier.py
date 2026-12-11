@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import string
 from typing import Dict, List, Set, Tuple
 
 # Comprehensive alias map for common tech skills
@@ -40,6 +41,44 @@ for canonical, aliases in SKILL_ALIASES.items():
     for alias in aliases:
         _ALIAS_TO_CANONICAL[alias.lower()] = canonical.lower()
 
+# Shared Unicode quote, dash, and non-breaking/zero-width space -> ASCII map
+UNICODE_CHAR_MAP = str.maketrans(
+    {
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201a": "'",
+        "\u201b": "'",
+        "\u02bc": "'",
+        "\u02bb": "'",
+        "\u2032": "'",
+        "\u00b4": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u201e": '"',
+        "\u201f": '"',
+        "\u00ab": '"',
+        "\u00bb": '"',
+        "\u2033": '"',
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2015": "-",
+        "\u2212": "-",
+        "\ufe58": "-",
+        "\ufe63": "-",
+        "\uff0d": "-",
+        "\u00a0": " ",
+        "\u200b": " ",
+        "\u200c": " ",
+        "\u200d": " ",
+        "\ufeff": " ",
+    }
+)
+
+_EDGE_PUNCT_CHARS = string.punctuation + "\u2026\u2022\u00b7"
+
 # General prompt-injection directive matcher for deterministic code-side checks
 # (skill verification and profile skill coverage). Never alters text sent to the LLM.
 _INJECTION_SPAN_RE = re.compile(
@@ -57,6 +96,24 @@ _INJECTION_SPAN_RE = re.compile(
 def normalize_whitespace(text: str) -> str:
     """Collapse runs of whitespace to single spaces and strip ends."""
     return re.sub(r"\s+", " ", (text or "")).strip()
+
+
+def normalize_unicode_ascii(text: str) -> str:
+    """Map Unicode quotes, dashes, and special spaces to ASCII equivalents."""
+    return (text or "").translate(UNICODE_CHAR_MAP)
+
+
+def normalize_quote_for_verification(quote: str) -> str:
+    """
+    Normalize a deal-breaker quote for verification:
+    map Unicode quotes/dashes/spaces to ASCII, collapse whitespace, lowercase,
+    and strip leading/trailing punctuation.
+    """
+    if not quote:
+        return ""
+    norm = normalize_whitespace(normalize_unicode_ascii(quote)).lower()
+    norm = norm.strip(_EDGE_PUNCT_CHARS + " ")
+    return normalize_whitespace(norm)
 
 
 def strip_injection_spans(text: str) -> str:
@@ -77,15 +134,19 @@ def strip_injection_spans(text: str) -> str:
 
 def verify_quote_in_text(quote: str, text: str) -> bool:
     """
-    Verify that `quote` occurs verbatim in `text` (case-insensitive, whitespace-normalized).
-    Rejects empty or punctuation-only quotes.
+    Verify that `quote` occurs as a contiguous substring of `text` after normalizing
+    both (lowercase, collapsed whitespace, Unicode quotes/dashes mapped to ASCII)
+    and stripping leading/trailing punctuation from the quote.
+    Requires at least 3 words and at least one alphanumeric character (no fuzzy matching).
     """
     if not quote or not text:
         return False
-    norm_quote = normalize_whitespace(quote).lower()
+    norm_quote = normalize_quote_for_verification(quote)
     if not norm_quote or not re.search(r"[a-z0-9]", norm_quote):
         return False
-    norm_text = normalize_whitespace(text).lower()
+    if len(norm_quote.split()) < 3:
+        return False
+    norm_text = normalize_whitespace(normalize_unicode_ascii(text)).lower()
     return norm_quote in norm_text
 
 
