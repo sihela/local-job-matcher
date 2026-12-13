@@ -250,6 +250,11 @@ def build_benchmark_json_payload(
                     "later_jobs_avg_prompt_tokens": ms.later_jobs_avg_prompt_tokens,
                     "first_job_prompt_eval_seconds": first_pe,
                     "later_jobs_avg_prompt_eval_seconds": later_pe,
+                    "estimated_times_s": (
+                        {str(n): vals for n, vals in (ms.estimated_times_for_jobs((5, 10, 30)) or {}).items()}
+                        if ms.estimated_times_for_jobs((5, 10, 30)) is not None
+                        else None
+                    ),
                     "model_size_bytes": ms.model_size_bytes,
                     "model_vram_bytes": ms.model_vram_bytes,
                     "per_job_timings": [
@@ -816,13 +821,20 @@ def generate_benchmark_report(
         lines.append("")
         lines.append(
             "| Model | Avg Prompt Tokens | Avg Gen Tokens | Prompt Processing Split | Generation Split | "
+            "Cold prompt s (first job) | Warm prompt s (later jobs, avg) | "
             "First Job Prompt Tokens | Later Jobs Avg Prompt Tokens | Verified DB | Unverified DB | Safety Limit Reached |"
         )
-        lines.append("|---|---:|---:|---|---|---:|---:|---:|---:|---:|")
+        lines.append("|---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|")
         for ev in evaluations:
             ms = ev.stats
             avg_pt = _fmt_float(ms.avg_prompt_tokens, digits=1, na="cached")
             avg_gt = _fmt_float(ms.avg_gen_tokens, digits=1, na="cached")
+            cold_ps = _fmt_float(
+                ms.first_job_prompt_eval_seconds,
+                digits=3,
+                na="cached" if ms.cached_hits > 0 and ms.uncached_calls == 0 else "N/A",
+            )
+            warm_ps = _fmt_float(ms.later_jobs_avg_prompt_eval_seconds, digits=3, na="N/A")
             first_pt = _fmt_float(ms.first_job_prompt_tokens, digits=1, na="cached")
             later_pt = _fmt_float(ms.later_jobs_avg_prompt_tokens, digits=1, na="N/A")
 
@@ -838,7 +850,8 @@ def generate_benchmark_report(
 
             lines.append(
                 f"| {escape_markdown(ev.model)} | {avg_pt} | {avg_gt} | {p_split} | {g_split} | "
-                f"{first_pt} | {later_pt} | {ev.verified_deal_breakers} | {ev.unverified_deal_breakers} | {ev.safety_limit_hits} |"
+                f"{cold_ps} | {warm_ps} | {first_pt} | {later_pt} | "
+                f"{ev.verified_deal_breakers} | {ev.unverified_deal_breakers} | {ev.safety_limit_hits} |"
             )
         lines.append("")
         for ev in evaluations:
@@ -904,6 +917,23 @@ def generate_benchmark_report(
                     f"{unacc:.3f} | {swap_pj:.3f} | {ret_pj:.3f} | {fail_pj:.3f} | {oth_pj:.3f} |"
                 )
             lines.append("")
+            added_est = False
+            for ev in evaluations:
+                est = ev.stats.estimated_times_for_jobs((5, 10, 30))
+                if est is None:
+                    continue
+                parts = [
+                    f"**{n} jobs**: `{est[n]['total_s']:.1f}s` "
+                    f"(load `{est[n]['load_s']:.1f}s` + cold first job `{est[n]['cold_first_job_s']:.1f}s` "
+                    f"+ {n - 1} warm jobs `{est[n]['warm_jobs_total_s']:.1f}s`)"
+                    for n in (5, 10, 30)
+                ]
+                lines.append(
+                    f"- **Estimated time for N jobs ({escape_markdown(ev.model)})**: " + " | ".join(parts)
+                )
+                added_est = True
+            if added_est:
+                lines.append("")
 
         has_job_timings = any(ev.stats.job_timings for ev in evaluations)
         if has_job_timings:
@@ -969,9 +999,8 @@ def generate_benchmark_report(
         # 4j. Prompt Prefix-Reuse Check (judged strictly by prompt-processing SECONDS, not token counts)
         _open_details(lines, "Prompt Prefix-Reuse Check")
         lines.append(
-            "> **Note:** Ollama reports the full `prompt_eval_count` even when KV cache reuses the prompt prefix. "
-            "Prefix reuse here is therefore judged by prompt-processing **seconds** (`first_job_prompt_eval_seconds` "
-            "vs `later_jobs_avg_prompt_eval_seconds`), not by `prompt_eval_count`."
+            "> **Note:** The server reports the full prompt token count even when text is reused, "
+            "so prefix reuse is judged by the first-versus-later prompt-processing seconds."
         )
         lines.append("")
         for ev in evaluations:

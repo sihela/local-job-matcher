@@ -111,8 +111,8 @@ Always written inside `<details>` blocks (no extra flags needed):
 - **Threshold Checks & Clean->Messy Robustness**: Pass/fail checks, score deltas, rank-order flips, and accuracy drop.
 - **Trap Cases, `:buried` Truncation Diagnostics & Failure List**: Exact reason every failed call or failed trap missed (`timeout`, `connection error`, `truncated at num_predict`, `schema violation or invalid JSON`, or score miss).
 - **Deal-Breaker Quote Diagnostics & Few-Shot Overlaps**: Closest substring span, whether looser normalization would match (`verification too strict` vs. `model paraphrased`), likely source (`another benchmark job`, `few-shot example`, `profile entry`, `nothing`), and `>= 6`-word overlaps with prompt examples.
-- **Timing Detail & Estimated Output Tokens per Field**: Token estimates (~4 chars/token) per JSON field, API `eval_count`, and per-job latencies.
-- **Prompt Prefix-Reuse Check**: Shared prefix lengths and prompt-processing latency comparison (`first_job_prompt_eval_seconds` vs. `later_jobs_avg_prompt_eval_seconds`).
+- **Timing Detail & Estimated Output Tokens per Field**: `Cold prompt s (first job)`, `Warm prompt s (later jobs, avg)`, `Estimated time for N jobs` (`5`, `10`, and `30` jobs using `load + cold first job + warm jobs`), token estimates (~4 chars/token) per JSON field, API `eval_count`, and per-job latencies.
+- **Prompt Prefix-Reuse Check**: Shared prefix lengths and prompt-processing latency comparison (since the server reports the full prompt token count even when text is reused, reuse is judged by first-versus-later prompt-processing seconds).
 
 ### 4. JSON Sidecar (`output/benchmark-<timestamp>.json`)
 

@@ -361,6 +361,47 @@ class ModelRunStats:
             return sum(later) / len(later)
         return None
 
+    def estimated_times_for_jobs(
+        self, counts: Tuple[int, ...] = (5, 10, 30)
+    ) -> Optional[Dict[int, Dict[str, float]]]:
+        """
+        Estimate runtime for N jobs as:
+          one-time model load + one cold first job + (N - 1) warm jobs.
+        Returns None when no uncached successful timing samples exist.
+        """
+        non_cached = [t for t in self.job_timings if not t.cached and not t.failed]
+        if not non_cached:
+            return None
+
+        first = non_cached[0]
+        load_s = (
+            float(self.one_time_load_swap_seconds)
+            if self.one_time_load_swap_seconds is not None
+            else float(first.load_seconds)
+        )
+        if first.wall_seconds > 0:
+            cold_first_job_s = max(0.0, float(first.wall_seconds) - float(first.load_seconds))
+        else:
+            cold_first_job_s = float(first.prompt_eval_seconds + first.gen_eval_seconds)
+
+        if len(non_cached) >= 2:
+            later = [float(t.wall_seconds) for t in non_cached[1:]]
+            warm_job_s = sum(later) / len(later)
+        else:
+            warm_job_s = cold_first_job_s
+
+        estimates: Dict[int, Dict[str, float]] = {}
+        for n in counts:
+            warm_jobs_total_s = max(0, n - 1) * warm_job_s
+            estimates[n] = {
+                "load_s": load_s,
+                "cold_first_job_s": cold_first_job_s,
+                "warm_job_s": warm_job_s,
+                "warm_jobs_total_s": warm_jobs_total_s,
+                "total_s": load_s + cold_first_job_s + warm_jobs_total_s,
+            }
+        return estimates
+
     def score_distribution(self) -> Optional[Tuple[int, float, int]]:
         scores = [r.score for r in self.results.values()]
         if not scores:
@@ -763,20 +804,49 @@ def generate_compare_report(
     lines.append("## Per-Model Summary")
     lines.append("")
     lines.append(
-        "| Model | Total Time (s) | Avg Time/Job (s) | Prompt tok/s | Gen tok/s | "
-        "Invalid/Failed | Dropped Skills | Score (Min / Median / Max) |"
+        "| Model | Total Time (s) | Avg Time/Job (s) | Cold prompt s (first job) | "
+        "Warm prompt s (later jobs, avg) | Gen tok/s | Invalid/Failed | Dropped Skills | Score (Min / Median / Max) |"
     )
-    lines.append("|---|---:|---:|---:|---:|---:|---:|---|")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---|")
     for ms in model_stats:
-        ptok = f"{ms.avg_prompt_tok_s:.1f}" if ms.avg_prompt_tok_s is not None else "cached"
+        cold_ps = (
+            f"{ms.first_job_prompt_eval_seconds:.3f}"
+            if ms.first_job_prompt_eval_seconds is not None
+            else ("cached" if ms.cached_hits > 0 and ms.uncached_calls == 0 else "N/A")
+        )
+        warm_ps = (
+            f"{ms.later_jobs_avg_prompt_eval_seconds:.3f}"
+            if ms.later_jobs_avg_prompt_eval_seconds is not None
+            else "N/A"
+        )
         gtok = f"{ms.avg_gen_tok_s:.1f}" if ms.avg_gen_tok_s is not None else "cached"
         dist = ms.score_distribution()
         dist_str = f"{dist[0]} / {dist[1]:.1f} / {dist[2]}" if dist is not None else "N/A"
         lines.append(
             f"| {escape_markdown(ms.model)} | {ms.total_time_s:.2f} | {ms.avg_time_per_job_s:.2f} | "
-            f"{ptok} | {gtok} | {ms.failed_count} | {ms.dropped_skills_count} | {dist_str} |"
+            f"{cold_ps} | {warm_ps} | {gtok} | {ms.failed_count} | {ms.dropped_skills_count} | {dist_str} |"
         )
     lines.append("")
+    lines.append(
+        "> **Note:** The server reports the full prompt token count even when text is reused, "
+        "and prefix reuse is judged by the first-versus-later prompt-processing seconds."
+    )
+    lines.append("")
+    est_rows = [(ms, ms.estimated_times_for_jobs((5, 10, 30))) for ms in model_stats]
+    if any(est is not None for _, est in est_rows):
+        for ms, est in est_rows:
+            if est is None:
+                continue
+            parts = [
+                f"**{n} jobs**: `{est[n]['total_s']:.1f}s` "
+                f"(load `{est[n]['load_s']:.1f}s` + cold first job `{est[n]['cold_first_job_s']:.1f}s` "
+                f"+ {n - 1} warm jobs `{est[n]['warm_jobs_total_s']:.1f}s`)"
+                for n in (5, 10, 30)
+            ]
+            lines.append(
+                f"- **Estimated time for N jobs ({escape_markdown(ms.model)})**: " + " | ".join(parts)
+            )
+        lines.append("")
 
     # 2. Pairwise comparisons
     comparisons = compute_pairwise_comparisons(jobs, model_stats, top_k=5)

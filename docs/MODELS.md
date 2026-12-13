@@ -76,7 +76,7 @@ Two patterns stand out clearly in the recorded benchmark runs on the test GPU:
 jobmatcher check-speed --model qwen2.5:3b --step score
 ```
 
-This runs a short JSON probe against Ollama, saves speed metrics in SQLite (`model_speeds`), prints estimated wall time for `1` extraction and `5` / `10` / `30` scoring jobs, and tests whether Ollama reuses the shared prompt prefix under that step's exact request options (`keep_alive`, `num_ctx`, `thinking`, `format`). If prefix reuse fails, it automatically re-tests by removing one option at a time to identify the cause.
+This runs a 3-call prefix-reuse probe starting on an unseen prompt against Ollama using that step's exact request options (`keep_alive`, `num_ctx`, `num_predict`, `temperature`, `thinking`, `format`), measures cold prompt-processing speed (`tok/s`) and generation `tok/s`, saves speed metrics in SQLite (`model_speeds`), prints three-part time estimates (`load + cold first job + (N - 1) warm jobs`) for `1` CV extraction and `5` / `10` / `30` scoring jobs, and reports prompt-processing seconds for `1. first call`, `2. same prompt again`, and `3. same start, different ending` with a plain statement of whether prefix reuse worked.
 
 ### 2. Blind-label real jobs (`label`)
 
@@ -97,7 +97,7 @@ jobmatcher label
 jobmatcher compare-models --models qwen2.5:1.5b,qwen2.5:3b --jobs 10 --labels labels.yaml
 ```
 
-Evaluates two or more models on the same top ranked jobs plus any labeled jobs in `labels.yaml` (auto-loaded if present) and writes a Markdown report to `output/compare-<timestamp>.md`. Pass `--no-cache` to force fresh calls, `--timeout` to override idle timeout, or `--yes` to confirm third-party calls without prompting.
+Evaluates two or more models on the same top ranked jobs plus any labeled jobs in `labels.yaml` (auto-loaded if present) and writes a Markdown report to `output/compare-<timestamp>.md` showing `Cold prompt s (first job)`, `Warm prompt s (later jobs, avg)`, `Gen tok/s`, and `Estimated time for N jobs` (`5`, `10`, and `30` jobs). Pass `--no-cache` to force fresh calls, `--timeout` to override idle timeout, or `--yes` to confirm third-party calls without prompting.
 
 ---
 

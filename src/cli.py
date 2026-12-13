@@ -427,70 +427,13 @@ def check_speed(
         console.print("[red]Error:[/red] Configured model is not available.")
         raise typer.Exit(code=1)
 
-    synthetic_prompt = (
-        'Respond strictly with JSON: {"ok": true, "summary": "Short benchmark check."}'
-    )
-    synthetic_schema = {
-        "type": "object",
-        "properties": {"ok": {"type": "boolean"}, "summary": {"type": "string"}},
-        "required": ["ok", "summary"],
-    }
-
     try:
-        with LLMProgressTracker(
-            model_name=provider.model_name,
-            description=f"Measuring speed ({norm_step})",
-        ) as tracker:
-            provider.progress_tracker = tracker
-            start = time.monotonic()
-            provider.call_json_with_retry(
-                prompt=synthetic_prompt,
-                system="Output valid JSON only.",
-                schema=synthetic_schema,
-            )
-            elapsed = max(0.01, time.monotonic() - start)
-
-        metrics = provider.last_metrics
-        prompt_tok_s = metrics.prompt_tok_s if metrics else 0.0
-        gen_tok_s = metrics.gen_tok_s if metrics else 0.0
-
-        # Estimate seconds per typical scoring job (~1800 prompt tokens, ~140 output tokens)
-        # and typical CV extraction (~2500 prompt tokens, ~220 output tokens)
-        if prompt_tok_s > 0 and gen_tok_s > 0:
-            est_sec_per_job = (1800.0 / prompt_tok_s) + (140.0 / gen_tok_s)
-            est_sec_extract = (2500.0 / prompt_tok_s) + (220.0 / gen_tok_s)
-        else:
-            est_sec_per_job = elapsed
-            est_sec_extract = elapsed
-
-        db.save_model_speed(
-            model=provider.model_name,
-            prompt_tok_s=prompt_tok_s,
-            gen_tok_s=gen_tok_s,
-            seconds_per_job=est_sec_per_job,
-        )
-        console.print(
-            f"[green]Measured {provider.model_name} ({norm_step}):[/green] "
-            f"prompt={prompt_tok_s:.1f} tok/s, gen={gen_tok_s:.1f} tok/s"
-        )
-        console.print(
-            f"[cyan]Estimated time:[/cyan] "
-            f"1 extraction ~{est_sec_extract:.1f}s | "
-            f"scoring 5 jobs ~{5 * est_sec_per_job:.1f}s | "
-            f"10 jobs ~{10 * est_sec_per_job:.1f}s | "
-            f"30 jobs ~{30 * est_sec_per_job:.1f}s"
-        )
-
-        # Integrated prefix-reuse check using the selected step's exact request options
-        console.print(
-            f"\n[cyan]Prefix-reuse check ({norm_step} options):[/cyan] "
-            f"keep_alive={step_cfg.keep_alive}, num_ctx={step_cfg.num_ctx}, "
-            f"think={bool(step_cfg.thinking)}, format=on"
-        )
+        eff_host = step_cfg.host.rstrip("/")
+        lifecycle.before_model_use(eff_host, provider.model_name)
         report = run_prefix_cache_check(
             provider.model_name,
             step=norm_step,
-            host=step_cfg.host.rstrip("/"),
+            host=eff_host,
             keep_alive=step_cfg.keep_alive,
             num_ctx=step_cfg.num_ctx,
             num_predict=step_cfg.num_predict,
@@ -500,15 +443,63 @@ def check_speed(
             evidence_first=bool(cfg.llm.evidence_first),
             max_list_items=cfg.llm.safety_limits.max_list_items,
             max_text_chars=cfg.llm.safety_limits.max_text_chars,
-            run_option_ablations=True,
-            on_ablation_start=lambda: console.print(
-                "[yellow]Shared start was not reused; re-testing by removing num_ctx, format, keep_alive, and think one at a time...[/yellow]"
-            ),
             timeout_seconds=float(step_cfg.timeout_seconds),
-            transport=getattr(provider, "transport", None) or getattr(lifecycle, "_transport", None),
+            transport=getattr(provider, "transport", None) or getattr(lifecycle, "transport", None),
             clock=getattr(provider, "clock", time.monotonic),
         )
+        lifecycle.mark_loaded(eff_host, provider.model_name, step_cfg.keep_alive)
 
+        c1 = report.calls[0]
+        c3 = report.calls[2]
+        load_s = report.load_seconds
+        cold_prompt_tok_s = report.cold_prompt_tok_s
+        gen_tok_s = report.gen_tok_s
+
+        # Estimate time as: one-time model load + one cold first job + (N - 1) warm jobs
+        # Typical budgets: CV extraction (~2500 prompt, ~220 output); scoring (~1800 prompt, ~140 output)
+        if cold_prompt_tok_s > 0 and gen_tok_s > 0:
+            extract_cold_s = (2500.0 / cold_prompt_tok_s) + (220.0 / gen_tok_s)
+            score_cold_first_s = (1800.0 / cold_prompt_tok_s) + (140.0 / gen_tok_s)
+            score_warm_job_s = ((1800.0 / cold_prompt_tok_s) * report.warm_prompt_ratio) + (
+                140.0 / gen_tok_s
+            )
+        else:
+            extract_cold_s = max(0.0, c1.wall_seconds - c1.load_duration_s)
+            score_cold_first_s = extract_cold_s
+            score_warm_job_s = c3.wall_seconds
+
+        db.save_model_speed(
+            model=provider.model_name,
+            prompt_tok_s=cold_prompt_tok_s,
+            gen_tok_s=gen_tok_s,
+            seconds_per_job=score_warm_job_s,
+        )
+        console.print(
+            f"[green]Measured {provider.model_name} ({norm_step}):[/green] "
+            f"cold prompt={cold_prompt_tok_s:.1f} tok/s (unseen prompt), gen={gen_tok_s:.1f} tok/s"
+        )
+        console.print(
+            "\n[cyan]Estimated time[/cyan] (one-time model load + one cold first job + (N - 1) warm jobs):"
+        )
+        extract_total_s = load_s + extract_cold_s
+        console.print(
+            f"  1 CV extraction: ~{extract_total_s:.1f}s "
+            f"(load {load_s:.1f}s + cold first job {extract_cold_s:.1f}s + 0 warm jobs 0.0s)"
+        )
+        for n in (5, 10, 30):
+            warm_part_s = (n - 1) * score_warm_job_s
+            total_n_s = load_s + score_cold_first_s + warm_part_s
+            console.print(
+                f"  scoring {n} jobs: ~{total_n_s:.1f}s "
+                f"(load {load_s:.1f}s + cold first job {score_cold_first_s:.1f}s + {n - 1} warm jobs {warm_part_s:.1f}s)"
+            )
+
+        console.print(
+            f"\n[cyan]Prefix-reuse test ({norm_step} options):[/cyan] "
+            f"keep_alive={step_cfg.keep_alive}, num_ctx={step_cfg.num_ctx}, "
+            f"num_predict={step_cfg.num_predict}, temperature={float(step_cfg.temperature)}, "
+            f"think={bool(step_cfg.thinking)}, format=on"
+        )
         table = Table(title=f"Prefix-Reuse Probe ({report.model}, step={report.step})")
         table.add_column("Call", style="cyan")
         table.add_column("Prompt Chars", justify="right")
@@ -526,28 +517,9 @@ def check_speed(
             console.print(
                 f"  {call.label}: prompt_eval_duration={call.prompt_eval_duration_s:.3f}s"
             )
-        console.print(f"\n[bold]Shared start reused:[/bold] {report.verdict}")
+        console.print(f"\n[bold]Prefix reuse:[/bold] {report.verdict}")
 
-        if report.option_ablations:
-            console.print("\n[bold cyan]Option-removal re-tests:[/bold cyan]")
-            for ab in report.option_ablations:
-                c1, c2, c3 = ab.calls
-                status_txt = "[green]YES (restored reuse)[/green]" if ab.reused_shared_prefix else "[red]No[/red]"
-                console.print(
-                    f"  - without `{ab.removed_option}`: shared-start reused={status_txt} "
-                    f"(durations: {c1.prompt_eval_duration_s:.3f}s -> {c2.prompt_eval_duration_s:.3f}s / {c3.prompt_eval_duration_s:.3f}s)"
-                )
-            if report.culprit_options:
-                console.print(
-                    f"[bold green]Culprit option(s):[/bold green] Removing "
-                    f"{', '.join(report.culprit_options)} restored shared-prefix reuse."
-                )
-            else:
-                console.print(
-                    "[yellow]No single option removal (num_ctx, format, keep_alive, think) restored shared-prefix reuse.[/yellow]"
-                )
-
-    except LLMTimeoutError as exc:
+    except (LLMTimeoutError, httpx.TimeoutException) as exc:
         console.print(f"[red]Timeout Error:[/red] {exc}")
         raise typer.Exit(code=1)
     except Exception as exc:

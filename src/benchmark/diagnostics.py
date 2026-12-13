@@ -8,6 +8,7 @@ import json
 import os
 import re
 import time
+import uuid
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 import httpx
 
@@ -838,17 +839,6 @@ class PrefixCacheCallResult:
 
 
 @dataclass
-class PrefixOptionAblation:
-    """Result of re-testing prefix reuse with one request option removed."""
-
-    removed_option: str
-    calls: List[PrefixCacheCallResult]
-    reused_exact_repeat: bool
-    reused_shared_prefix: bool
-    restored_reuse: bool
-
-
-@dataclass
 class PrefixCacheCheckReport:
     """Result of the 3-call prefix-reuse probe (integrated into `jobmatcher check-speed`)."""
 
@@ -863,11 +853,41 @@ class PrefixCacheCheckReport:
     prefix_reused: bool
     verdict: str
     step: str = "score"
-    option_ablations: List[PrefixOptionAblation] = field(default_factory=list)
-    culprit_options: List[str] = field(default_factory=list)
     option_differences: List[Tuple[str, str]] = field(
         default_factory=lambda: list(PREFIX_CACHE_OPTION_DIFFERENCES)
     )
+
+    @property
+    def load_seconds(self) -> float:
+        """One-time model load duration measured on the initial call."""
+        return float(self.calls[0].load_duration_s) if self.calls else 0.0
+
+    @property
+    def cold_prompt_tok_s(self) -> float:
+        """Cold prompt-processing speed (tokens/s) measured on the unseen first prompt."""
+        if not self.calls:
+            return 0.0
+        c0 = self.calls[0]
+        if c0.prompt_eval_count > 0 and c0.prompt_eval_duration_s > 0:
+            return float(c0.prompt_eval_count) / float(c0.prompt_eval_duration_s)
+        return 0.0
+
+    @property
+    def gen_tok_s(self) -> float:
+        """Generation throughput (tokens/s) aggregated across calls with eval timings."""
+        tot_tokens = sum(c.eval_count for c in self.calls if c.eval_count > 0 and c.eval_duration_s > 0)
+        tot_dur = sum(c.eval_duration_s for c in self.calls if c.eval_count > 0 and c.eval_duration_s > 0)
+        if tot_tokens > 0 and tot_dur > 0:
+            return float(tot_tokens) / float(tot_dur)
+        return 0.0
+
+    @property
+    def warm_prompt_ratio(self) -> float:
+        """Prompt-processing duration ratio for subsequent jobs (call 3 vs call 1)."""
+        if self.reused_shared_prefix and len(self.calls) >= 3 and self.calls[0].prompt_eval_duration_s > 0:
+            ratio = float(self.calls[2].prompt_eval_duration_s) / float(self.calls[0].prompt_eval_duration_s)
+            return min(1.0, max(0.0, ratio))
+        return 1.0
 
 
 def _send_ollama_probe(
@@ -976,11 +996,13 @@ def _build_prefix_probe_prompts(
     evidence_first: bool,
     max_list_items: int,
     max_text_chars: int,
+    probe_id: Optional[str] = None,
 ) -> Tuple[str, str, str, Optional[Dict[str, Any]]]:
+    nonce = probe_id or uuid.uuid4().hex[:8]
     if step == "extract":
         system = "You are an expert technical recruiter analyzing a CV into structured JSON."
         shared_prefix = (
-            "Extract a structured candidate profile from the following CV text.\n\n"
+            f"Extract a structured candidate profile from the following CV text. [Probe Run: {nonce}]\n\n"
             "CRITICAL INSTRUCTIONS:\n"
             "- Only include skills that are EXPLICITLY mentioned or demonstrated in the CV text.\n"
             "- Output strictly valid JSON conforming to the schema.\n\n"
@@ -998,7 +1020,7 @@ def _build_prefix_probe_prompts(
 
     system = SYSTEM_INSTRUCTION
     shared_prefix = (
-        "INSTRUCTIONS:\n"
+        f"INSTRUCTIONS: [Probe Run: {nonce}]\n"
         "Evaluate the synthetic candidate profile against the synthetic job description below.\n"
         "Use low, medium, or high ratings and return strict JSON conforming to the schema.\n\n"
         + (
@@ -1037,20 +1059,17 @@ def run_prefix_cache_check(
     evidence_first: bool = False,
     max_list_items: int = 12,
     max_text_chars: int = 400,
-    run_option_ablations: bool = True,
-    on_ablation_start: Optional[Callable[[], None]] = None,
+    probe_id: Optional[str] = None,
     timeout_seconds: float = 120.0,
     transport: Optional[httpx.BaseTransport] = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> PrefixCacheCheckReport:
     """
     Send 3 synthetic requests to Ollama `/api/generate` using the selected step's exact options:
-      1. A long synthetic prompt
-      2. The exact same prompt again
-      3. A prompt with the same long first part and a different ending
-    and judge whether the shared prefix was reused by `prompt_eval_duration_s`.
-    If reuse fails and `run_option_ablations` is True, automatically re-tests removing
-    `num_ctx`, `format`, `keep_alive`, and `think` one at a time to identify which option restores reuse.
+      1. First call (unseen cold prompt)
+      2. Same prompt again
+      3. Same start, different ending
+    and judge whether the shared start was reused by `prompt_eval_duration_s`.
     """
     system, prompt_a, prompt_b, schema = _build_prefix_probe_prompts(
         step,
@@ -1058,97 +1077,59 @@ def run_prefix_cache_check(
         evidence_first=evidence_first,
         max_list_items=max_list_items,
         max_text_chars=max_text_chars,
+        probe_id=probe_id,
     )
 
     specs = [
-        ("1. long synthetic prompt", prompt_a),
-        ("2. exact same prompt", prompt_a),
-        ("3. same prefix, different ending", prompt_b),
+        ("1. first call", prompt_a),
+        ("2. same prompt again", prompt_a),
+        ("3. same start, different ending", prompt_b),
     ]
 
-    def _run_three_calls(
-        *,
-        include_keep_alive: bool = True,
-        include_num_ctx: bool = True,
-        include_format: bool = True,
-        include_think: bool = True,
-    ) -> Tuple[List[PrefixCacheCallResult], bool, bool]:
-        probe_calls: List[PrefixCacheCallResult] = []
-        eff_schema = schema if include_format else None
-        for label, prompt_text in specs:
-            res = _send_ollama_probe(
-                host=host,
-                model=model,
-                prompt=prompt_text,
-                system=system,
-                keep_alive=keep_alive,
-                num_ctx=num_ctx,
-                num_predict=num_predict,
-                temperature=temperature,
-                thinking=thinking,
-                schema=eff_schema,
-                include_keep_alive=include_keep_alive,
-                include_num_ctx=include_num_ctx,
-                include_think=include_think,
-                timeout_seconds=timeout_seconds,
-                transport=transport,
-                clock=clock,
-            )
-            res.label = label
-            probe_calls.append(res)
-        r_exact = _is_prefix_reused(probe_calls[0], probe_calls[1])
-        r_shared = _is_prefix_reused(probe_calls[0], probe_calls[2])
-        return probe_calls, r_exact, r_shared
+    calls: List[PrefixCacheCallResult] = []
+    for label, prompt_text in specs:
+        res = _send_ollama_probe(
+            host=host,
+            model=model,
+            prompt=prompt_text,
+            system=system,
+            keep_alive=keep_alive,
+            num_ctx=num_ctx,
+            num_predict=num_predict,
+            temperature=temperature,
+            thinking=thinking,
+            schema=schema,
+            timeout_seconds=timeout_seconds,
+            transport=transport,
+            clock=clock,
+        )
+        res.label = label
+        calls.append(res)
 
-    calls, reused_exact, reused_diff_end = _run_three_calls()
+    reused_exact = _is_prefix_reused(calls[0], calls[1])
+    reused_diff_end = _is_prefix_reused(calls[0], calls[2])
     prefix_reused = reused_exact or reused_diff_end
 
     if reused_exact and reused_diff_end:
         verdict = (
-            "YES — shared start was reused (prompt_eval_duration dropped on both the exact repeat "
-            "and the shared-prefix prompt with a different ending)."
+            "Yes — prefix reuse worked (prompt-processing seconds dropped on both the exact repeat "
+            "and the shared start with a different ending)."
         )
     elif reused_exact and not reused_diff_end:
         verdict = (
-            "PARTIAL — exact repeated prompt was faster, "
-            "but the shared start was NOT reused when the ending changed."
+            "Partial — exact repeated prompt was faster, "
+            "but prefix reuse did NOT work when the ending changed."
         )
     elif reused_diff_end:
         verdict = (
-            "YES — shared start was reused when the ending changed "
-            "(prompt_eval_duration dropped substantially on call 3)."
+            "Yes — prefix reuse worked when the ending changed "
+            "(prompt-processing seconds dropped substantially on call 3)."
         )
     else:
         verdict = (
-            "NO — shared start was NOT reused "
+            "No — prefix reuse did NOT work "
             "(calls 2 and 3 took similar prompt-processing seconds as call 1)."
         )
-
-    option_ablations: List[PrefixOptionAblation] = []
-    culprit_options: List[str] = []
-    if run_option_ablations and not reused_diff_end:
-        if on_ablation_start is not None:
-            on_ablation_start()
-        ablation_configs = [
-            ("num_ctx", {"include_num_ctx": False}),
-            ("format", {"include_format": False}),
-            ("keep_alive", {"include_keep_alive": False}),
-            ("think", {"include_think": False}),
-        ]
-        for opt_name, kw in ablation_configs:
-            ab_calls, ab_exact, ab_shared = _run_three_calls(**kw)
-            restored = ab_shared or (not reused_exact and ab_exact)
-            if ab_shared:
-                culprit_options.append(opt_name)
-            option_ablations.append(
-                PrefixOptionAblation(
-                    removed_option=opt_name,
-                    calls=ab_calls,
-                    reused_exact_repeat=ab_exact,
-                    reused_shared_prefix=ab_shared,
-                    restored_reuse=restored,
-                )
-            )
 
     return PrefixCacheCheckReport(
         model=model,
@@ -1162,8 +1143,6 @@ def run_prefix_cache_check(
         prefix_reused=prefix_reused,
         verdict=verdict,
         step=step,
-        option_ablations=option_ablations,
-        culprit_options=culprit_options,
     )
 
 
@@ -1256,7 +1235,6 @@ __all__ = [
     "PREFIX_CACHE_OPTION_DIFFERENCES",
     "PrefixCacheCallResult",
     "PrefixCacheCheckReport",
-    "PrefixOptionAblation",
     "PromptPrefixDiagnostics",
     "QuoteDebugEntry",
     "analyze_prompt_prefixes",
