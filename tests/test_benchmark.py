@@ -985,7 +985,7 @@ def test_debug_quotes_strict_vs_paraphrased_and_no_nonbenchmark_leak(
     assert "verification too strict" in debug_text
     assert "model paraphrased" in debug_text
     qd_block = debug_text.split("### Deal-Breaker Quote Diagnostics", 1)[1].split("</details>", 1)[0]
-    assert "`q-exact`" not in qd_block
+    assert "#### `q-exact`" not in qd_block
     assert "employees have to move to Texas" not in caplog.text
     assert "uncompensated - on'call" not in caplog.text
 

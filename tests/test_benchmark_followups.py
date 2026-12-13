@@ -795,7 +795,8 @@ def test_debug_quotes_source_attribution_and_few_shot_overlaps(tmp_path: Path):
         locations=["Berlin"],
         summary="Backend engineer in Europe.",
     )
-    few_shot_quote = FEW_SHOT_EXAMPLES[2]["output"]["deal_breaker_quote"]
+    db_example = next(ex for ex in FEW_SHOT_EXAMPLES if ex["output"]["deal_breaker_found"])
+    few_shot_quote = db_example["output"]["deal_breaker_quote"]
     other_job_phrase = "strictly requires relocating permanently to Tokyo Japan headquarters"
 
     jobs = [
@@ -861,7 +862,7 @@ def test_debug_quotes_source_attribution_and_few_shot_overlaps(tmp_path: Path):
     assert by_id["j-from-other"].quote_source_detail == "j-other-src"
 
     assert by_id["j-from-fewshot"].quote_source_kind == "few-shot example"
-    assert "Example 3" in by_id["j-from-fewshot"].quote_source_detail
+    assert db_example["label"] in by_id["j-from-fewshot"].quote_source_detail
 
     assert by_id["j-from-profile"].quote_source_kind == "profile entry"
     assert "mandatory on-call rotation every month" in by_id["j-from-profile"].quote_source_detail
@@ -876,10 +877,10 @@ def test_debug_quotes_source_attribution_and_few_shot_overlaps(tmp_path: Path):
     assert "Few-Shot Examples Sharing >=6 Consecutive Words With Benchmark Jobs" in rep_txt
     assert "`j-ov`" in rep_txt
 
-    # Real synthetic benchmark dataset check: Example 3 vs bench-07 overlap is surfaced automatically
+    # Real synthetic benchmark dataset check: zero >=6-word overlaps with rewritten few-shot examples
     _, real_jobs, _ = load_benchmark_dataset(benchmarks_dir=Path("benchmarks"), split="all")
     overlaps = find_few_shot_job_overlaps(real_jobs, min_consecutive_words=6)
-    assert any("Example 3" in ov.example_label and ov.job_id == "bench-07" and ov.shared_word_count >= 6 for ov in overlaps)
+    assert overlaps == []
 
 
 # ---------------------------------------------------------------------------

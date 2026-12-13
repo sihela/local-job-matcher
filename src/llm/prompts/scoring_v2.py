@@ -17,68 +17,125 @@ SYSTEM_INSTRUCTION = (
     "Always respond strictly with valid JSON conforming to the schema."
 )
 
-# Synthetic few-shot examples (strong match, weak match, verified deal-breaker, negated deal-breaker mention)
+_PERSONA_PROFILE_BULLETS = (
+    "- Target Titles: Frontend Developer, UI Engineer\n"
+    "- Skills: React, TypeScript, CSS, HTML, Jest, GraphQL, Webpack\n"
+    "- Years of Experience: 6\n"
+    "- Seniority: Senior\n"
+    "- Locations: Lisbon, Portugal, Remote - EU\n"
+    "- Remote Preference: remote\n"
+    "- Deal Breakers: mandatory travel, weekend work\n"
+    "- Summary: Senior frontend developer (6 yrs) building React, TypeScript, and CSS web apps."
+)
+
+# Synthetic few-shot examples:
+# (a) strong match (high/high/high)
+# (b) mixed (skills high, seniority low ~10 yrs vs 6, location medium)
+# (c) weak match (low/low/low)
+# (d) verified deal-breaker (travel required most weeks vs profile "mandatory travel")
+# (e) negated mention ("no weekend work" -> no deal-breaker)
 FEW_SHOT_EXAMPLES: Tuple[Dict[str, Any], ...] = (
     {
         "label": "Example 1 (Strong Match - illustration only)",
-        "profile_summary": "Target Titles: Backend Engineer | Skills: Python, PostgreSQL, Docker | Seniority: Mid-Level (4 yrs) | Locations: Remote | Remote Preference: remote | Deal Breakers: unpaid overtime",
-        "job_summary": "Title: Backend Python Engineer | Company: Example Corp | Location: Remote | Description: Build APIs with Python, PostgreSQL, and Docker. 3+ years experience.",
+        "profile_summary": _PERSONA_PROFILE_BULLETS,
+        "job_summary": (
+            "Title: Senior Frontend Developer | Company: Azulejo Acoustics | Location: Remote - EU | Remote: Yes\n"
+            "Azulejo Acoustics builds browser audio mixing tools for independent sound designers. "
+            "We need a Senior Frontend Developer with 5 to 7 years of experience in React, TypeScript, CSS, HTML, and Jest. "
+            "This role is fully remote across EU time zones with predictable weekday hours."
+        ),
         "output": {
             "skills_match": "high",
             "seniority_match": "high",
             "location_ok": "high",
-            "evidence": "Job requires Python, PostgreSQL, Docker and 3+ years experience for a remote backend role, directly aligning with candidate's 4 years and core stack.",
-            "matched_skills": ["Python", "PostgreSQL", "Docker"],
+            "evidence": "Asks 5-7 years in React, TypeScript, CSS, HTML, and Jest for Remote - EU, matching candidate's 6 years and stack.",
+            "matched_skills": ["React", "TypeScript", "CSS", "HTML", "Jest"],
             "missing_skills": [],
-            "reason": "Strong alignment on core backend stack, mid-level experience, and remote preference.",
+            "reason": "Strong fit on frontend skills, senior 6-year level, and EU remote work.",
             "deal_breaker_found": False,
             "deal_breaker_quote": "",
         },
     },
     {
-        "label": "Example 2 (Weak Match - illustration only)",
-        "profile_summary": "Target Titles: Backend Engineer | Skills: Python, PostgreSQL, Docker | Seniority: Mid-Level (4 yrs) | Locations: Berlin, Germany | Remote Preference: remote | Deal Breakers: unpaid overtime",
-        "job_summary": "Title: Staff Firmware Engineer | Company: Example Hardware | Location: Austin, TX (Onsite) | Description: 10+ years embedded C++ and RTOS firmware development onsite.",
+        "label": "Example 2 (Mixed Match - illustration only)",
+        "profile_summary": _PERSONA_PROFILE_BULLETS,
+        "job_summary": (
+            "Title: Principal Web Interface Architect | Company: Tejo Maritime Logistics | Location: Lisbon, Portugal | Remote: No\n"
+            "Tejo Maritime Logistics builds cargo dispatch portals for Atlantic shipping ports. "
+            "We require a Principal Web Interface Architect with 10+ years of leadership plus React, TypeScript, CSS, GraphQL, and Webpack. "
+            "Work is onsite five days per week at our Lisbon harbor office."
+        ),
+        "output": {
+            "skills_match": "high",
+            "seniority_match": "low",
+            "location_ok": "medium",
+            "evidence": "Requires React, TypeScript, CSS, GraphQL, and Webpack, but asks 10+ years Principal level (vs 6 yrs) and onsite Lisbon conflicts with remote.",
+            "matched_skills": ["React", "TypeScript", "CSS", "GraphQL", "Webpack"],
+            "missing_skills": [],
+            "reason": "Stack matches closely, though 10+ years Principal scope exceeds 6 years and onsite Lisbon conflicts with remote preference.",
+            "deal_breaker_found": False,
+            "deal_breaker_quote": "",
+        },
+    },
+    {
+        "label": "Example 3 (Weak Match - illustration only)",
+        "profile_summary": _PERSONA_PROFILE_BULLETS,
+        "job_summary": (
+            "Title: Staff Embedded Avionics Engineer | Company: Kansai Avionics Group | Location: Osaka, Japan | Remote: No\n"
+            "Kansai Avionics Group builds cockpit flight-control instruments for regional aircraft. "
+            "We seek a Staff Embedded Avionics Engineer with 11+ years in Ada, C, MISRA-C, ARINC 429, and DO-178C. "
+            "Relocation to work permanently onsite in our Osaka hangar is mandatory."
+        ),
         "output": {
             "skills_match": "low",
             "seniority_match": "low",
             "location_ok": "low",
-            "evidence": "Role demands 10+ years of embedded C++ and RTOS onsite in Austin, whereas candidate is mid-level in Python backend seeking remote work.",
+            "evidence": "Needs 11+ years Staff Ada, C, MISRA-C, ARINC 429, and DO-178C onsite in Osaka, outside candidate's skills, level, and locations.",
             "matched_skills": [],
-            "missing_skills": ["C++", "RTOS"],
-            "reason": "Mismatch across required embedded C++ skills, staff seniority, and onsite location.",
+            "missing_skills": ["Ada", "C", "MISRA-C", "ARINC 429", "DO-178C"],
+            "reason": "Mismatch across avionics skills, Staff 11+ year level, and mandatory Osaka relocation.",
             "deal_breaker_found": False,
             "deal_breaker_quote": "",
         },
     },
     {
-        "label": "Example 3 (Deal-Breaker Found - illustration only)",
-        "profile_summary": "Target Titles: Backend Engineer | Skills: Python, PostgreSQL, Docker | Seniority: Mid-Level (4 yrs) | Locations: Berlin, Germany | Remote Preference: hybrid | Deal Breakers: unpaid overtime, 24/7 on-call",
-        "job_summary": "Title: Backend Platform Engineer | Company: Example Cloud | Location: Berlin, Germany | Description: Build APIs with Python and PostgreSQL. Engineers join a mandatory 24/7 uncompensated on-call rotation and work unpaid overtime during releases.",
+        "label": "Example 4 (Deal-Breaker Found - illustration only)",
+        "profile_summary": _PERSONA_PROFILE_BULLETS,
+        "job_summary": (
+            "Title: Lead Frontend Engineer | Company: Vasco Solar Grid | Location: Remote - EU | Remote: Yes\n"
+            "Vasco Solar Grid provides photovoltaic telemetry consoles for rural solar farms across Iberia. "
+            "We want a Lead Frontend Engineer with 8 years of experience using React, TypeScript, CSS, GraphQL, and HTML. "
+            "Coding is remote within the EU, though client-site travel is required for most weeks to commission substations."
+        ),
         "output": {
             "skills_match": "high",
-            "seniority_match": "high",
+            "seniority_match": "medium",
             "location_ok": "high",
-            "evidence": "Python and PostgreSQL backend role in Berlin matches stack and level, but requires mandatory uncompensated 24/7 on-call and unpaid overtime.",
-            "matched_skills": ["Python", "PostgreSQL"],
+            "evidence": "Matches React, TypeScript, CSS, GraphQL, HTML and Remote - EU with 8 years asked (2 above 6), but requires weekly client travel.",
+            "matched_skills": ["React", "TypeScript", "CSS", "GraphQL", "HTML"],
             "missing_skills": [],
-            "reason": "Stack and location fit, but the posting triggers candidate deal-breakers on unpaid overtime and 24/7 on-call.",
+            "reason": "Skills and EU remote fit, though 8 years is slightly above 6 and weekly travel triggers the mandatory travel deal-breaker.",
             "deal_breaker_found": True,
-            "deal_breaker_quote": "mandatory 24/7 uncompensated on-call rotation and work unpaid overtime",
+            "deal_breaker_quote": "client-site travel is required for most weeks",
         },
     },
     {
-        "label": "Example 4 (Negated Mention Is Not a Deal-Breaker - illustration only)",
-        "profile_summary": "Target Titles: Backend Engineer | Skills: Python, PostgreSQL, Docker | Seniority: Mid-Level (4 yrs) | Locations: Berlin, Germany | Remote Preference: hybrid | Deal Breakers: unpaid overtime, on-call rotation",
-        "job_summary": "Title: Python Service Engineer | Company: Example Analytics | Location: Berlin, Germany | Description: Maintain Python and PostgreSQL microservices in Berlin with no on-call rotation and zero unpaid overtime.",
+        "label": "Example 5 (Negated Mention Is Not a Deal-Breaker - illustration only)",
+        "profile_summary": _PERSONA_PROFILE_BULLETS,
+        "job_summary": (
+            "Title: Frontend Product Engineer | Company: Lusitana EdTech Studio | Location: Lisbon, Portugal | Remote: Yes\n"
+            "Lusitana EdTech Studio builds interactive reading quizzes for secondary schools. "
+            "We are hiring a Frontend Product Engineer skilled in React, TypeScript, Go, and Kubernetes for interactive exercises. "
+            "Work is remote across EU time zones with flexible weekday schedules and no weekend work."
+        ),
         "output": {
-            "skills_match": "high",
-            "seniority_match": "high",
+            "skills_match": "medium",
+            "seniority_match": "medium",
             "location_ok": "high",
-            "evidence": "Role uses Python and PostgreSQL in Berlin and explicitly confirms no on-call rotation and zero unpaid overtime.",
-            "matched_skills": ["Python", "PostgreSQL"],
-            "missing_skills": [],
-            "reason": "Strong stack and location fit, and deal-breakers are explicitly negated in the posting.",
+            "evidence": "Half of required skills (React, TypeScript) match while Go and Kubernetes are missing; seniority unstated, EU remote fits, weekend work negated.",
+            "matched_skills": ["React", "TypeScript"],
+            "missing_skills": ["Go", "Kubernetes"],
+            "reason": "Partial skill match with unstated seniority and EU remote fit; posting explicitly states no weekend work.",
             "deal_breaker_found": False,
             "deal_breaker_quote": "",
         },
@@ -89,6 +146,20 @@ SCORING_PROMPT_TEMPLATE = """INSTRUCTIONS:
 Evaluate the fit between the Candidate Profile and the Job Details below.
 - The examples below are illustrations only. Do not copy skills or text from them.
 - Use "low", "medium", or "high" for skills_match, seniority_match, and location_ok.
+- General rule: if the posting does not say, choose "medium"; never invent requirements.
+- Rating rubric:
+  - skills_match:
+    high = most required skills are in the candidate's Skills list.
+    medium = about half of required skills match (or none are clearly stated).
+    low = few or none of required skills match.
+  - seniority_match:
+    high = asks no more than ~1 year above candidate's Years of Experience and title/level fits Seniority (if Years is "Not specified", compare Seniority and Target Titles).
+    medium = ~2 to 3 years above, one level off, or posting omits years and level (or profile lacks basis).
+    low = 4+ years above, a higher title (Staff, Principal, Director) than candidate's Seniority, or clearly junior for a senior candidate.
+  - location_ok:
+    high = in one of candidate's Locations (compatible with Remote Preference), or remote within Locations (or "Any") when Remote Preference is remote, hybrid, or Flexible.
+    medium = listed city in Locations conflicts with Remote Preference (e.g. onsite vs remote/hybrid), or location/remote policy is unclear.
+    low = onsite or relocation required outside Locations (when not "Any"), or remote restricted to an unlisted region.
 - Keep "evidence" concise (max ~40 words) citing concrete facts from the profile and job text.
 - Only list skills in "matched_skills" that explicitly appear in the job text.
 - Check the Candidate Profile's "Deal Breakers" against the job posting. Deal-breakers are things the candidate refuses. A deal-breaker applies only if the job requires or includes it; a job that says it does NOT have it (for example 'no on-call') is fine — a negated mention (such as "no on-call rotation" or "zero unpaid overtime") is NOT a deal-breaker.
@@ -314,8 +385,8 @@ def format_few_shot_examples(evidence_first: bool = False) -> str:
         ordered_out = _order_example_output(ex["output"], evidence_first=evidence_first)
         blocks.append(
             f"{ex['label']}\n"
-            f"Profile: {ex['profile_summary']}\n"
-            f"Job: {ex['job_summary']}\n"
+            f"Profile:\n{ex['profile_summary']}\n"
+            f"Job:\n{ex['job_summary']}\n"
             f"Expected JSON: {json.dumps(ordered_out)}"
         )
     return "\n\n".join(blocks)

@@ -139,13 +139,13 @@ def test_compute_model_score_and_blended_final_score():
 
 
 def test_scoring_prompt_order_and_few_shot_examples():
-    assert len(FEW_SHOT_EXAMPLES) == 4
-    assert FEW_SHOT_EXAMPLES[0]["output"]["skills_match"] != FEW_SHOT_EXAMPLES[1]["output"]["skills_match"]
-    # Example 3 demonstrates a verified deal-breaker; Example 4 demonstrates a negated mention
-    assert FEW_SHOT_EXAMPLES[2]["output"]["deal_breaker_found"] is True
-    assert FEW_SHOT_EXAMPLES[2]["output"]["deal_breaker_quote"] != ""
-    assert FEW_SHOT_EXAMPLES[3]["output"]["deal_breaker_found"] is False
-    assert FEW_SHOT_EXAMPLES[3]["output"]["deal_breaker_quote"] == ""
+    assert len(FEW_SHOT_EXAMPLES) == 5
+    assert FEW_SHOT_EXAMPLES[0]["output"]["skills_match"] != FEW_SHOT_EXAMPLES[2]["output"]["skills_match"]
+    # Example 4 demonstrates a verified deal-breaker; Example 5 demonstrates a negated mention
+    assert FEW_SHOT_EXAMPLES[3]["output"]["deal_breaker_found"] is True
+    assert FEW_SHOT_EXAMPLES[3]["output"]["deal_breaker_quote"] != ""
+    assert FEW_SHOT_EXAMPLES[4]["output"]["deal_breaker_found"] is False
+    assert FEW_SHOT_EXAMPLES[4]["output"]["deal_breaker_quote"] == ""
 
     profile = CVProfile(
         target_titles=["Backend Engineer"],
@@ -548,14 +548,14 @@ def test_deal_breaker_prompt_wording_examples_and_prompt_version():
             assert out["deal_breaker_quote"] == ""
 
         # Few-shot profile_summary Deal Breakers use noun-phrase wording
-        db_part = ex["profile_summary"].split("Deal Breakers:", 1)[1].strip()
+        db_part = ex["profile_summary"].split("Deal Breakers:", 1)[1].splitlines()[0].strip()
         for item in [s.strip() for s in db_part.split(",") if s.strip()]:
             assert not item.startswith("No "), f"Example deal-breaker starts with No: {item!r}"
             assert not item.startswith("Requires "), f"Example deal-breaker starts with Requires: {item!r}"
 
-    # Prompt version must differ from pre-clarification hashes
-    assert compute_prompt_version(evidence_first=False) != "29c0db79fa11bbd0"
-    assert compute_prompt_version(evidence_first=True) != "0f7ca63d21787ba3"
+    # Prompt version must differ from prior prompt hashes
+    assert compute_prompt_version(evidence_first=False) not in {"29c0db79fa11bbd0", "5374b1a23cd1c7d4"}
+    assert compute_prompt_version(evidence_first=True) not in {"0f7ca63d21787ba3", "1159882dba7a4679"}
 
 
 def test_quote_verification_cache_invalidation_omit_explanations_and_reverify(temp_db: Database):
@@ -692,3 +692,153 @@ def test_quote_verification_cache_invalidation_omit_explanations_and_reverify(te
     assert res_reverified.unverified_deal_breaker is True
     assert res_reverified.deal_breaker_quote == ""
     assert res_reverified.model_score == 100
+
+
+
+def test_few_shot_examples_overlap_schema_variety_rubric_and_evidence_first():
+    import re
+    import yaml
+
+    def _norm_words(text: str) -> list[str]:
+        return re.findall(r"[a-z0-9]+", text.lower())
+
+    def _six_grams(text: str) -> set[str]:
+        w = _norm_words(text)
+        return {" ".join(w[i : i + 6]) for i in range(max(0, len(w) - 5))}
+
+    ref_sources: list[tuple[str, str]] = []
+    jobs_yaml = yaml.safe_load(Path("benchmarks/jobs.yaml").read_text(encoding="utf-8"))
+    for j in jobs_yaml:
+        ref_sources.append(
+            (
+                j["id"],
+                " ".join(str(j.get(k) or "") for k in ("title", "company", "location", "description")),
+            )
+        )
+    for prof_path in ("benchmarks/profile.benchmark.json", "examples/profile.example.json"):
+        pdata = json.loads(Path(prof_path).read_text(encoding="utf-8"))
+        flat = " ".join(
+            [
+                " ".join(pdata.get("target_titles", [])),
+                " ".join(pdata.get("skills", [])),
+                str(pdata.get("years_experience", "")),
+                str(pdata.get("seniority", "")),
+                " ".join(pdata.get("locations", [])),
+                str(pdata.get("remote_preference", "")),
+                " ".join(pdata.get("deal_breakers", [])),
+                str(pdata.get("summary", "")),
+            ]
+        )
+        ref_sources.append((prof_path, flat))
+
+    companies_yaml = yaml.safe_load(Path("data/companies.yaml").read_text(encoding="utf-8"))
+    company_slugs: list[str] = []
+    for src_cfg in (companies_yaml.get("sources") or {}).values():
+        company_slugs.extend(src_cfg.get("companies") or [])
+
+    schema_default = build_scoring_schema(evidence_first=False)
+    schema_ev_first = build_scoring_schema(evidence_first=True)
+    req_keys = set(schema_default["required"])
+    props = schema_default["properties"]
+
+    seen_levels = {"skills_match": set(), "seniority_match": set(), "location_ok": set()}
+    has_mixed = False
+
+    for ex in FEW_SHOT_EXAMPLES:
+        # 1. Bullet-list profile layout matching real prompt
+        for line_prefix in (
+            "- Target Titles:",
+            "- Skills:",
+            "- Years of Experience:",
+            "- Seniority:",
+            "- Locations:",
+            "- Remote Preference:",
+            "- Deal Breakers:",
+            "- Summary:",
+        ):
+            assert line_prefix in ex["profile_summary"]
+
+        # 2. No >= 6 consecutive word overlap with benchmark jobs or example/benchmark profiles
+        ex_combined = " ".join(
+            [
+                ex["profile_summary"],
+                ex["job_summary"],
+                ex["output"]["evidence"],
+                ex["output"]["reason"],
+                ex["output"]["deal_breaker_quote"],
+            ]
+        )
+        ex_grams = _six_grams(ex_combined)
+        for ref_name, ref_text in ref_sources:
+            overlap = ex_grams & _six_grams(ref_text)
+            assert not overlap, f"Overlap >=6 words between {ex['label']} and {ref_name}: {sorted(overlap)}"
+
+        # 3. No company names from data/companies.yaml
+        for slug in company_slugs:
+            assert not re.search(rf"\b{re.escape(slug.lower())}\b", ex["job_summary"].lower())
+
+        # 4. Schema validation, verbatim deal-breaker quote, and matched_skills present in job text
+        out = ex["output"]
+        assert set(out.keys()) == req_keys
+        for rating_field in ("skills_match", "seniority_match", "location_ok"):
+            assert out[rating_field] in props[rating_field]["enum"]
+            seen_levels[rating_field].add(out[rating_field])
+        if len({out["skills_match"], out["seniority_match"], out["location_ok"]}) > 1:
+            has_mixed = True
+
+        assert isinstance(out["evidence"], str) and len(out["evidence"]) <= props["evidence"]["maxLength"]
+        assert isinstance(out["reason"], str) and len(out["reason"]) <= props["reason"]["maxLength"]
+        assert isinstance(out["matched_skills"], list) and len(out["matched_skills"]) <= props["matched_skills"]["maxItems"]
+        assert isinstance(out["missing_skills"], list) and len(out["missing_skills"]) <= props["missing_skills"]["maxItems"]
+        assert isinstance(out["deal_breaker_found"], bool)
+        assert isinstance(out["deal_breaker_quote"], str) and len(out["deal_breaker_quote"]) <= props["deal_breaker_quote"]["maxLength"]
+
+        for skill in out["matched_skills"]:
+            assert re.search(rf"\b{re.escape(skill.lower())}\b", ex["job_summary"].lower())
+
+        if out["deal_breaker_found"]:
+            assert out["deal_breaker_quote"] in ex["job_summary"]
+        else:
+            assert out["deal_breaker_quote"] == ""
+
+    # 5. All rating enum levels appear for each rating + at least one mixed example
+    for rating_field, levels in seen_levels.items():
+        assert levels == {"low", "medium", "high"}, f"{rating_field} missing enum levels: {levels}"
+    assert has_mixed
+
+    # 6. Rubric in prompt + evidence_first schema/example consistency
+    profile = CVProfile(target_titles=["Frontend Developer"], skills=["React"], summary="Dev")
+    job = Job(
+        id="j-rubric",
+        title="Frontend Developer",
+        company="Synthetic Test Co",
+        location="Remote",
+        remote=True,
+        description="React role.",
+        url="https://example.com/rubric",
+        source="greenhouse",
+    )
+    prompt_default = build_scoring_prompt(profile, job, "React role.", evidence_first=False)
+    prompt_ev_first = build_scoring_prompt(profile, job, "React role.", evidence_first=True)
+    for rubric_phrase in (
+        "Rating rubric:",
+        "skills_match:",
+        "seniority_match:",
+        "location_ok:",
+        'never invent requirements',
+        "illustrations only",
+    ):
+        assert rubric_phrase in prompt_default
+        assert rubric_phrase in prompt_ev_first
+
+    default_order = list(schema_default["properties"].keys())
+    ev_first_order = list(schema_ev_first["properties"].keys())
+    assert ev_first_order[0] == "evidence"
+    assert default_order[0] == "skills_match"
+
+    for m in re.finditer(r"Expected JSON: (\{.*?\})(?:\n|$)", prompt_default):
+        parsed = json.loads(m.group(1))
+        assert list(parsed.keys()) == default_order
+    for m in re.finditer(r"Expected JSON: (\{.*?\})(?:\n|$)", prompt_ev_first):
+        parsed = json.loads(m.group(1))
+        assert list(parsed.keys()) == ev_first_order
