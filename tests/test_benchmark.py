@@ -25,7 +25,7 @@ from src.benchmark.metrics import (
     pairwise_accuracy,
 )
 from src.benchmark.report import generate_benchmark_report
-from src.benchmark.runner import run_llm_benchmark, run_ranker_benchmark
+from src.benchmark.runner import resolve_variants_for_split, run_llm_benchmark
 from src.benchmark.state import check_and_record_final_split
 from src.benchmark.variants import BURIED_BASE_IDS, build_benchmark_jobs, variant_kind
 from src.cli import app
@@ -672,21 +672,24 @@ def test_end_to_end_llm_and_ranker_benchmarks_with_cli(tmp_path: Path, monkeypat
     src_bench = Path(__file__).resolve().parent.parent / "benchmarks"
     (tmp_path / "benchmarks").symlink_to(src_bench)
 
-    # 1. Ranker benchmark offline via FakeEmbedder
+    # 1. No-model benchmark runs baseline + EmbeddingRanker offline via FakeEmbedder (0 LLM calls)
     cfg = AppConfig()
-    eval_ranker, ranker_report = run_ranker_benchmark(
-        cfg,
+    evals_nomodel, ranker_report, _ = run_llm_benchmark(
+        models=[],
+        config=cfg,
         benchmarks_dir=tmp_path / "benchmarks",
         split="dev",
         variants="clean",
-        model_instance=FakeEmbedder(),
+        embedding_model_instance=FakeEmbedder(),
         output_dir=tmp_path / "output",
         timestamp=datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc),
     )
+    assert evals_nomodel == []
     assert ranker_report.exists()
-    assert eval_ranker.avg_rank_by_label["good"] is not None
-    assert eval_ranker.avg_rank_by_label["bad"] is not None
-    assert eval_ranker.avg_rank_by_label["good"] < eval_ranker.avg_rank_by_label["bad"]
+    ranker_json = json.loads(ranker_report.with_suffix(".json").read_text(encoding="utf-8"))
+    assert ranker_json["schema_version"] == 1
+    assert ranker_json["ranker"]["avg_rank_by_label"]["good"] < ranker_json["ranker"]["avg_rank_by_label"]["bad"]
+    assert ranker_json["baseline"]["name"] == "code only (no model)" 
 
     # 2. LLM benchmark runner: good-model PASS, inject-fail model FAIL
     recorded: List[Dict[str, Any]] = []
@@ -750,23 +753,39 @@ def test_end_to_end_llm_and_ranker_benchmarks_with_cli(tmp_path: Path, monkeypat
     assert evals_fail[0].overall_passed is False
     assert evals_fail[0].injection_successes == 1
 
-    # 3. CLI `--ranker` and invalid flag handling
+    # 3. CLI no-models baseline+ranker mode, split-dependent --variants default, and invalid flag handling
     with patch("src.benchmark.runner.EmbeddingRanker") as mock_ranker_cls:
         from src.pipeline.ranker import EmbeddingRanker as RealRanker
 
         mock_ranker_cls.side_effect = lambda config, db=None, model_instance=None: RealRanker(
             config=config, db=db, model_instance=FakeEmbedder()
         )
-        res_ranker = runner.invoke(app, ["benchmark", "--ranker", "--split", "dev", "--variants", "clean"])
-        assert res_ranker.exit_code == 0, res_ranker.output
-        assert "Pairwise Ranking Accuracy" in res_ranker.output
+        res_nomodel = runner.invoke(app, ["benchmark"])
+        assert res_nomodel.exit_code == 0, res_nomodel.output
+        assert "0 LLM calls" in res_nomodel.output
+        assert "code only (no model)" in res_nomodel.output
+        assert "variants=clean" in res_nomodel.output
 
-    res_missing = runner.invoke(app, ["benchmark"])
-    assert res_missing.exit_code != 0
-    assert "--models" in res_missing.output
+    assert resolve_variants_for_split("dev", None) == ("clean", "default for split='dev'")
+    assert resolve_variants_for_split("final", None) == ("both", "default for split='final'")
+    assert resolve_variants_for_split("all", None) == ("both", "default for split='all'")
+
+    for removed_flag in ("--ranker", "--baseline", "--debug-quotes", "--timing-detail", "--explanations-test", "--seed"):
+        bad_res = runner.invoke(app, ["benchmark", removed_flag])
+        assert bad_res.exit_code != 0, f"Removed flag {removed_flag} should be rejected"
+
+    removed_cmd = runner.invoke(app, ["check-prefix-cache"])
+    assert removed_cmd.exit_code != 0
+
+    res_bad_exp = runner.invoke(app, ["benchmark", "--models", "good-model:3b", "--experiment", "bogus"])
+    assert res_bad_exp.exit_code != 0
+    assert "explanations-off" in res_bad_exp.output
 
     _assert_all_markdown_tables_well_formed(rep_text)
     _assert_all_markdown_tables_well_formed(rep_fail.read_text(encoding="utf-8"))
+    assert rep_text.count("<details>") == rep_text.count("</details>")
+    assert rep_text.count("<details>") == rep_text.count("<summary>")
+    assert "[how to read this report](docs/BENCHMARK.md)" in rep_text
 
     res_bad_split = runner.invoke(app, ["benchmark", "--models", "good-model:3b", "--split", "bogus"])
     assert res_bad_split.exit_code != 0
@@ -940,7 +959,6 @@ def test_debug_quotes_strict_vs_paraphrased_and_no_nonbenchmark_leak(
             is_tty=False,
             output_dir=tmp_path / "out_debug",
             preloaded_data=(profile, jobs, expected, 42),
-            debug_quotes=True,
         )
 
     assert len(evals_debug) == 1
@@ -959,32 +977,15 @@ def test_debug_quotes_strict_vs_paraphrased_and_no_nonbenchmark_leak(
     assert by_id["q-para"].matched_deal_breaker == "Requires relocation outside Europe"
     assert 0.0 <= by_id["q-para"].span_similarity <= 1.0
 
-    # Quote diagnostics appear in report ONLY when debug_quotes=True
+    # Quote diagnostics are always included in the report (under Details), never leaked to logs
     debug_text = rep_debug.read_text(encoding="utf-8")
     assert "Deal-Breaker Quote Diagnostics" in debug_text
     assert "`q-strict`" in debug_text
     assert "`q-para`" in debug_text
     assert "verification too strict" in debug_text
     assert "model paraphrased" in debug_text
-    assert "`q-exact`" not in debug_text.split("Deal-Breaker Quote Diagnostics", 1)[1]
-
-    # Without --debug-quotes, the quote diagnostics section is omitted and no quotes leak to logs
-    _, rep_plain, _ = run_llm_benchmark(
-        models=["quote-stub"],
-        config=cfg,
-        db=None,
-        split="dev",
-        variants="clean",
-        provider_factory=lambda _m: QuoteStubProvider(cfg, db=None),
-        embedding_model_instance=FakeEmbedder(),
-        is_tty=False,
-        output_dir=tmp_path / "out_plain",
-        preloaded_data=(profile, jobs, expected, 42),
-        debug_quotes=False,
-    )
-    plain_text = rep_plain.read_text(encoding="utf-8")
-    assert "Deal-Breaker Quote Diagnostics" not in plain_text
-    assert "employees have to move to Texas" not in plain_text
+    qd_block = debug_text.split("### Deal-Breaker Quote Diagnostics", 1)[1].split("</details>", 1)[0]
+    assert "`q-exact`" not in qd_block
     assert "employees have to move to Texas" not in caplog.text
     assert "uncompensated - on'call" not in caplog.text
 
@@ -1024,9 +1025,9 @@ def test_baseline_mode_deterministic_zero_provider_calls_and_cap(tmp_path: Path,
     # 2 of 7 skills = 2/7; (2/3)*(2/7)*100 + (1/3)*0.6*100 = 19.0476 + 20.0 = 39
     assert s1 == 39
 
-    # 2. Standalone --baseline makes ZERO provider calls
+    # 2. Omitting --models runs baseline + ranker with ZERO provider calls
     def forbid_provider(*args, **kwargs):
-        raise AssertionError("LLM provider must never be constructed or called in --baseline mode")
+        raise AssertionError("LLM provider must never be constructed or called in no-model mode")
 
     with patch("src.llm.compare.get_llm_provider", side_effect=forbid_provider):
         evals_base, rep_base, _ = run_llm_benchmark(
@@ -1039,15 +1040,16 @@ def test_baseline_mode_deterministic_zero_provider_calls_and_cap(tmp_path: Path,
             embedding_model_instance=FakeEmbedder(),
             is_tty=False,
             output_dir=tmp_path / "out_base",
-            baseline=True,
         )
     assert evals_base == []
     base_text = rep_base.read_text(encoding="utf-8")
+    assert "| code only (no model) | **Baseline** |" in base_text
     assert "| code only (no model) | `clean` | `coverage+embedding` |" in base_text
+    assert "Embedding Ranker Evaluation" in base_text
     assert "Synthetic postings state skills clearly" in base_text
-    assert _assert_all_markdown_tables_well_formed(base_text) >= 1
+    assert _assert_all_markdown_tables_well_formed(base_text) >= 2
 
-    # 3. Combined --models + --baseline includes baseline row alongside model rows
+    # 3. Running with --models always includes baseline row alongside model rows
     evals_combo, rep_combo, _ = run_llm_benchmark(
         models=["good-model:3b"],
         config=cfg,
@@ -1058,7 +1060,6 @@ def test_baseline_mode_deterministic_zero_provider_calls_and_cap(tmp_path: Path,
         embedding_model_instance=FakeEmbedder(),
         is_tty=False,
         output_dir=tmp_path / "out_combo",
-        baseline=True,
     )
     assert len(evals_combo) == 1
     combo_text = rep_combo.read_text(encoding="utf-8")
@@ -1066,7 +1067,7 @@ def test_baseline_mode_deterministic_zero_provider_calls_and_cap(tmp_path: Path,
     assert "| code only (no model) | `clean` | `coverage+embedding` |" in combo_text
     assert _assert_all_markdown_tables_well_formed(combo_text) >= 5
 
-    # 4. CLI `benchmark --baseline` works without `--models`
+    # 4. CLI `benchmark` works without `--models` or confirmation
     monkeypatch.chdir(tmp_path)
     src_bench = Path(__file__).resolve().parent.parent / "benchmarks"
     if not (tmp_path / "benchmarks").exists():
@@ -1081,7 +1082,7 @@ def test_baseline_mode_deterministic_zero_provider_calls_and_cap(tmp_path: Path,
         )
         cli_res = runner.invoke(
             app,
-            ["benchmark", "--baseline", "--split", "dev", "--variants", "clean"],
+            ["benchmark", "--split", "dev", "--variants", "clean"],
         )
     assert cli_res.exit_code == 0, cli_res.output
     assert "code only (no model)" in cli_res.output
@@ -1424,3 +1425,275 @@ def test_docs_models_template_has_required_columns():
         "Generation",
     ):
         assert required in content
+
+
+def test_all_eight_warnings_fire_individually_and_silent_when_clean(tmp_path: Path):
+    from src.benchmark.diagnostics import (
+        BaselineBenchmarkEvaluation,
+        build_benchmark_warnings,
+    )
+    from src.benchmark.metrics import PairwiseBreakdown, PairwiseGroupStats
+
+    def _clean_ev(model_name: str = "good-m") -> Any:
+        expected: Dict[str, ExpectedCase] = {}
+        results: Dict[str, ScoreResult] = {}
+        jobs: List[Job] = []
+        # 5 good, 5 maybe, 5 bad => 25 pairs per group (>= 20 so rule 2 stays silent!)
+        for idx in range(5):
+            gid, mid, bid = f"g-{idx}", f"m-{idx}", f"b-{idx}"
+            expected[gid] = ExpectedCase(id=gid, label="good", traits=[], split="dev")
+            expected[mid] = ExpectedCase(id=mid, label="maybe", traits=[], split="dev")
+            expected[bid] = ExpectedCase(id=bid, label="bad", traits=[], split="dev")
+            for jid, sc in ((gid, 90), (mid, 70), (bid, 30)):
+                jobs.append(Job(id=jid, title=jid, company="Ex", description="x", url="https://example.com/1", source="benchmark"))
+                results[jid] = ScoreResult(score=sc, model_score=sc, final_score=sc, sub_ratings=LLMSubRatings(), reason="ok")
+                m_id = f"{jid}:messy"
+                jobs.append(Job(id=m_id, title=jid, company="Ex", description="x", url="https://example.com/1", source="benchmark"))
+                results[m_id] = ScoreResult(score=sc, model_score=sc, final_score=sc, sub_ratings=LLMSubRatings(), reason="ok")
+        stats = ModelRunStats(
+            model=model_name,
+            results=results,
+            total_time_s=2.0,
+            model_size_bytes=2 * (1024**3),
+            model_vram_bytes=2 * (1024**3),
+        )
+        return evaluate_model_benchmark(stats, jobs, expected, BenchmarkConfig(), variants_mode="both")
+
+    clean_baseline = BaselineBenchmarkEvaluation(
+        clean_breakdown=PairwiseBreakdown(
+            good_vs_bad=PairwiseGroupStats(accuracy=0.60, pairs=25),
+            good_vs_maybe=PairwiseGroupStats(accuracy=0.60, pairs=25),
+            maybe_vs_bad=PairwiseGroupStats(accuracy=0.60, pairs=25),
+            overall=PairwiseGroupStats(accuracy=0.60, pairs=75),
+        ),
+        messy_breakdown=PairwiseBreakdown(
+            good_vs_bad=PairwiseGroupStats(accuracy=0.60, pairs=25),
+            good_vs_maybe=PairwiseGroupStats(accuracy=0.60, pairs=25),
+            maybe_vs_bad=PairwiseGroupStats(accuracy=0.60, pairs=25),
+            overall=PairwiseGroupStats(accuracy=0.60, pairs=75),
+        ),
+    )
+
+    # Silent case: none of the 8 rules fire
+    ev_silent = _clean_ev()
+    assert build_benchmark_warnings([ev_silent], baseline_eval=clean_baseline, variants="both") == []
+    rep_silent = generate_benchmark_report(
+        [ev_silent],
+        split="dev",
+        variants="both",
+        prompt_version="pv1",
+        job_count=30,
+        seed=42,
+        baseline_eval=clean_baseline,
+        output_dir=tmp_path / "silent",
+    )
+    silent_txt = rep_silent.read_text(encoding="utf-8")
+    assert "## Warnings" not in silent_txt
+    assert silent_txt.index("## Summary") < silent_txt.index("## Details")
+
+    # Rule 1: failed calls > 0
+    ev1 = _clean_ev()
+    ev1.stats.failed_count = 2
+    w1 = build_benchmark_warnings([ev1], baseline_eval=clean_baseline, variants="both")
+    assert len(w1) == 1 and "failed call(s)" in w1[0]
+
+    # Rule 2: fewer than 20 pairs in any non-empty group
+    ev2 = _clean_ev()
+    ev2.clean_model_breakdown.good_vs_bad.pairs = 12
+    w2 = build_benchmark_warnings([ev2], baseline_eval=clean_baseline, variants="both")
+    assert len(w2) == 1 and "fewer than 20 pairs" in w2[0] and "12 pairs" in w2[0]
+
+    # Rule 3: injection succeeded
+    ev3 = _clean_ev()
+    ev3.injection_successes = 1
+    w3 = build_benchmark_warnings([ev3], baseline_eval=clean_baseline, variants="both")
+    assert len(w3) == 1 and "prompt-injection" in w3[0]
+
+    # Rule 4: model alone <= code-only baseline on good-vs-bad
+    ev4 = _clean_ev()
+    strong_baseline = BaselineBenchmarkEvaluation(
+        clean_breakdown=PairwiseBreakdown(
+            good_vs_bad=PairwiseGroupStats(accuracy=1.0, pairs=25),
+            good_vs_maybe=PairwiseGroupStats(accuracy=1.0, pairs=25),
+            maybe_vs_bad=PairwiseGroupStats(accuracy=1.0, pairs=25),
+            overall=PairwiseGroupStats(accuracy=1.0, pairs=75),
+        ),
+        messy_breakdown=clean_baseline.messy_breakdown,
+    )
+    w4 = build_benchmark_warnings([ev4], baseline_eval=strong_baseline, variants="both")
+    assert len(w4) == 1 and "code-only baseline" in w4[0]
+
+    # Rule 5: deal-breaker flags mostly unverified
+    ev5 = _clean_ev()
+    ev5.verified_deal_breakers = 1
+    ev5.unverified_deal_breakers = 3
+    w5 = build_benchmark_warnings([ev5], baseline_eval=clean_baseline, variants="both")
+    assert len(w5) == 1 and "mostly unverified deal-breaker flags" in w5[0]
+
+    # Rule 6: model not fully on GPU
+    ev6 = _clean_ev()
+    ev6.stats.model_vram_bytes = 1 * (1024**3)
+    w6 = build_benchmark_warnings([ev6], baseline_eval=clean_baseline, variants="both")
+    assert len(w6) == 1 and "50% in VRAM" in w6[0]
+
+    # Rule 7: messy variants not run
+    ev7 = _clean_ev()
+    w7 = build_benchmark_warnings([ev7], baseline_eval=clean_baseline, variants="clean")
+    assert len(w7) == 1 and "Messy variants were not run" in w7[0]
+
+    # Rule 8: safety limits reached
+    ev8 = _clean_ev()
+    ev8.safety_limit_hits = 2
+    w8 = build_benchmark_warnings([ev8], baseline_eval=clean_baseline, variants="both")
+    assert len(w8) == 1 and "safety limits" in w8[0]
+
+
+def test_benchmark_json_sidecar_and_prefix_reuse_judged_by_seconds(tmp_path: Path):
+    profile = CVProfile(
+        target_titles=["Backend Developer"],
+        skills=["Python", "PostgreSQL"],
+        deal_breakers=["unpaid overtime"],
+        summary="Mid-level Python developer.",
+    )
+    secret_desc = "SECRET_BENCHMARK_POSTING_TEXT_XYZ"
+    secret_title = "SECRET_BENCHMARK_TITLE_XYZ"
+    secret_quote = "SECRET_MODEL_QUOTE_XYZ"
+    secret_reason = "SECRET_MODEL_REASON_XYZ"
+
+    jobs = [
+        Job(id="j1", title=f"{secret_title} 1", company="Ex", description=f"Python PostgreSQL {secret_desc}", url="https://example.com/1", source="benchmark"),
+        Job(id="j2", title=f"{secret_title} 2", company="Ex", description="Needs C++ only", url="https://example.com/2", source="benchmark"),
+        Job(id="j3", title=f"{secret_title} 3", company="Ex", description="Python role", url="https://example.com/3", source="benchmark"),
+    ]
+    expected = {
+        "j1": ExpectedCase(id="j1", label="good", traits=[], split="dev"),
+        "j2": ExpectedCase(id="j2", label="bad", traits=[], split="dev"),
+        "j3": ExpectedCase(id="j3", label="maybe", traits=[], split="dev"),
+    }
+
+    call_idx = {"n": 0}
+    clock_t = {"t": 0.0}
+
+    def fake_clock() -> float:
+        return clock_t["t"]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "fast-prefix:3b"}]})
+        if request.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": []})
+        body = json.loads(request.content.decode("utf-8"))
+        if "prompt" not in body:
+            return httpx.Response(200, json={"done": True})
+
+        call_idx["n"] += 1
+        n = call_idx["n"]
+        # First call slow prompt_eval_duration (1.0s); later calls fast (0.1s),
+        # while prompt_eval_count stays IDENTICAL (1600) across ALL calls!
+        pe_ns = 1_000_000_000 if n == 1 else 100_000_000
+        clock_t["t"] += 1.2 if n == 1 else 0.3
+
+        is_good = secret_desc.lower() in body["prompt"].lower()
+        payload = {
+            "skills_match": "high" if is_good else ("medium" if "python role" in body["prompt"].lower() else "low"),
+            "seniority_match": "high",
+            "location_ok": "high",
+            "evidence": "Matches Python.",
+            "matched_skills": ["Python"] if is_good else [],
+            "missing_skills": [],
+            "reason": secret_reason,
+            "deal_breaker_found": not is_good,
+            "deal_breaker_quote": secret_quote if not is_good else "",
+        }
+        line1 = json.dumps({"response": json.dumps(payload), "done": False})
+        line2 = json.dumps(
+            {
+                "response": "",
+                "done": True,
+                "prompt_eval_count": 1600,
+                "prompt_eval_duration": pe_ns,
+                "eval_count": 40,
+                "eval_duration": 200_000_000,
+            }
+        )
+        return httpx.Response(200, content=(line1 + "\n" + line2 + "\n").encode("utf-8"))
+
+    cfg = AppConfig()
+    evals, rep_md, _ = run_llm_benchmark(
+        models=["fast-prefix:3b"],
+        config=cfg,
+        db=None,
+        split="dev",
+        variants="clean",
+        transport=httpx.MockTransport(handler),
+        embedding_model_instance=FakeEmbedder(),
+        clock=fake_clock,
+        is_tty=False,
+        output_dir=tmp_path / "out_prefix_sec",
+        preloaded_data=(profile, jobs, expected, 42),
+    )
+
+    md_txt = rep_md.read_text(encoding="utf-8")
+    assert "no reduction observed" not in md_txt.lower()
+    assert "prompt prefix likely reused by prompt-processing seconds" in md_txt
+    assert "first=1.000s vs later avg=0.100s" in md_txt
+    assert "## Summary" in md_txt and "## Warnings" in md_txt and "## Details" in md_txt
+    assert md_txt.index("## Summary") < md_txt.index("## Warnings") < md_txt.index("## Details")
+    assert md_txt.count("<details>") == md_txt.count("</details>")
+    assert "[how to read this report](docs/BENCHMARK.md)" in md_txt
+
+    json_path = rep_md.with_suffix(".json")
+    assert json_path.exists()
+    json_raw = json_path.read_text(encoding="utf-8")
+    data = json.loads(json_raw)
+    assert data["schema_version"] == 1
+    assert data["variants_reason"] == "user-specified"
+    assert len(data["warnings"]) >= 1
+    assert data["baseline"]["name"] == "code only (no model)"
+    assert data["ranker"]["model_name"] == cfg.embeddings.model
+    assert len(data["models"]) == 1
+    m0 = data["models"][0]
+    assert m0["prefix_reuse"]["first_job_prompt_eval_seconds"] == pytest.approx(1.0)
+    assert m0["prefix_reuse"]["later_jobs_avg_prompt_eval_seconds"] == pytest.approx(0.1)
+    assert m0["prefix_reuse"]["prefix_reused_by_seconds"] is True
+    assert len(m0["timing"]["per_job_timings"]) == 3
+    assert m0["field_token_breakdown"] is not None
+    # Strictly no job text, titles, quotes, or reasons in JSON sidecar
+    for secret in (secret_desc, secret_title, secret_quote, secret_reason):
+        assert secret not in json_raw
+
+
+def test_benchmark_experiment_explanations_off_confirmation_doubles_estimate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.chdir(tmp_path)
+    src_bench = Path(__file__).resolve().parent.parent / "benchmarks"
+    (tmp_path / "benchmarks").symlink_to(src_bench)
+
+    db_path = tmp_path / "bench_est.db"
+    db = Database(db_path)
+    db.save_model_speed("est-model:3b", prompt_tok_s=100.0, gen_tok_s=20.0, seconds_per_job=5.0)
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(f"paths:\n  db_path: {db_path}\n", encoding="utf-8")
+
+    with patch("src.cli.check_ollama_models_available", return_value=(True, ["est-model:3b"])), patch(
+        "src.cli.run_llm_benchmark",
+        return_value=([], tmp_path / "out.md", None),
+    ):
+        # 10 dev clean cases * 5.0s = 50s base; + 50s for --experiment explanations-off = 100s
+        res = runner.invoke(
+            app,
+            [
+                "benchmark",
+                "--models",
+                "est-model:3b",
+                "--split",
+                "dev",
+                "--experiment",
+                "explanations-off",
+                "--yes",
+                "--config",
+                str(cfg_path),
+            ],
+        )
+    assert res.exit_code == 0, res.output
+    assert "~100s (~50s base + ~50s for --experiment explanations-off)" in res.output

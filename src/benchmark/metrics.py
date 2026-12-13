@@ -754,7 +754,7 @@ class RankerJobEntry:
 
 @dataclass
 class RankerBenchmarkEvaluation:
-    """Aggregate benchmark metrics for the embedding ranker alone (--ranker)."""
+    """Aggregate benchmark metrics for the embedding ranker."""
 
     model_name: str
     entries: List[RankerJobEntry]

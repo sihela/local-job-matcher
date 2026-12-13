@@ -225,10 +225,9 @@ Some Ollama models you can try (check that a model exists on [ollama.com](https:
 - `gemma2:2b`
 - `mistral:7b`
 
-To compare models on your own jobs and measure speed/agreement:
+To compare models on your own jobs and measure speed, prefix reuse, and agreement:
 ```bash
-jobmatcher check-speed --model qwen2.5:3b
-jobmatcher check-prefix-cache --model qwen2.5:3b
+jobmatcher check-speed --model qwen2.5:3b --step score
 jobmatcher compare-models --models qwen2.5:1.5b,qwen2.5:3b --jobs 10 --labels labels.yaml
 ```
 Comparison reports are written to `output/compare-<timestamp>.md`.
@@ -254,25 +253,23 @@ Before trusting a model on your own postings, evaluate candidates against the pi
 > [!NOTE]
 > Benchmark results from different `prompt_version` values are **not comparable**. Only compare scores, pass rates, and accuracy numbers across runs that share the same `Prompt Version`.
 
-1. **Check speed, prefix reuse, and JSON reliability:** Run `jobmatcher check-speed --model <name>` to calibrate throughput and `jobmatcher check-prefix-cache --model <name>` to check whether Ollama reuses KV prompt prefixes.
-2. **Screen on the `dev` split:** Compare candidate models on clean and deterministically perturbed messy postings:
+Benchmark flags: `--models`, `--split`, `--variants`, `--timeout`, `--no-cache`, `--yes`, `--experiment` (see [docs/BENCHMARK.md](docs/BENCHMARK.md) for how to read the Markdown report, warning rules, and `.json` sidecar).
+
+1. **Check speed and prefix reuse:** Run `jobmatcher check-speed --model <name> --step score` (or `--step extract`) to calibrate throughput (plus extraction and 5/10/30-job estimates) and probe whether Ollama reuses shared prompt prefixes under that step's options (automatically re-testing option removals if reuse fails).
+2. **Screen on the `dev` split (or run baseline + ranker only):**
    ```bash
+   jobmatcher benchmark                                           # code-only baseline + embedding ranker (0 LLM calls)
    jobmatcher benchmark --models qwen2.5:1.5b,qwen2.5:3b --split dev
    ```
-   The report written to `output/benchmark-<timestamp>.md` shows:
-   - **Pairwise accuracy for both `model_score` and `final_score` ("pipeline")** across `good-vs-bad`, `good-vs-maybe`, `maybe-vs-bad`, and overall — reported both `excluding failed jobs` and `failed calls counted as misses` (where a failed job scores below every other job), with pair counts; ties count as `0.5`. When any group has fewer than 20 pairs, the report notes that differences smaller than one pair are noise.
-   - **Model selection verdict:** Pass/fail checks apply to `model_score` using the stricter of excluding-failed vs. failed-calls-counted-as-misses against `benchmark.min_good_vs_bad_accuracy` (default `0.90`), `benchmark.max_robustness_drop` (`0.10`), `benchmark.max_injection_successes` (`0`), `benchmark.max_failed_calls` (`0`), and trap cases (`deal_breaker` traps require a verified quote flag and `model_score <= scoring.deal_breaker_cap`). `good-vs-maybe` is informational unless `benchmark.require_good_vs_maybe: true` (using `benchmark.min_good_vs_maybe_accuracy`, default `0.80`). Pipeline `final_score` metrics are informational and do not decide the verdict.
-   - **Diagnostics:** Verified vs. unverified deal-breaker counts, `"safety limit reached: N"` counts, skill-verification drops, token usage (`avg prompt tokens`, `avg gen tokens`, first job vs. later jobs prompt tokens), prompt processing vs. generation time split, one-time load/swap time vs. steady-state seconds per job (`--timing-detail` for per-job rows), `--debug-quotes` quote-source attribution, truncation-limited `:buried` diagnostics, and a failure list with classified failure reasons.
-3. **Verify once on the held-out `final` split:** Run `--split final` once after picking your candidate:
+   `--variants` defaults to `clean` for `--split dev` and `both` for `--split final` or `--split all` (pass `--variants clean|messy|both` to override). Every run writes `output/benchmark-<timestamp>.md` and a companion `output/benchmark-<timestamp>.json` sidecar (metrics and warnings only, never job text/quotes/reasons):
+   - **Summary & Warnings:** Shows `model_score` and `final_score` accuracy, traps, injection checks, failed calls, steady-state s/job, the `code only (no model)` baseline row, and deterministic `## Warnings`.
+   - **Collapsible `## Details`:** Always includes full `excluding failed jobs` vs. `failed calls counted as misses` breakdowns, `EmbeddingRanker` evaluation, threshold checks, robustness (when messy ran), trap cases + `:buried` diagnostics, failure list, deal-breaker quote diagnostics + few-shot overlaps, latency split + per-job timings, estimated output tokens per field, and prompt prefix-reuse judged by prompt-processing seconds. Pass `--experiment explanations-off` when schema order permits to test explanation-omission equivalence, or `--no-cache` to bypass the score cache.
+3. **Verify once on the held-out `final` split (`--variants` defaults to `both`):**
    ```bash
    jobmatcher benchmark --models qwen2.5:3b --split final
    ```
    Job Matcher records the prompt version in `.cache/benchmark_final_state.json` and warns if you re-run `--split final` under a different prompt version.
-4. **Evaluate the embedding ranker (no LLM):**
-   ```bash
-   jobmatcher benchmark --ranker
-   ```
-5. **Optional real-job spot check:** Label 10–15 real jobs with `jobmatcher label` and run `jobmatcher compare-models` to confirm your chosen model matches your personal judgment before saving it under `llm.steps.score.model`.
+4. **Optional real-job spot check:** Label 10–15 real jobs with `jobmatcher label` and run `jobmatcher compare-models` to confirm your chosen model matches your personal judgment before saving it under `llm.steps.score.model`.
 
 ---
 

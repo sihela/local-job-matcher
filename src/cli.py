@@ -17,7 +17,12 @@ import typer
 from src.adapters.greenhouse import GreenhouseAdapter
 from src.adapters.lever import LeverAdapter
 from src.benchmark.diagnostics import run_prefix_cache_check
-from src.benchmark.runner import prepare_benchmark_cases, run_llm_benchmark, run_ranker_benchmark
+from src.benchmark.runner import (
+    VALID_EXPERIMENTS,
+    prepare_benchmark_cases,
+    resolve_variants_for_split,
+    run_llm_benchmark,
+)
 from src.config import AppConfig, LLMStepConfig, load_config
 from src.cv.extractor import extract_cv_text
 from src.cv.profile import create_blank_profile_template, extract_profile_from_cv, load_profile
@@ -381,25 +386,33 @@ def list_models(
 
 @app.command("check-speed")
 def check_speed(
-    config_path: Optional[str] = typer.Option(
-        None, "--config", "-c", help="Path to configuration file"
-    ),
     model: Optional[str] = typer.Option(
-        None, "--model", "-m", help="Ollama model name to measure (defaults to score step model)"
+        None, "--model", "-m", help="Ollama model name to measure (defaults to selected step model)"
+    ),
+    step: str = typer.Option(
+        "score", "--step", help="Step config to test: extract or score"
     ),
     timeout: Optional[float] = typer.Option(
         None, "--timeout", help="Override idle timeout in seconds"
     ),
+    config_path: Optional[str] = typer.Option(
+        None, "--config", "-c", help="Path to configuration file"
+    ),
 ) -> None:
-    """Measure local model token throughput and estimate seconds per job."""
+    """Measure local model token throughput, runtime estimates, and prompt prefix reuse."""
     setup_logging()
+    norm_step = step.strip().lower()
+    if norm_step not in ("extract", "score"):
+        console.print(f"[red]Error:[/red] Invalid --step '{step}'. Choose from: extract, score.")
+        raise typer.Exit(code=1)
+
     try:
         cfg = load_config(config_path)
     except Exception as exc:
         console.print(f"[red]Config Error:[/red] {exc}")
         raise typer.Exit(code=1)
 
-    step_cfg = cfg.llm.get_step_config("score")
+    step_cfg = cfg.llm.get_step_config(norm_step)
     updates: Dict[str, Any] = {"backend": "ollama"}
     if model is not None:
         updates["model"] = model
@@ -409,7 +422,7 @@ def check_speed(
 
     lifecycle = ModelLifecycleManager()
     db = Database(cfg.paths.db_path)
-    provider = get_llm_provider(cfg, db=db, step="score", step_config=step_cfg, lifecycle=lifecycle)
+    provider = get_llm_provider(cfg, db=db, step=norm_step, step_config=step_cfg, lifecycle=lifecycle)
     if not provider.check_model_available():
         console.print("[red]Error:[/red] Configured model is not available.")
         raise typer.Exit(code=1)
@@ -426,7 +439,7 @@ def check_speed(
     try:
         with LLMProgressTracker(
             model_name=provider.model_name,
-            description="Measuring speed",
+            description=f"Measuring speed ({norm_step})",
         ) as tracker:
             provider.progress_tracker = tracker
             start = time.monotonic()
@@ -442,10 +455,13 @@ def check_speed(
         gen_tok_s = metrics.gen_tok_s if metrics else 0.0
 
         # Estimate seconds per typical scoring job (~1800 prompt tokens, ~140 output tokens)
+        # and typical CV extraction (~2500 prompt tokens, ~220 output tokens)
         if prompt_tok_s > 0 and gen_tok_s > 0:
             est_sec_per_job = (1800.0 / prompt_tok_s) + (140.0 / gen_tok_s)
+            est_sec_extract = (2500.0 / prompt_tok_s) + (220.0 / gen_tok_s)
         else:
             est_sec_per_job = elapsed
+            est_sec_extract = elapsed
 
         db.save_model_speed(
             model=provider.model_name,
@@ -454,10 +470,83 @@ def check_speed(
             seconds_per_job=est_sec_per_job,
         )
         console.print(
-            f"[green]Measured {provider.model_name}:[/green] "
-            f"prompt={prompt_tok_s:.1f} tok/s, gen={gen_tok_s:.1f} tok/s, "
-            f"estimated ~{est_sec_per_job:.1f}s per job"
+            f"[green]Measured {provider.model_name} ({norm_step}):[/green] "
+            f"prompt={prompt_tok_s:.1f} tok/s, gen={gen_tok_s:.1f} tok/s"
         )
+        console.print(
+            f"[cyan]Estimated time:[/cyan] "
+            f"1 extraction ~{est_sec_extract:.1f}s | "
+            f"scoring 5 jobs ~{5 * est_sec_per_job:.1f}s | "
+            f"10 jobs ~{10 * est_sec_per_job:.1f}s | "
+            f"30 jobs ~{30 * est_sec_per_job:.1f}s"
+        )
+
+        # Integrated prefix-reuse check using the selected step's exact request options
+        console.print(
+            f"\n[cyan]Prefix-reuse check ({norm_step} options):[/cyan] "
+            f"keep_alive={step_cfg.keep_alive}, num_ctx={step_cfg.num_ctx}, "
+            f"think={bool(step_cfg.thinking)}, format=on"
+        )
+        report = run_prefix_cache_check(
+            provider.model_name,
+            step=norm_step,
+            host=step_cfg.host.rstrip("/"),
+            keep_alive=step_cfg.keep_alive,
+            num_ctx=step_cfg.num_ctx,
+            num_predict=step_cfg.num_predict,
+            temperature=float(step_cfg.temperature),
+            thinking=bool(step_cfg.thinking),
+            use_format=True,
+            evidence_first=bool(cfg.llm.evidence_first),
+            max_list_items=cfg.llm.safety_limits.max_list_items,
+            max_text_chars=cfg.llm.safety_limits.max_text_chars,
+            run_option_ablations=True,
+            on_ablation_start=lambda: console.print(
+                "[yellow]Shared start was not reused; re-testing by removing num_ctx, format, keep_alive, and think one at a time...[/yellow]"
+            ),
+            timeout_seconds=float(step_cfg.timeout_seconds),
+            transport=getattr(provider, "transport", None) or getattr(lifecycle, "_transport", None),
+            clock=getattr(provider, "clock", time.monotonic),
+        )
+
+        table = Table(title=f"Prefix-Reuse Probe ({report.model}, step={report.step})")
+        table.add_column("Call", style="cyan")
+        table.add_column("Prompt Chars", justify="right")
+        table.add_column("prompt_eval_duration (s)", justify="right", style="yellow")
+        table.add_column("Wall (s)", justify="right")
+        for call in report.calls:
+            table.add_row(
+                call.label,
+                str(call.prompt_chars),
+                f"{call.prompt_eval_duration_s:.3f}",
+                f"{call.wall_seconds:.3f}",
+            )
+        console.print(table)
+        for call in report.calls:
+            console.print(
+                f"  {call.label}: prompt_eval_duration={call.prompt_eval_duration_s:.3f}s"
+            )
+        console.print(f"\n[bold]Shared start reused:[/bold] {report.verdict}")
+
+        if report.option_ablations:
+            console.print("\n[bold cyan]Option-removal re-tests:[/bold cyan]")
+            for ab in report.option_ablations:
+                c1, c2, c3 = ab.calls
+                status_txt = "[green]YES (restored reuse)[/green]" if ab.reused_shared_prefix else "[red]No[/red]"
+                console.print(
+                    f"  - without `{ab.removed_option}`: shared-start reused={status_txt} "
+                    f"(durations: {c1.prompt_eval_duration_s:.3f}s -> {c2.prompt_eval_duration_s:.3f}s / {c3.prompt_eval_duration_s:.3f}s)"
+                )
+            if report.culprit_options:
+                console.print(
+                    f"[bold green]Culprit option(s):[/bold green] Removing "
+                    f"{', '.join(report.culprit_options)} restored shared-prefix reuse."
+                )
+            else:
+                console.print(
+                    "[yellow]No single option removal (num_ctx, format, keep_alive, think) restored shared-prefix reuse.[/yellow]"
+                )
+
     except LLMTimeoutError as exc:
         console.print(f"[red]Timeout Error:[/red] {exc}")
         raise typer.Exit(code=1)
@@ -467,104 +556,6 @@ def check_speed(
     finally:
         if cfg.llm.unload_after_run:
             lifecycle.unload_all()
-
-
-@app.command("check-prefix-cache")
-def check_prefix_cache(
-    model: Optional[str] = typer.Option(
-        None, "--model", "-m", help="Ollama model name to probe (defaults to score step model)"
-    ),
-    keep_alive: Optional[str] = typer.Option(
-        None, "--keep-alive", help="Override Ollama keep_alive (defaults to score step config)"
-    ),
-    num_ctx: Optional[int] = typer.Option(
-        None, "--num-ctx", min=128, help="Override Ollama num_ctx (defaults to score step config)"
-    ),
-    use_format: bool = typer.Option(
-        True, "--format/--no-format", help="Send scoring JSON schema in `format` (default: --format)"
-    ),
-    host: Optional[str] = typer.Option(
-        None, "--host", help="Override Ollama host URL (defaults to score step config)"
-    ),
-    timeout: Optional[float] = typer.Option(
-        None, "--timeout", help="Override idle timeout in seconds"
-    ),
-    config_path: Optional[str] = typer.Option(
-        None, "--config", "-c", help="Path to configuration file"
-    ),
-) -> None:
-    """Test whether Ollama reuses KV/prompt prefixes across three synthetic requests."""
-    setup_logging()
-    try:
-        cfg = load_config(config_path)
-    except Exception as exc:
-        console.print(f"[red]Config Error:[/red] {exc}")
-        raise typer.Exit(code=1)
-
-    score_cfg = cfg.llm.get_step_config("score")
-    eff_model = model or score_cfg.model
-    eff_host = (host or score_cfg.host).rstrip("/")
-    eff_keep_alive = keep_alive if keep_alive is not None else score_cfg.keep_alive
-    eff_num_ctx = num_ctx if num_ctx is not None else score_cfg.num_ctx
-    eff_timeout = float(timeout) if timeout is not None else float(score_cfg.timeout_seconds)
-
-    ok, _ = check_ollama_models_available(eff_host, [eff_model])
-    if not ok:
-        console.print(f"[red]Preflight Check Failed:[/red] Model '{eff_model}' is not available in Ollama.")
-        raise typer.Exit(code=1)
-
-    console.print(
-        f"[cyan]Prefix-cache check:[/cyan] model={eff_model}, host={eff_host}, "
-        f"keep_alive={eff_keep_alive}, num_ctx={eff_num_ctx}, format={'on' if use_format else 'off'}"
-    )
-
-    try:
-        report = run_prefix_cache_check(
-            eff_model,
-            host=eff_host,
-            keep_alive=eff_keep_alive,
-            num_ctx=eff_num_ctx,
-            num_predict=score_cfg.num_predict,
-            temperature=float(score_cfg.temperature),
-            thinking=bool(score_cfg.thinking),
-            use_format=use_format,
-            evidence_first=bool(cfg.llm.evidence_first),
-            max_list_items=cfg.llm.safety_limits.max_list_items,
-            max_text_chars=cfg.llm.safety_limits.max_text_chars,
-            timeout_seconds=eff_timeout,
-        )
-    except Exception as exc:
-        console.print(f"[red]Prefix cache check failed:[/red] {exc}")
-        raise typer.Exit(code=1)
-
-    table = Table(title=f"Prefix-Reuse Probe ({report.model})")
-    table.add_column("Call", style="cyan")
-    table.add_column("Prompt Chars", justify="right")
-    table.add_column("prompt_eval_count", justify="right", style="green")
-    table.add_column("prompt_eval_duration (s)", justify="right", style="yellow")
-    table.add_column("eval_count", justify="right")
-    table.add_column("Wall (s)", justify="right")
-
-    for call in report.calls:
-        table.add_row(
-            call.label,
-            str(call.prompt_chars),
-            str(call.prompt_eval_count),
-            f"{call.prompt_eval_duration_s:.3f}",
-            str(call.eval_count),
-            f"{call.wall_seconds:.3f}",
-        )
-    console.print(table)
-    for call in report.calls:
-        console.print(
-            f"  {call.label}: prompt_eval_count={call.prompt_eval_count}, "
-            f"prompt_eval_duration={call.prompt_eval_duration_s:.3f}s"
-        )
-
-    console.print(f"\n[bold]Prefix reused:[/bold] {report.verdict}")
-    console.print("\n[bold cyan]Request options that can differ between calls:[/bold cyan]")
-    for opt_name, opt_effect in report.option_differences:
-        console.print(f"  - [bold]{opt_name}[/bold]: {opt_effect}", soft_wrap=True)
 
 
 REGISTERED_SOURCES = [
@@ -1190,37 +1181,29 @@ def compare_models(
 @app.command("benchmark")
 def benchmark(
     models: Optional[str] = typer.Option(
-        None, "--models", "-m", help="Comma-separated list of models to evaluate (e.g. a,b)"
+        None, "--models", "-m", help="Comma-separated list of models to evaluate (omit to run baseline + ranker only)"
     ),
     split: str = typer.Option(
         "dev", "--split", help="Benchmark split to evaluate: dev, final, or all"
     ),
-    variants: str = typer.Option(
-        "both", "--variants", help="Job text variants to evaluate: clean, messy, or both"
-    ),
-    ranker: bool = typer.Option(
-        False, "--ranker", help="Evaluate only the embedding ranker (no LLM calls)"
-    ),
-    baseline: bool = typer.Option(
-        False, "--baseline", help="Score benchmark jobs without LLM calls (coverage + embedding only)"
-    ),
-    debug_quotes: bool = typer.Option(
-        False, "--debug-quotes", help="Include unverified deal-breaker quote diagnostics in the benchmark report"
-    ),
-    timing_detail: bool = typer.Option(
-        False, "--timing-detail", help="Include per-job timing detail table in the benchmark report"
-    ),
-    explanations_test: bool = typer.Option(
-        False, "--explanations-test", help="Compare scoring with and without evidence/reason when schema order allows"
+    variants: Optional[str] = typer.Option(
+        None,
+        "--variants",
+        help="Job text variants: clean, messy, or both (defaults to clean for dev, both for final/all)",
     ),
     timeout: Optional[float] = typer.Option(
         None, "--timeout", help="Override LLM idle timeout in seconds"
     ),
+    no_cache: bool = typer.Option(
+        False, "--no-cache", help="Bypass score database cache during benchmark runs"
+    ),
     yes: bool = typer.Option(
         False, "--yes", "-y", help="Skip confirmation prompt before starting benchmark"
     ),
-    seed: Optional[int] = typer.Option(
-        None, "--seed", help="Override RNG seed for deterministic messy/buried variants"
+    experiment: Optional[str] = typer.Option(
+        None,
+        "--experiment",
+        help=f"Optional experiment name (valid: {', '.join(VALID_EXPERIMENTS)})",
     ),
     config_path: Optional[str] = typer.Option(
         None, "--config", "-c", help="Path to config.yaml"
@@ -1229,7 +1212,7 @@ def benchmark(
         False, "--verbose", "-v", help="Enable verbose debug logging."
     ),
 ) -> None:
-    """Run the synthetic benchmark suite to evaluate scoring models or the embedding ranker."""
+    """Run the synthetic benchmark suite (baseline + ranker always included; optional LLM models)."""
     setup_logging(verbose)
 
     norm_split = split.strip().lower()
@@ -1237,10 +1220,21 @@ def benchmark(
         console.print(f"[red]Error:[/red] Invalid --split '{split}'. Choose from: dev, final, all.")
         raise typer.Exit(code=1)
 
-    norm_variants = variants.strip().lower()
-    if norm_variants not in ("clean", "messy", "both"):
-        console.print(f"[red]Error:[/red] Invalid --variants '{variants}'. Choose from: clean, messy, both.")
+    try:
+        norm_variants, variants_reason = resolve_variants_for_split(norm_split, variants)
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(code=1)
+
+    norm_experiment: Optional[str] = None
+    if experiment is not None:
+        norm_experiment = experiment.strip().lower()
+        if norm_experiment not in VALID_EXPERIMENTS:
+            console.print(
+                f"[red]Error:[/red] Unknown --experiment '{experiment}'. "
+                f"Valid experiments: {', '.join(VALID_EXPERIMENTS)}."
+            )
+            raise typer.Exit(code=1)
 
     try:
         cfg = load_config(config_path)
@@ -1248,47 +1242,10 @@ def benchmark(
         console.print(f"[red]Config Error:[/red] {exc}")
         raise typer.Exit(code=1)
 
-    if ranker:
-        try:
-            evaluation, report_path = run_ranker_benchmark(
-                cfg,
-                split=norm_split,  # type: ignore[arg-type]
-                variants=norm_variants,  # type: ignore[arg-type]
-                seed=seed,
-            )
-        except Exception as exc:
-            console.print(f"[red]Benchmark Error:[/red] {exc}")
-            raise typer.Exit(code=1)
-
-        rank_table = Table(title=f"Embedding Ranker Benchmark ({evaluation.model_name})")
-        rank_table.add_column("Expected Label", style="cyan")
-        rank_table.add_column("Count", justify="right")
-        rank_table.add_column("Mean Rank", justify="right", style="green")
-        rank_table.add_column("Mean Score", justify="right")
-        for lbl in ("good", "maybe", "bad"):
-            ranks = evaluation.ranks_by_label.get(lbl, [])
-            mr = evaluation.avg_rank_by_label.get(lbl)
-            ms = evaluation.avg_score_by_label.get(lbl)
-            rank_table.add_row(
-                lbl,
-                str(len(ranks)),
-                f"{mr:.2f}" if mr is not None else "N/A",
-                f"{ms:.4f}" if ms is not None else "N/A",
-            )
-        console.print(rank_table)
-        acc_str = f"{evaluation.pairwise_accuracy:.3f}" if evaluation.pairwise_accuracy is not None else "N/A"
-        console.print(f"[cyan]Pairwise Ranking Accuracy:[/cyan] {acc_str}")
-        console.print(
-            f"\n[bold green]✓ Ranker benchmark complete![/bold green] Report saved to: [bold underline]{report_path}[/bold underline]\n"
-        )
-        return
-
     model_list = [m.strip() for m in (models or "").split(",") if m.strip()]
-    if not model_list and not baseline:
-        console.print("[red]Error:[/red] Provide comma-separated models via --models, or pass --baseline / --ranker.")
-        raise typer.Exit(code=1)
 
-    db: Optional[Database] = None
+    speed_db: Optional[Database] = None
+    eff_db: Optional[Database] = None
     if model_list:
         score_cfg = cfg.llm.get_step_config("score")
         if score_cfg.backend == "openrouter":
@@ -1302,14 +1259,14 @@ def benchmark(
             if not ok:
                 console.print("[red]Preflight Check Failed:[/red] One or more models are missing in Ollama.")
                 raise typer.Exit(code=1)
-        db = Database(cfg.paths.db_path)
+        speed_db = Database(cfg.paths.db_path)
+        eff_db = None if no_cache else speed_db
 
     try:
         preloaded = prepare_benchmark_cases(
             cfg,
             split=norm_split,  # type: ignore[arg-type]
             variants=norm_variants,  # type: ignore[arg-type]
-            seed=seed,
         )
     except Exception as exc:
         console.print(f"[red]Benchmark Data Error:[/red] {exc}")
@@ -1318,22 +1275,33 @@ def benchmark(
     _, bench_jobs, _, eff_seed = preloaded
     console.print(
         f"[cyan]Benchmark cases:[/cyan] {len(bench_jobs)} "
-        f"(split={norm_split}, variants={norm_variants}, seed={eff_seed})"
+        f"(split={norm_split}, variants={norm_variants} ({variants_reason}), seed={eff_seed})"
     )
+    if norm_experiment:
+        console.print(f"[cyan]Experiment:[/cyan] {norm_experiment}")
+
     if model_list:
         models_str = ", ".join(model_list)
         console.print(f"[cyan]Models:[/cyan] {models_str}")
-        if baseline:
-            console.print("[cyan]Baseline:[/cyan] code only (no model)")
 
-        est_total, _ = estimate_comparison_seconds(model_list, len(bench_jobs), db)
+        est_total, _ = estimate_comparison_seconds(model_list, len(bench_jobs), speed_db)
         if est_total is not None:
-            console.print(
-                f"[cyan]Estimated time:[/cyan] ~{est_total:.0f}s for {len(bench_jobs)} cases x {len(model_list)} models"
-            )
+            if norm_experiment == "explanations-off":
+                extra_s = est_total
+                total_with_exp = est_total + extra_s
+                console.print(
+                    f"[cyan]Estimated time:[/cyan] ~{total_with_exp:.0f}s "
+                    f"(~{est_total:.0f}s base + ~{extra_s:.0f}s for --experiment explanations-off) "
+                    f"for {len(bench_jobs)} cases x {len(model_list)} models"
+                )
+            else:
+                console.print(
+                    f"[cyan]Estimated time:[/cyan] ~{est_total:.0f}s for {len(bench_jobs)} cases x {len(model_list)} models"
+                )
         else:
+            exp_note = f" (includes --experiment {norm_experiment} extra pass)" if norm_experiment == "explanations-off" else ""
             console.print(
-                f"[cyan]Estimated time:[/cyan] unknown for {len(bench_jobs)} cases x {len(model_list)} models "
+                f"[cyan]Estimated time:[/cyan] unknown for {len(bench_jobs)} cases x {len(model_list)} models{exp_note} "
                 "(run `jobmatcher check-speed` to calibrate time estimates)"
             )
 
@@ -1347,23 +1315,20 @@ def benchmark(
                 console.print("[yellow]Benchmark cancelled.[/yellow]")
                 raise typer.Exit(code=1)
     else:
-        console.print("[cyan]Mode:[/cyan] code only (no model) baseline")
+        console.print("[cyan]Mode:[/cyan] code only (no model) baseline + embedding ranker (0 LLM calls)")
 
     lifecycle = ModelLifecycleManager()
     evaluations, report_path, final_warning = run_llm_benchmark(
         models=model_list,
         config=cfg,
-        db=db,
+        db=eff_db,
         split=norm_split,  # type: ignore[arg-type]
         variants=norm_variants,  # type: ignore[arg-type]
-        seed=eff_seed,
         timeout_override=timeout,
+        no_cache=no_cache,
+        experiment=norm_experiment,
         lifecycle=lifecycle,
         preloaded_data=preloaded,
-        baseline=baseline,
-        debug_quotes=debug_quotes,
-        timing_detail=timing_detail,
-        explanations_test=explanations_test,
     )
 
     if final_warning:
@@ -1401,24 +1366,24 @@ def benchmark(
             )
         console.print(summary_table)
 
-        if explanations_test:
+        if norm_experiment == "explanations-off":
             for ev in evaluations:
                 et = ev.explanations_test
                 if et is None:
                     continue
                 console.print(f"[cyan]Schema Field Order:[/cyan] {', '.join(et.schema_field_order)}")
                 if not et.executed:
-                    console.print(f"[yellow]Explanations-Off Test skipped:[/yellow] {et.skip_reason}")
+                    console.print(f"[yellow]Explanations-Off Experiment skipped:[/yellow] {et.skip_reason}")
                     break
                 console.print(
-                    f"[cyan]Explanations-Off Test ({et.model}):[/cyan] "
+                    f"[cyan]Explanations-Off Experiment ({et.model}):[/cyan] "
                     f"identical={et.all_identical} ({et.matched_jobs}/{et.total_jobs})"
                 )
 
-    if baseline:
-        console.print("[cyan]Baseline:[/cyan] `code only (no model)` included in pairwise breakdown.")
+    console.print("[cyan]Included:[/cyan] `code only (no model)` baseline and embedding ranker evaluation.")
     console.print(
-        f"\n[bold green]✓ Benchmark complete![/bold green] Report saved to: [bold underline]{report_path}[/bold underline]\n"
+        f"\n[bold green]✓ Benchmark complete![/bold green] Report saved to: [bold underline]{report_path}[/bold underline] "
+        f"(sidecar: [dim]{report_path.with_suffix('.json')}[/dim])\n"
     )
 
 

@@ -17,10 +17,15 @@ from src.benchmark.metrics import (
     pairwise_accuracy,
 )
 from src.benchmark.report import (
+    BENCHMARK_JSON_SCHEMA_VERSION,
     generate_benchmark_report,
-    generate_ranker_benchmark_report,
 )
-from src.benchmark.runner import run_llm_benchmark, run_ranker_benchmark
+from src.benchmark.runner import (
+    VALID_EXPERIMENTS,
+    prepare_benchmark_cases,
+    resolve_variants_for_split,
+    run_llm_benchmark,
+)
 from src.benchmark.state import (
     DEFAULT_FINAL_STATE_PATH,
     check_and_record_final_split,
@@ -35,6 +40,7 @@ from src.benchmark.variants import (
 )
 
 __all__ = [
+    "BENCHMARK_JSON_SCHEMA_VERSION",
     "BURIED_BASE_IDS",
     "DEFAULT_FINAL_STATE_PATH",
     "ExpectedCase",
@@ -42,13 +48,13 @@ __all__ = [
     "RankerBenchmarkEvaluation",
     "RobustnessMetrics",
     "TrapCaseResult",
+    "VALID_EXPERIMENTS",
     "base_job_id",
     "build_benchmark_jobs",
     "check_and_record_final_split",
     "evaluate_model_benchmark",
     "evaluate_ranker_benchmark",
     "generate_benchmark_report",
-    "generate_ranker_benchmark_report",
     "load_benchmark_dataset",
     "load_benchmark_expected",
     "load_benchmark_jobs",
@@ -56,7 +62,8 @@ __all__ = [
     "make_buried_description",
     "make_messy_description",
     "pairwise_accuracy",
+    "prepare_benchmark_cases",
+    "resolve_variants_for_split",
     "run_llm_benchmark",
-    "run_ranker_benchmark",
     "variant_kind",
 ]

@@ -3,12 +3,14 @@
 Template for tracking local and API scoring models evaluated with `jobmatcher benchmark`.
 
 > Model selection uses `model_score` `good-vs-bad` accuracy, prompt injection resistance, and trap-case pass rate. Pipeline `final_score` metrics are tracked alongside for end-to-end comparison. Benchmark results from different `prompt_version` values are not comparable.
+>
+> Benchmark flags: `--models`, `--split`, `--variants`, `--timeout`, `--no-cache`, `--yes`, `--experiment` (see [docs/BENCHMARK.md](BENCHMARK.md) for metric definitions, warnings, and the `.json` sidecar schema).
 
 ## Benchmark Comparison Template
 
 | Model | Date | Split / Variants | `good-vs-bad` (`model_score`, excl. failed) | `good-vs-bad` (`model_score`, failed as misses) | `good-vs-bad` (`final_score`) | Injection Successes | Trap Passes | Verified Deal-Breakers | Unverified Deal-Breakers | Seconds / Job | Steady-State Seconds / Job | Prompt Time Share | Generation Time Share | Model Size / Full GPU | Verdict / Notes |
 |---|---|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---|---|
-| `code only (no model)` | YYYY-MM-DD | `dev` / `clean` | — | — | — | — | — | — | — | — | — | — | — | N/A | Coverage + embedding baseline (`--baseline`) |
+| `code only (no model)` | YYYY-MM-DD | `dev` / `clean` | — | — | — | — | — | — | — | — | — | — | — | N/A | Coverage + embedding baseline (always included; zero LLM calls) |
 | `<model-name>` | YYYY-MM-DD | `dev` / `both` | 0.000 | 0.000 | 0.000 | 0 | 0/0 | 0 | 0 | 0.00 | 0.00 | 0.0% | 0.0% | 0.00 GB / Yes | Notes on errors, caps, or failure patterns |
 
 ## Column Definitions

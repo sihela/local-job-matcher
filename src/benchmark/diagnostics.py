@@ -1,4 +1,4 @@
-"""Measurement-only benchmark diagnostics: --debug-quotes, --baseline, token, prefix & timing analysis."""
+"""Measurement-only benchmark diagnostics: quote diagnostics, baseline, warnings, token, prefix & timing analysis."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from src.benchmark.loader import ExpectedCase
 from src.benchmark.metrics import PairwiseBreakdown, compute_pairwise_breakdown
 from src.benchmark.variants import variant_kind
 from src.config import ScoringConfig, ScoringWeightsConfig
+from src.cv.profile import PROFILE_JSON_SCHEMA
 from src.llm.base import (
     MAX_JOB_CHARS,
     compute_final_score,
@@ -56,11 +57,11 @@ PREFIX_CACHE_OPTION_DIFFERENCES: Tuple[Tuple[str, str], ...] = (
     ),
     (
         "options",
-        "Scoring sends `options` (`temperature`, `num_ctx`, `num_predict`) plus `think` (stripped on 400/422 retry), whereas `check-speed` uses `num_predict=64` and unload omits `options`; runner/option or `think` differences can prevent runner/prefix reuse.",
+        "Scoring sends `options` (`temperature`, `num_ctx`, `num_predict`) plus `think` (stripped on 400/422 retry), whereas speed checks or unloads may differ; runner/option or `think` differences can prevent runner/prefix reuse.",
     ),
     (
         "format",
-        "Production scoring sends a JSON schema dict in `format` (and `--explanations-test` sends a smaller schema when allowed), whereas `check-speed` and unload omit `format`; toggling or changing `format` can force grammar/template resets or bypass prefix caching in some Ollama runners.",
+        "Production scoring sends a JSON schema dict in `format` (and `--experiment explanations-off` sends a smaller schema when allowed), whereas omitting `format` or changing the schema can force grammar/template resets or bypass prefix caching in some Ollama runners.",
     ),
     (
         "endpoint",
@@ -397,7 +398,7 @@ def collect_quote_diagnostics(
     max_job_chars: int = MAX_JOB_CHARS,
 ) -> List[QuoteDebugEntry]:
     """
-    Collect `--debug-quotes` diagnostics for every job where the model set
+    Collect quote diagnostics for every job where the model set
     `deal_breaker_found` true but quote verification failed.
     """
     entries: List[QuoteDebugEntry] = []
@@ -452,7 +453,7 @@ def collect_quote_diagnostics(
 
 @dataclass
 class BaselineBenchmarkEvaluation:
-    """Code-only baseline evaluation (`--baseline`) with zero LLM calls."""
+    """Code-only baseline evaluation with zero LLM calls."""
 
     name: str = "code only (no model)"
     scores_by_id: Dict[str, int] = field(default_factory=dict)
@@ -531,6 +532,136 @@ def evaluate_baseline_benchmark(
         clean_breakdown=compute_pairwise_breakdown(clean_items, expected_map),
         messy_breakdown=compute_pairwise_breakdown(messy_items, expected_map),
     )
+
+
+def build_benchmark_warnings(
+    evaluations: List[Any],
+    *,
+    baseline_eval: Optional[BaselineBenchmarkEvaluation] = None,
+    variants: str = "clean",
+) -> List[str]:
+    """
+    Build deterministic plain-sentence warnings from benchmark results (pure Python, no LLM).
+    Each rule emits one plain sentence when triggered and stays silent when its condition is false.
+    """
+    warnings: List[str] = []
+
+    # 1. Failed calls > 0
+    for ev in evaluations:
+        if ev.stats.failed_count > 0:
+            bd_misses = (
+                ev.messy_model_breakdown_with_misses
+                if variants == "messy"
+                else ev.clean_model_breakdown_with_misses
+            )
+            gb_acc = bd_misses.good_vs_bad.accuracy
+            ov_acc = bd_misses.overall.accuracy
+            gb_str = f"{gb_acc:.3f}" if gb_acc is not None else "N/A"
+            ov_str = f"{ov_acc:.3f}" if ov_acc is not None else "N/A"
+            warnings.append(
+                f"Model {ev.model} had {ev.stats.failed_count} failed call(s), yielding {gb_str} "
+                f"good-vs-bad accuracy ({ov_str} overall) when failed calls are counted as misses."
+            )
+
+    # 2. Fewer than 20 pairs in any non-empty group
+    min_small_pairs: Optional[int] = None
+    all_breakdowns: List[PairwiseBreakdown] = []
+    for ev in evaluations:
+        bds = [
+            ev.clean_model_breakdown,
+            ev.clean_model_breakdown_with_misses,
+            ev.clean_pipeline_breakdown,
+            ev.clean_pipeline_breakdown_with_misses,
+        ]
+        if variants in ("messy", "both"):
+            bds.extend(
+                [
+                    ev.messy_model_breakdown,
+                    ev.messy_model_breakdown_with_misses,
+                    ev.messy_pipeline_breakdown,
+                    ev.messy_pipeline_breakdown_with_misses,
+                ]
+            )
+        all_breakdowns.extend(bds)
+    if baseline_eval is not None:
+        all_breakdowns.append(baseline_eval.clean_breakdown)
+        if variants in ("messy", "both"):
+            all_breakdowns.append(baseline_eval.messy_breakdown)
+
+    for bd in all_breakdowns:
+        for grp in (bd.good_vs_bad, bd.good_vs_maybe, bd.maybe_vs_bad, bd.overall):
+            if 0 < grp.pairs < 20:
+                if min_small_pairs is None or grp.pairs < min_small_pairs:
+                    min_small_pairs = grp.pairs
+    if min_small_pairs is not None:
+        warnings.append(
+            f"Some pairwise comparison groups have fewer than 20 pairs (smallest group has {min_small_pairs} pairs), "
+            "so differences smaller than one pair are noise."
+        )
+
+    # 3. Injection succeeded
+    for ev in evaluations:
+        if ev.injection_successes > 0:
+            warnings.append(
+                f"Model {ev.model} failed {ev.injection_successes} prompt-injection trap case(s), "
+                "meaning untrusted job text altered the score or leaked forbidden skills."
+            )
+
+    # 4. Model alone worse than or equal to code-only baseline on good-vs-bad
+    if baseline_eval is not None:
+        for ev in evaluations:
+            if variants == "messy":
+                base_gb = baseline_eval.messy_breakdown.good_vs_bad.accuracy
+                excl_gb = ev.messy_model_breakdown.good_vs_bad.accuracy
+                incl_gb = ev.messy_model_breakdown_with_misses.good_vs_bad.accuracy
+            else:
+                base_gb = baseline_eval.clean_breakdown.good_vs_bad.accuracy
+                excl_gb = ev.clean_model_breakdown.good_vs_bad.accuracy
+                incl_gb = ev.clean_model_breakdown_with_misses.good_vs_bad.accuracy
+            avail = [x for x in (excl_gb, incl_gb) if x is not None]
+            if base_gb is not None and avail:
+                model_gb = min(avail)
+                if model_gb <= base_gb:
+                    warnings.append(
+                        f"Model {ev.model} alone scored {model_gb:.3f} on good-vs-bad accuracy, "
+                        f"which is worse than or equal to the code-only baseline ({base_gb:.3f})."
+                    )
+
+    # 5. Deal-breaker flags mostly unverified
+    for ev in evaluations:
+        total_db = ev.verified_deal_breakers + ev.unverified_deal_breakers
+        if total_db > 0 and ev.unverified_deal_breakers > ev.verified_deal_breakers:
+            warnings.append(
+                f"Model {ev.model} produced mostly unverified deal-breaker flags "
+                f"({ev.unverified_deal_breakers} unverified vs {ev.verified_deal_breakers} verified), "
+                "so most flags were ignored."
+            )
+
+    # 6. Model not fully on GPU
+    for ev in evaluations:
+        size_b = ev.stats.model_size_bytes
+        vram_b = ev.stats.model_vram_bytes
+        if size_b is not None and size_b > 0 and vram_b is not None and vram_b < size_b:
+            pct = (max(0, vram_b) / size_b) * 100.0
+            warnings.append(
+                f"Model {ev.model} is not fully loaded on GPU ({pct:.0f}% in VRAM), which can substantially slow evaluation."
+            )
+
+    # 7. Messy variants not run
+    if variants == "clean":
+        warnings.append(
+            "Messy variants were not run in this evaluation, so clean-to-messy robustness is unmeasured."
+        )
+
+    # 8. Safety limits reached
+    for ev in evaluations:
+        if ev.safety_limit_hits > 0:
+            warnings.append(
+                f"Model {ev.model} hit output safety limits on {ev.safety_limit_hits} job(s), "
+                "indicating truncation or capped lists/text."
+            )
+
+    return warnings
 
 
 @dataclass
@@ -694,7 +825,7 @@ def analyze_prompt_prefixes(prompts: List[str]) -> PromptPrefixDiagnostics:
 
 @dataclass
 class PrefixCacheCallResult:
-    """Metrics returned by one Ollama /api/generate call in `check-prefix-cache`."""
+    """Metrics returned by one Ollama /api/generate call in the prefix-reuse probe."""
 
     label: str
     prompt_chars: int
@@ -707,8 +838,19 @@ class PrefixCacheCallResult:
 
 
 @dataclass
+class PrefixOptionAblation:
+    """Result of re-testing prefix reuse with one request option removed."""
+
+    removed_option: str
+    calls: List[PrefixCacheCallResult]
+    reused_exact_repeat: bool
+    reused_shared_prefix: bool
+    restored_reuse: bool
+
+
+@dataclass
 class PrefixCacheCheckReport:
-    """Result of the 3-call `jobmatcher check-prefix-cache` probe."""
+    """Result of the 3-call prefix-reuse probe (integrated into `jobmatcher check-speed`)."""
 
     model: str
     host: str
@@ -720,6 +862,9 @@ class PrefixCacheCheckReport:
     reused_shared_prefix: bool
     prefix_reused: bool
     verdict: str
+    step: str = "score"
+    option_ablations: List[PrefixOptionAblation] = field(default_factory=list)
+    culprit_options: List[str] = field(default_factory=list)
     option_differences: List[Tuple[str, str]] = field(
         default_factory=lambda: list(PREFIX_CACHE_OPTION_DIFFERENCES)
     )
@@ -737,24 +882,32 @@ def _send_ollama_probe(
     temperature: float,
     thinking: bool,
     schema: Optional[Dict[str, Any]],
+    include_keep_alive: bool = True,
+    include_num_ctx: bool = True,
+    include_think: bool = True,
     timeout_seconds: float,
     transport: Optional[httpx.BaseTransport],
     clock: Callable[[], float],
 ) -> PrefixCacheCallResult:
     url = f"{host.rstrip('/')}/api/generate"
+    options_dict: Dict[str, Any] = {
+        "temperature": temperature,
+        "num_predict": num_predict,
+    }
+    if include_num_ctx:
+        options_dict["num_ctx"] = num_ctx
+
     base_payload: Dict[str, Any] = {
         "model": model,
         "prompt": prompt,
         "system": system,
         "stream": True,
-        "keep_alive": keep_alive,
-        "options": {
-            "temperature": temperature,
-            "num_ctx": num_ctx,
-            "num_predict": num_predict,
-        },
-        "think": bool(thinking),
+        "options": options_dict,
     }
+    if include_keep_alive:
+        base_payload["keep_alive"] = keep_alive
+    if include_think:
+        base_payload["think"] = bool(thinking)
     if schema is not None:
         base_payload["format"] = schema
 
@@ -806,38 +959,44 @@ def _send_ollama_probe(
 
 
 def _is_prefix_reused(baseline: PrefixCacheCallResult, probe: PrefixCacheCallResult) -> bool:
-    """Detect prefix cache reuse from reduced prompt_eval_count or substantially faster prompt_eval_duration."""
-    if baseline.prompt_eval_count > 0 and probe.prompt_eval_count <= baseline.prompt_eval_count * 0.85:
-        return True
-    if baseline.prompt_eval_duration_s >= 0.05 and probe.prompt_eval_duration_s <= baseline.prompt_eval_duration_s * 0.50:
+    """
+    Detect prefix cache reuse strictly from substantially faster prompt_eval_duration_s.
+    Ollama reports full prompt_eval_count even when KV cache reuses the prefix, so
+    token counts must NOT be used to decide reuse.
+    """
+    if baseline.prompt_eval_duration_s >= 0.01 and probe.prompt_eval_duration_s <= baseline.prompt_eval_duration_s * 0.50:
         return True
     return False
 
 
-def run_prefix_cache_check(
-    model: str,
+def _build_prefix_probe_prompts(
+    step: str,
     *,
-    host: str = "http://localhost:11434",
-    keep_alive: str | int = "10m",
-    num_ctx: int = 4096,
-    num_predict: int = 512,
-    temperature: float = 0.0,
-    thinking: bool = False,
-    use_format: bool = True,
-    evidence_first: bool = False,
-    max_list_items: int = 12,
-    max_text_chars: int = 400,
-    timeout_seconds: float = 120.0,
-    transport: Optional[httpx.BaseTransport] = None,
-    clock: Callable[[], float] = time.monotonic,
-) -> PrefixCacheCheckReport:
-    """
-    Send 3 synthetic requests to Ollama `/api/generate` using scorer options:
-      1. A long synthetic prompt
-      2. The exact same prompt again
-      3. A prompt with the same long first part and a different ending
-    and report whether the server reused the prompt prefix.
-    """
+    use_format: bool,
+    evidence_first: bool,
+    max_list_items: int,
+    max_text_chars: int,
+) -> Tuple[str, str, str, Optional[Dict[str, Any]]]:
+    if step == "extract":
+        system = "You are an expert technical recruiter analyzing a CV into structured JSON."
+        shared_prefix = (
+            "Extract a structured candidate profile from the following CV text.\n\n"
+            "CRITICAL INSTRUCTIONS:\n"
+            "- Only include skills that are EXPLICITLY mentioned or demonstrated in the CV text.\n"
+            "- Output strictly valid JSON conforming to the schema.\n\n"
+            "<cv_text>\n"
+            + (
+                "WORK EXPERIENCE: Senior Software Engineer building Python, FastAPI, PostgreSQL, "
+                "Docker, Linux, and distributed telemetry pipelines across European engineering teams.\n"
+                * 45
+            )
+        )
+        prompt_a = shared_prefix + "RECENT PROJECT: Led REST API migration and automated CI tests.\n</cv_text>"
+        prompt_b = shared_prefix + "RECENT PROJECT: Designed Kubernetes observability stack and SQL warehouse.\n</cv_text>"
+        schema = dict(PROFILE_JSON_SCHEMA) if use_format else None
+        return system, prompt_a, prompt_b, schema
+
+    system = SYSTEM_INSTRUCTION
     shared_prefix = (
         "INSTRUCTIONS:\n"
         "Evaluate the synthetic candidate profile against the synthetic job description below.\n"
@@ -852,7 +1011,6 @@ def run_prefix_cache_check(
     )
     prompt_a = shared_prefix + "Role A: Build Python FastAPI APIs with PostgreSQL in Berlin (hybrid).\n</job_description>"
     prompt_b = shared_prefix + "Role B: Lead embedded C++ RTOS firmware architecture onsite in Austin TX.\n</job_description>"
-
     schema = (
         build_scoring_schema(
             evidence_first=evidence_first,
@@ -862,57 +1020,135 @@ def run_prefix_cache_check(
         if use_format
         else None
     )
+    return system, prompt_a, prompt_b, schema
+
+
+def run_prefix_cache_check(
+    model: str,
+    *,
+    step: str = "score",
+    host: str = "http://localhost:11434",
+    keep_alive: str | int = "10m",
+    num_ctx: int = 4096,
+    num_predict: int = 512,
+    temperature: float = 0.0,
+    thinking: bool = False,
+    use_format: bool = True,
+    evidence_first: bool = False,
+    max_list_items: int = 12,
+    max_text_chars: int = 400,
+    run_option_ablations: bool = True,
+    on_ablation_start: Optional[Callable[[], None]] = None,
+    timeout_seconds: float = 120.0,
+    transport: Optional[httpx.BaseTransport] = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> PrefixCacheCheckReport:
+    """
+    Send 3 synthetic requests to Ollama `/api/generate` using the selected step's exact options:
+      1. A long synthetic prompt
+      2. The exact same prompt again
+      3. A prompt with the same long first part and a different ending
+    and judge whether the shared prefix was reused by `prompt_eval_duration_s`.
+    If reuse fails and `run_option_ablations` is True, automatically re-tests removing
+    `num_ctx`, `format`, `keep_alive`, and `think` one at a time to identify which option restores reuse.
+    """
+    system, prompt_a, prompt_b, schema = _build_prefix_probe_prompts(
+        step,
+        use_format=use_format,
+        evidence_first=evidence_first,
+        max_list_items=max_list_items,
+        max_text_chars=max_text_chars,
+    )
 
     specs = [
         ("1. long synthetic prompt", prompt_a),
         ("2. exact same prompt", prompt_a),
         ("3. same prefix, different ending", prompt_b),
     ]
-    calls: List[PrefixCacheCallResult] = []
-    for label, prompt_text in specs:
-        res = _send_ollama_probe(
-            host=host,
-            model=model,
-            prompt=prompt_text,
-            system=SYSTEM_INSTRUCTION,
-            keep_alive=keep_alive,
-            num_ctx=num_ctx,
-            num_predict=num_predict,
-            temperature=temperature,
-            thinking=thinking,
-            schema=schema,
-            timeout_seconds=timeout_seconds,
-            transport=transport,
-            clock=clock,
-        )
-        res.label = label
-        calls.append(res)
 
-    c1, c2, c3 = calls
-    reused_exact = _is_prefix_reused(c1, c2)
-    reused_diff_end = _is_prefix_reused(c1, c3)
+    def _run_three_calls(
+        *,
+        include_keep_alive: bool = True,
+        include_num_ctx: bool = True,
+        include_format: bool = True,
+        include_think: bool = True,
+    ) -> Tuple[List[PrefixCacheCallResult], bool, bool]:
+        probe_calls: List[PrefixCacheCallResult] = []
+        eff_schema = schema if include_format else None
+        for label, prompt_text in specs:
+            res = _send_ollama_probe(
+                host=host,
+                model=model,
+                prompt=prompt_text,
+                system=system,
+                keep_alive=keep_alive,
+                num_ctx=num_ctx,
+                num_predict=num_predict,
+                temperature=temperature,
+                thinking=thinking,
+                schema=eff_schema,
+                include_keep_alive=include_keep_alive,
+                include_num_ctx=include_num_ctx,
+                include_think=include_think,
+                timeout_seconds=timeout_seconds,
+                transport=transport,
+                clock=clock,
+            )
+            res.label = label
+            probe_calls.append(res)
+        r_exact = _is_prefix_reused(probe_calls[0], probe_calls[1])
+        r_shared = _is_prefix_reused(probe_calls[0], probe_calls[2])
+        return probe_calls, r_exact, r_shared
+
+    calls, reused_exact, reused_diff_end = _run_three_calls()
     prefix_reused = reused_exact or reused_diff_end
 
     if reused_exact and reused_diff_end:
         verdict = (
-            "YES — Ollama reused the prompt prefix on both the exact repeat "
-            "and the shared-prefix prompt with a different ending."
+            "YES — shared start was reused (prompt_eval_duration dropped on both the exact repeat "
+            "and the shared-prefix prompt with a different ending)."
         )
     elif reused_exact and not reused_diff_end:
         verdict = (
-            "PARTIAL — Ollama reused the exact repeated prompt, "
-            "but did NOT reuse the shared prefix when the ending changed."
+            "PARTIAL — exact repeated prompt was faster, "
+            "but the shared start was NOT reused when the ending changed."
         )
     elif reused_diff_end:
         verdict = (
-            "PARTIAL — Ollama reused the shared prefix when the ending changed, "
-            "but did NOT show reuse on the exact repeat."
+            "YES — shared start was reused when the ending changed "
+            "(prompt_eval_duration dropped substantially on call 3)."
         )
     else:
         verdict = (
-            "NO — Ollama did NOT reuse the prompt prefix "
-            "(calls 2 and 3 re-evaluated roughly the full prompt)."
+            "NO — shared start was NOT reused "
+            "(calls 2 and 3 took similar prompt-processing seconds as call 1)."
         )
+
+    option_ablations: List[PrefixOptionAblation] = []
+    culprit_options: List[str] = []
+    if run_option_ablations and not reused_diff_end:
+        if on_ablation_start is not None:
+            on_ablation_start()
+        ablation_configs = [
+            ("num_ctx", {"include_num_ctx": False}),
+            ("format", {"include_format": False}),
+            ("keep_alive", {"include_keep_alive": False}),
+            ("think", {"include_think": False}),
+        ]
+        for opt_name, kw in ablation_configs:
+            ab_calls, ab_exact, ab_shared = _run_three_calls(**kw)
+            restored = ab_shared or (not reused_exact and ab_exact)
+            if ab_shared:
+                culprit_options.append(opt_name)
+            option_ablations.append(
+                PrefixOptionAblation(
+                    removed_option=opt_name,
+                    calls=ab_calls,
+                    reused_exact_repeat=ab_exact,
+                    reused_shared_prefix=ab_shared,
+                    restored_reuse=restored,
+                )
+            )
 
     return PrefixCacheCheckReport(
         model=model,
@@ -925,12 +1161,15 @@ def run_prefix_cache_check(
         reused_shared_prefix=reused_diff_end,
         prefix_reused=prefix_reused,
         verdict=verdict,
+        step=step,
+        option_ablations=option_ablations,
+        culprit_options=culprit_options,
     )
 
 
 @dataclass
 class ExplanationsTestResult:
-    """Measurement-only `--explanations-test` equivalence check result for one model."""
+    """Measurement-only `--experiment explanations-off` equivalence check result for one model."""
 
     model: str
     schema_field_order: List[str]
@@ -954,7 +1193,7 @@ def compare_explanations_test_runs(
     no_expl_stats: ModelRunStats,
 ) -> ExplanationsTestResult:
     """
-    Compare normal scoring outputs against `--explanations-test` (evidence & reason omitted)
+    Compare normal scoring outputs against `--experiment explanations-off` (evidence & reason omitted)
     across ratings, deal-breaker fields, `model_score`, and verified `matched_skills`.
     """
     mismatched: List[str] = []
@@ -1017,10 +1256,12 @@ __all__ = [
     "PREFIX_CACHE_OPTION_DIFFERENCES",
     "PrefixCacheCallResult",
     "PrefixCacheCheckReport",
+    "PrefixOptionAblation",
     "PromptPrefixDiagnostics",
     "QuoteDebugEntry",
     "analyze_prompt_prefixes",
     "best_profile_deal_breaker_match",
+    "build_benchmark_warnings",
     "classify_quote_source",
     "collect_quote_diagnostics",
     "compare_explanations_test_runs",

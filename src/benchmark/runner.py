@@ -1,4 +1,4 @@
-"""Execution orchestrators for `jobmatcher benchmark` (LLM, --baseline, and --ranker modes)."""
+"""Execution orchestrator for `jobmatcher benchmark`."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import httpx
 
 from src.benchmark.diagnostics import (
-    BaselineBenchmarkEvaluation,
     ExplanationsTestResult,
     FewShotJobOverlap,
     collect_quote_diagnostics,
@@ -21,14 +20,10 @@ from src.benchmark.diagnostics import (
 from src.benchmark.loader import BenchmarkSplit, ExpectedCase, load_benchmark_dataset
 from src.benchmark.metrics import (
     ModelBenchmarkEvaluation,
-    RankerBenchmarkEvaluation,
     evaluate_model_benchmark,
     evaluate_ranker_benchmark,
 )
-from src.benchmark.report import (
-    generate_benchmark_report,
-    generate_ranker_benchmark_report,
-)
+from src.benchmark.report import generate_benchmark_report
 from src.benchmark.state import DEFAULT_FINAL_STATE_PATH, check_and_record_final_split
 from src.benchmark.variants import VariantMode, build_benchmark_jobs
 from src.config import AppConfig
@@ -45,17 +40,42 @@ from src.llm.prompts.scoring_v2 import (
 from src.models import Job
 from src.pipeline.ranker import EmbeddingRanker
 
+VALID_EXPERIMENTS: Tuple[str, ...] = ("explanations-off",)
+
+
+def resolve_variants_for_split(
+    split: str,
+    variants: Optional[str] = None,
+) -> Tuple[VariantMode, str]:
+    """
+    Resolve `--variants` based on `--split`:
+      - `dev` -> `clean` (fast clean screen)
+      - `final` or `all` -> `both` (clean + messy evaluation)
+    Returns `(resolved_variants, reason_label)`.
+    """
+    norm_split = split.strip().lower()
+    if variants is None:
+        if norm_split == "dev":
+            return "clean", "default for split='dev'"
+        return "both", f"default for split='{norm_split}'"
+    norm_variants = variants.strip().lower()
+    if norm_variants not in ("clean", "messy", "both"):
+        raise ValueError(
+            f"Invalid --variants '{variants}'. Choose from: clean, messy, both."
+        )
+    return norm_variants, "user-specified"  # type: ignore[return-value]
+
 
 def prepare_benchmark_cases(
     config: AppConfig,
     *,
     benchmarks_dir: Path = Path("benchmarks"),
     split: BenchmarkSplit = "dev",
-    variants: VariantMode = "both",
-    seed: Optional[int] = None,
+    variants: Optional[VariantMode] = None,
 ):
     """Load benchmark profile, clean jobs, expected labels, and expand requested variants."""
-    eff_seed = config.benchmark.variant_seed if seed is None else seed
+    eff_variants, _ = resolve_variants_for_split(split, variants)
+    eff_seed = config.benchmark.variant_seed
     score_cfg = config.llm.get_step_config("score")
     profile, base_jobs, expected_map = load_benchmark_dataset(
         benchmarks_dir=benchmarks_dir,
@@ -63,7 +83,7 @@ def prepare_benchmark_cases(
     )
     bench_jobs = build_benchmark_jobs(
         base_jobs,
-        variants=variants,
+        variants=eff_variants,
         seed=eff_seed,
         max_job_chars=score_cfg.max_job_chars,
     )
@@ -77,9 +97,10 @@ def run_llm_benchmark(
     *,
     benchmarks_dir: Path = Path("benchmarks"),
     split: BenchmarkSplit = "dev",
-    variants: VariantMode = "both",
-    seed: Optional[int] = None,
+    variants: Optional[VariantMode] = None,
     timeout_override: Optional[float] = None,
+    no_cache: bool = False,
+    experiment: Optional[str] = None,
     lifecycle: Optional[ModelLifecycleManager] = None,
     transport: Optional[httpx.BaseTransport] = None,
     provider_factory: Optional[Callable[[str], BaseLLMProvider]] = None,
@@ -90,16 +111,23 @@ def run_llm_benchmark(
     final_state_path: Path = DEFAULT_FINAL_STATE_PATH,
     timestamp: Optional[datetime] = None,
     preloaded_data: Optional[Tuple[Any, List[Job], Dict[str, ExpectedCase], int]] = None,
-    baseline: bool = False,
-    debug_quotes: bool = False,
-    timing_detail: bool = False,
-    explanations_test: bool = False,
 ) -> Tuple[List[ModelBenchmarkEvaluation], Path, Optional[str]]:
     """
-    Execute the synthetic LLM benchmark across `models` (and/or `--baseline` code-only
-    scoring), compute embedding similarities for `final_score`, check thresholds,
-    track `--split final` held-out state, and write `output/benchmark-<timestamp>.md`.
+    Execute the synthetic benchmark across `models` (or no-model baseline + ranker only when
+    `models` is empty), always computing `code only (no model)` baseline, `EmbeddingRanker`
+    evaluation, quote diagnostics, per-job timings, warnings, and writing both
+    `output/benchmark-<timestamp>.md` and `output/benchmark-<timestamp>.json`.
     """
+    norm_experiment: Optional[str] = None
+    if experiment is not None:
+        norm_experiment = experiment.strip().lower()
+        if norm_experiment not in VALID_EXPERIMENTS:
+            raise ValueError(
+                f"Unknown experiment '{experiment}'. Valid experiments: {', '.join(VALID_EXPERIMENTS)}."
+            )
+
+    eff_variants, variants_reason = resolve_variants_for_split(split, variants)
+
     if preloaded_data is not None:
         profile, bench_jobs, expected_map, eff_seed = preloaded_data
     else:
@@ -107,8 +135,7 @@ def run_llm_benchmark(
             config,
             benchmarks_dir=benchmarks_dir,
             split=split,
-            variants=variants,
-            seed=seed,
+            variants=eff_variants,
         )
 
     # Populate embedding similarities identically to `run` (db=None so variants stay independent)
@@ -122,6 +149,16 @@ def run_llm_benchmark(
         job.model_copy(update={"embedding_score": similarities.get(job.id, job.embedding_score)})
         for job in bench_jobs
     ]
+    ranked_for_eval = sorted(
+        bench_jobs,
+        key=lambda j: j.embedding_score if j.embedding_score is not None else -1.0,
+        reverse=True,
+    )
+    ranker_eval = evaluate_ranker_benchmark(
+        ranked_jobs=ranked_for_eval,
+        expected_map=expected_map,
+        model_name=config.embeddings.model,
+    )
 
     score_cfg = config.llm.get_step_config("score")
     safety_limits = config.llm.safety_limits
@@ -146,19 +183,17 @@ def run_llm_benchmark(
             now=timestamp,
         )
 
-    few_shot_overlaps: List[FewShotJobOverlap] = []
-    if debug_quotes:
-        few_shot_overlaps = find_few_shot_job_overlaps(
-            bench_jobs,
-            min_consecutive_words=6,
-            max_job_chars=score_cfg.max_job_chars,
-        )
+    few_shot_overlaps: List[FewShotJobOverlap] = find_few_shot_job_overlaps(
+        bench_jobs,
+        min_consecutive_words=6,
+        max_job_chars=score_cfg.max_job_chars,
+    )
 
+    run_explanations_exp = norm_experiment == "explanations-off"
     explanations_skip_reason: Optional[str] = None
     evaluations: List[ModelBenchmarkEvaluation] = []
     if models:
-        # When --debug-quotes is enabled, bypass score cache so raw rejected quotes are captured.
-        eff_db = None if debug_quotes else db
+        eff_db = None if no_cache else db
         model_stats = run_model_comparison(
             models=models,
             jobs=bench_jobs,
@@ -174,7 +209,7 @@ def run_llm_benchmark(
         )
 
         allowed_expl = False
-        if explanations_test:
+        if run_explanations_exp:
             allowed_expl, skip_msg = schema_allows_explanations_test(schema_field_order)
             if not allowed_expl:
                 explanations_skip_reason = skip_msg
@@ -185,24 +220,23 @@ def run_llm_benchmark(
                 jobs=bench_jobs,
                 expected_map=expected_map,
                 bench_cfg=config.benchmark,
-                variants_mode=variants,
+                variants_mode=eff_variants,
                 scoring_config=config.scoring,
             )
             ev.field_token_breakdown = estimate_field_token_breakdown(
                 ms.raw_outputs.values(),
                 avg_api_gen_tokens=ms.avg_gen_tokens,
             )
-            if debug_quotes:
-                ev.quote_diagnostics = collect_quote_diagnostics(
-                    ms.model,
-                    ms,
-                    bench_jobs,
-                    profile,
-                    max_job_chars=score_cfg.max_job_chars,
-                )
-                ev.few_shot_overlaps = list(few_shot_overlaps)
+            ev.quote_diagnostics = collect_quote_diagnostics(
+                ms.model,
+                ms,
+                bench_jobs,
+                profile,
+                max_job_chars=score_cfg.max_job_chars,
+            )
+            ev.few_shot_overlaps = list(few_shot_overlaps)
 
-            if explanations_test:
+            if run_explanations_exp:
                 if not allowed_expl:
                     ev.explanations_test = ExplanationsTestResult(
                         model=ms.model,
@@ -234,29 +268,28 @@ def run_llm_benchmark(
                     )
             evaluations.append(ev)
 
-    baseline_eval: Optional[BaselineBenchmarkEvaluation] = None
-    if baseline:
-        baseline_eval = evaluate_baseline_benchmark(
-            bench_jobs,
-            expected_map,
-            profile,
-            config.scoring,
-            max_job_chars=score_cfg.max_job_chars,
-        )
+    # Always compute code-only baseline (zero LLM calls)
+    baseline_eval = evaluate_baseline_benchmark(
+        bench_jobs,
+        expected_map,
+        profile,
+        config.scoring,
+        max_job_chars=score_cfg.max_job_chars,
+    )
 
     report_path = generate_benchmark_report(
         evaluations,
         split=split,
-        variants=variants,
+        variants=eff_variants,
+        variants_reason=variants_reason,
         prompt_version=prompt_version,
         job_count=len(bench_jobs),
         seed=eff_seed,
         schema_field_order=schema_field_order,
         final_warning=final_warning,
         baseline_eval=baseline_eval,
-        debug_quotes=debug_quotes,
-        timing_detail=timing_detail,
-        explanations_test=explanations_test,
+        ranker_eval=ranker_eval,
+        experiment=norm_experiment,
         explanations_skip_reason=explanations_skip_reason,
         few_shot_overlaps=few_shot_overlaps,
         output_dir=output_dir,
@@ -264,49 +297,3 @@ def run_llm_benchmark(
     )
 
     return evaluations, report_path, final_warning
-
-
-def run_ranker_benchmark(
-    config: AppConfig,
-    *,
-    benchmarks_dir: Path = Path("benchmarks"),
-    split: BenchmarkSplit = "dev",
-    variants: VariantMode = "clean",
-    seed: Optional[int] = None,
-    model_instance: Any = None,
-    output_dir: str | Path = "output",
-    timestamp: Optional[datetime] = None,
-) -> Tuple[RankerBenchmarkEvaluation, Path]:
-    """
-    Evaluate `EmbeddingRanker` alone on the synthetic benchmark dataset (no LLM calls)
-    and write `output/benchmark-<timestamp>.md`.
-    """
-    profile, bench_jobs, expected_map, eff_seed = prepare_benchmark_cases(
-        config,
-        benchmarks_dir=benchmarks_dir,
-        split=split,
-        variants=variants,
-        seed=seed,
-    )
-
-    ranker_cfg = config.embeddings.model_copy(
-        update={"min_score": -1.0, "top_n": max(20, min(200, len(bench_jobs)))}
-    )
-    # Note: EmbeddingRanker caches embeddings by job_id; pass db=None so variant texts stay independent
-    ranker = EmbeddingRanker(config=ranker_cfg, db=None, model_instance=model_instance)
-    ranked = ranker.rank(bench_jobs, profile)
-
-    evaluation = evaluate_ranker_benchmark(
-        ranked_jobs=ranked,
-        expected_map=expected_map,
-        model_name=ranker_cfg.model,
-    )
-    report_path = generate_ranker_benchmark_report(
-        evaluation,
-        split=split,
-        variants=variants,
-        seed=eff_seed,
-        output_dir=output_dir,
-        timestamp=timestamp,
-    )
-    return evaluation, report_path

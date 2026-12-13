@@ -392,7 +392,6 @@ def test_detailed_timing_breakdown_and_per_job_table(tmp_path: Path):
         is_tty=False,
         output_dir=tmp_path / "out_timing",
         preloaded_data=(profile, jobs, expected, 42),
-        timing_detail=True,
     )
 
     ms = evals[0].stats
@@ -425,28 +424,10 @@ def test_detailed_timing_breakdown_and_per_job_table(tmp_path: Path):
     assert "Detailed Timing Breakdown" in detail_text
     assert "One-Time Load / Swap (s)" in detail_text
     assert "Steady-State Avg (s/job)" in detail_text
-    assert "Per-Job Timing Detail (`--timing-detail`)" in detail_text
+    assert "### Per-Job Timing Detail" in detail_text
     for jid in ("t1", "t2", "t3"):
         assert f"`{jid}`" in detail_text
-
-    # When timing_detail=False, Per-Job Timing Detail table is omitted
-    _, rep_nodetail, _ = run_llm_benchmark(
-        models=["timing-model:1b"],
-        config=cfg,
-        db=None,
-        split="dev",
-        variants="clean",
-        transport=transport,
-        embedding_model_instance=FakeEmbedder(),
-        clock=step_clock,
-        is_tty=False,
-        output_dir=tmp_path / "out_notimingdetail",
-        preloaded_data=(profile, jobs, expected, 42),
-        timing_detail=False,
-    )
-    nodetail_text = rep_nodetail.read_text(encoding="utf-8")
-    assert "Detailed Timing Breakdown" in nodetail_text
-    assert "Per-Job Timing Detail" not in nodetail_text
+    assert detail_text.count("<details>") == detail_text.count("</details>")
 
 
 # ---------------------------------------------------------------------------
@@ -454,19 +435,15 @@ def test_detailed_timing_breakdown_and_per_job_table(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 
-def test_prefix_cache_check_reuse_no_reuse_and_cli(tmp_path: Path):
+def test_prefix_cache_check_judged_by_seconds_option_ablations_and_check_speed_cli(tmp_path: Path):
     seen_payloads: List[Dict[str, Any]] = []
 
-    def handler_reused(request: httpx.Request) -> httpx.Response:
+    def handler_reused_despite_constant_token_count(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         seen_payloads.append(body)
         idx = len(seen_payloads)
-        if idx == 1:
-            cnt, dur = 1200, 900_000_000
-        elif idx == 2:
-            cnt, dur = 1, 5_000_000
-        else:
-            cnt, dur = 45, 40_000_000
+        # Constant prompt_eval_count=1200 across all calls; reuse is strictly judged by prompt_eval_duration_s!
+        dur = 900_000_000 if idx == 1 else (5_000_000 if idx == 2 else 40_000_000)
         return httpx.Response(
             200,
             content=_ndjson_stream(
@@ -475,7 +452,7 @@ def test_prefix_cache_check_reuse_no_reuse_and_cli(tmp_path: Path):
                     {
                         "response": "",
                         "done": True,
-                        "prompt_eval_count": cnt,
+                        "prompt_eval_count": 1200,
                         "prompt_eval_duration": dur,
                         "eval_count": 20,
                         "eval_duration": 100_000_000,
@@ -486,15 +463,15 @@ def test_prefix_cache_check_reuse_no_reuse_and_cli(tmp_path: Path):
 
     rep_yes = run_prefix_cache_check(
         "qwen3.5:0.8b",
+        step="score",
         keep_alive="15m",
         num_ctx=4096,
         use_format=True,
-        transport=httpx.MockTransport(handler_reused),
+        transport=httpx.MockTransport(handler_reused_despite_constant_token_count),
     )
-    assert len(seen_payloads) == 3
+    assert len(seen_payloads) == 3  # no ablations needed when shared start is reused
     assert seen_payloads[0]["prompt"] == seen_payloads[1]["prompt"]
     assert seen_payloads[0]["prompt"] != seen_payloads[2]["prompt"]
-    # First 500 chars shared across all 3 requests
     assert seen_payloads[0]["prompt"][:500] == seen_payloads[2]["prompt"][:500]
     for p in seen_payloads:
         assert p["keep_alive"] == "15m"
@@ -504,24 +481,58 @@ def test_prefix_cache_check_reuse_no_reuse_and_cli(tmp_path: Path):
     assert rep_yes.reused_exact_repeat is True
     assert rep_yes.reused_shared_prefix is True
     assert rep_yes.verdict.startswith("YES")
-    assert len(rep_yes.option_differences) == len(PREFIX_CACHE_OPTION_DIFFERENCES)
+    assert rep_yes.option_ablations == []
 
-    # No-reuse case + --no-format
-    seen_noformat: List[Dict[str, Any]] = []
+    # Option ablation case: `format` blocks prefix reuse; removing `format` restores reuse!
+    ablation_requests: List[Dict[str, Any]] = []
+    call_counter = {"round": {}}
 
-    def handler_no_reuse(request: httpx.Request) -> httpx.Response:
+    def handler_format_blocks_reuse(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "qwen3.5:0.8b"}]})
         body = json.loads(request.content.decode("utf-8"))
-        seen_noformat.append(body)
+        if "prompt" not in body:
+            return httpx.Response(200, json={"done": True})
+        ablation_requests.append(body)
+        # Speed calibration probe is short; prefix probe prompts have >1000 chars
+        if len(body["prompt"]) < 400:
+            return httpx.Response(
+                200,
+                content=_ndjson_stream(
+                    [
+                        {"response": '{"ok": true, "summary": "ok"}', "done": False},
+                        {
+                            "response": "",
+                            "done": True,
+                            "prompt_eval_count": 200,
+                            "prompt_eval_duration": 1_000_000_000,
+                            "eval_count": 50,
+                            "eval_duration": 1_000_000_000,
+                        },
+                    ]
+                ),
+            )
+        sig = (
+            "num_ctx" in body.get("options", {}),
+            "format" in body,
+            "keep_alive" in body,
+            "think" in body,
+        )
+        cnt_idx = call_counter["round"].get(sig, 0) + 1
+        call_counter["round"][sig] = cnt_idx
+        has_format = sig[1]
+        # Reuse happens ONLY when `format` is removed and call > 1
+        dur = 40_000_000 if (not has_format and cnt_idx >= 2) else 900_000_000
         return httpx.Response(
             200,
             content=_ndjson_stream(
                 [
-                    {"response": "ok", "done": False},
+                    {"response": '{"target_titles": []}', "done": False},
                     {
                         "response": "",
                         "done": True,
                         "prompt_eval_count": 1200,
-                        "prompt_eval_duration": 900_000_000,
+                        "prompt_eval_duration": dur,
                         "eval_count": 20,
                         "eval_duration": 100_000_000,
                     },
@@ -529,46 +540,58 @@ def test_prefix_cache_check_reuse_no_reuse_and_cli(tmp_path: Path):
             ),
         )
 
-    rep_no = run_prefix_cache_check(
+    transport_ab = httpx.MockTransport(handler_format_blocks_reuse)
+    notices: List[str] = []
+    rep_ab = run_prefix_cache_check(
         "qwen3.5:0.8b",
-        use_format=False,
-        transport=httpx.MockTransport(handler_no_reuse),
+        step="extract",
+        transport=transport_ab,
+        on_ablation_start=lambda: notices.append("retesting"),
     )
-    assert all("format" not in p for p in seen_noformat)
-    assert rep_no.prefix_reused is False
-    assert rep_no.verdict.startswith("NO")
+    assert rep_ab.reused_shared_prefix is False
+    assert notices == ["retesting"]
+    assert [ab.removed_option for ab in rep_ab.option_ablations] == ["num_ctx", "format", "keep_alive", "think"]
+    assert rep_ab.culprit_options == ["format"]
+    assert rep_ab.verdict.startswith("NO")
 
-    # CLI check-prefix-cache end-to-end with mocked model check & report
+    # Old `check-prefix-cache` command must be removed
+    assert cli_runner.invoke(app, ["check-prefix-cache"]).exit_code != 0
+
+    # `check-speed --model ... --step extract` runs speed calibration + estimates + prefix check + ablations
+    ablation_requests.clear()
+    call_counter["round"].clear()
+    db_file = tmp_path / "cs.db"
     cfg_file = tmp_path / "cfg.yaml"
-    cfg_file.write_text("llm:\n  default:\n    model: qwen3.5:0.8b\n", encoding="utf-8")
-    with patch("src.cli.check_ollama_models_available", return_value=(True, ["qwen3.5:0.8b"])), patch(
-        "src.cli.run_prefix_cache_check", return_value=rep_no
-    ) as mock_probe:
+    cfg_file.write_text(
+        f"llm:\n  default:\n    model: qwen3.5:0.8b\n    keep_alive: 20m\n    num_ctx: 8192\npaths:\n  db_path: {db_file}\n",
+        encoding="utf-8",
+    )
+    from src.llm import get_llm_provider as real_get_llm_provider
+
+    with patch("src.cli.ModelLifecycleManager", return_value=ModelLifecycleManager(transport=transport_ab)), patch(
+        "src.cli.get_llm_provider",
+        side_effect=lambda cfg, db=None, **kw: real_get_llm_provider(cfg, db, transport=transport_ab, **kw),
+    ):
         res = cli_runner.invoke(
             app,
             [
-                "check-prefix-cache",
+                "check-speed",
                 "--model",
                 "qwen3.5:0.8b",
-                "--keep-alive",
-                "20m",
-                "--num-ctx",
-                "8192",
-                "--no-format",
+                "--step",
+                "extract",
                 "--config",
                 str(cfg_file),
             ],
         )
     assert res.exit_code == 0, res.output
-    kwargs = mock_probe.call_args.kwargs
-    assert kwargs["keep_alive"] == "20m"
-    assert kwargs["num_ctx"] == 8192
-    assert kwargs["use_format"] is False
-    assert "prompt_eval_count=1200" in res.output
+    assert "1 extraction ~" in res.output
+    assert "scoring 5 jobs ~" in res.output
+    assert "10 jobs ~" in res.output
+    assert "30 jobs ~" in res.output
+    assert "Shared start was not reused" in res.output
     assert "prompt_eval_duration=0.900s" in res.output
-    assert "NO — Ollama did NOT reuse the prompt prefix" in res.output
-    for key in ("keep_alive", "num_ctx", "options", "format", "endpoint"):
-        assert key in res.output
+    assert "Removing format restored shared-prefix reuse" in res.output
 
 
 # ---------------------------------------------------------------------------
@@ -654,7 +677,7 @@ def test_explanations_test_skips_when_evidence_precedes_deal_breaker_and_runs_wh
         is_tty=False,
         output_dir=tmp_path / "out_skip",
         preloaded_data=(profile, jobs, expected, 42),
-        explanations_test=True,
+        experiment="explanations-off",
     )
     assert len(call_log) == 2  # Only normal pass ran
     assert evals_skip[0].explanations_test is not None
@@ -707,7 +730,7 @@ def test_explanations_test_skips_when_evidence_precedes_deal_breaker_and_runs_wh
         is_tty=False,
         output_dir=tmp_path / "out_eq",
         preloaded_data=(profile, jobs, expected, 42),
-        explanations_test=True,
+        experiment="explanations-off",
     )
     assert len(call_log) == 4  # 2 normal + 2 omit_explanations under separate cache keys
     assert [c["no_expl"] for c in call_log] == [False, False, True, True]
@@ -732,7 +755,7 @@ def test_explanations_test_skips_when_evidence_precedes_deal_breaker_and_runs_wh
         is_tty=False,
         output_dir=tmp_path / "out_eq_cached",
         preloaded_data=(profile, jobs, expected, 42),
-        explanations_test=True,
+        experiment="explanations-off",
     )
     assert len(call_log) == 0
     assert evals_cached[0].explanations_test.all_identical is True
@@ -749,7 +772,7 @@ def test_explanations_test_skips_when_evidence_precedes_deal_breaker_and_runs_wh
         is_tty=False,
         output_dir=tmp_path / "out_mm",
         preloaded_data=(profile, jobs, expected, 42),
-        explanations_test=True,
+        experiment="explanations-off",
     )
     er_mm = evals_mm[0].explanations_test
     assert er_mm is not None and er_mm.executed is True
@@ -830,7 +853,6 @@ def test_debug_quotes_source_attribution_and_few_shot_overlaps(tmp_path: Path):
         is_tty=False,
         output_dir=tmp_path / "out_src",
         preloaded_data=(profile, jobs, expected, 42),
-        debug_quotes=True,
     )
 
     by_id = {q.job_id: q for q in evals[0].quote_diagnostics}
@@ -873,3 +895,14 @@ def test_docs_models_and_readme_updated_columns_and_prompt_version_note():
     readme_txt = Path("README.md").read_text(encoding="utf-8")
     assert "prompt_version" in readme_txt
     assert "not comparable" in readme_txt.lower()
+    assert "docs/BENCHMARK.md" in readme_txt
+
+    bench_doc = Path("docs/BENCHMARK.md")
+    assert bench_doc.exists()
+    bench_doc_txt = bench_doc.read_text(encoding="utf-8")
+    assert "schema_version" in bench_doc_txt
+
+    for doc_path in ("README.md", "docs/MODELS.md", "docs/BENCHMARK.md", "benchmarks/README.md"):
+        doc_txt = Path(doc_path).read_text(encoding="utf-8")
+        for removed in ("check-prefix-cache", "--ranker", "--baseline", "--debug-quotes", "--timing-detail", "--explanations-test"):
+            assert removed not in doc_txt, f"Stale flag {removed} found in {doc_path}" 

@@ -339,6 +339,28 @@ class ModelRunStats:
         later = self.prompt_tokens_samples[1:]
         return sum(later) / len(later)
 
+    @property
+    def first_job_prompt_eval_seconds(self) -> Optional[float]:
+        """Prompt-processing duration (seconds) for the first uncached successful call."""
+        non_cached = [t for t in self.job_timings if not t.cached and not t.failed]
+        if non_cached and any(t.prompt_eval_seconds > 0 for t in non_cached):
+            return float(non_cached[0].prompt_eval_seconds)
+        if self.prompt_eval_seconds_samples:
+            return float(self.prompt_eval_seconds_samples[0])
+        return None
+
+    @property
+    def later_jobs_avg_prompt_eval_seconds(self) -> Optional[float]:
+        """Average prompt-processing duration (seconds) across uncached jobs after the first."""
+        non_cached = [t for t in self.job_timings if not t.cached and not t.failed]
+        if len(non_cached) >= 2 and any(t.prompt_eval_seconds > 0 for t in non_cached):
+            later = [t.prompt_eval_seconds for t in non_cached[1:]]
+            return sum(later) / len(later)
+        if len(self.prompt_eval_seconds_samples) >= 2:
+            later = self.prompt_eval_seconds_samples[1:]
+            return sum(later) / len(later)
+        return None
+
     def score_distribution(self) -> Optional[Tuple[int, float, int]]:
         scores = [r.score for r in self.results.values()]
         if not scores:

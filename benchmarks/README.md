@@ -2,6 +2,16 @@
 
 This directory contains a pinned synthetic benchmark for evaluating and comparing local scoring models offline before running them on real job feeds.
 
+## Usage
+
+Benchmark flags: `--models`, `--split`, `--variants`, `--timeout`, `--no-cache`, `--yes`, `--experiment`
+
+- Baseline + embedding ranker only (zero LLM calls): `jobmatcher benchmark`
+- Screen LLM models on the dev split (`--variants` defaults to `clean`): `jobmatcher benchmark --models <model1,model2> --split dev`
+- Verify once on the held-out `final` split (`--variants` defaults to `both`): `jobmatcher benchmark --models <model> --split final`
+
+See [docs/BENCHMARK.md](../docs/BENCHMARK.md) for how to read `output/benchmark-<timestamp>.md`, warning rules, and the companion `.json` sidecar schema.
+
 ## Files
 
 - `profile.benchmark.json`: Pinned candidate profile matching the `CVProfile` schema (do not update when `examples/profile.example.json` changes).
