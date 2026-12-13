@@ -6,6 +6,21 @@ By contributing, you agree that your contribution is released under the project'
 
 ---
 
+## Documentation
+
+Before making changes, review the relevant documentation in `docs/`:
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — pipeline stages, schemas, score computation, and SQLite tables.
+- [docs/CONFIGURATION.md](docs/CONFIGURATION.md) — every `config.yaml` key, defaults, and cache-key behavior.
+- [docs/MODELS.md](docs/MODELS.md) — per-step model selection, hardware notes, OpenRouter setup, and benchmark log.
+- [docs/BENCHMARK.md](docs/BENCHMARK.md) — synthetic benchmark usage, report structure, warnings, and sidecar schema.
+- [docs/SOURCES.md](docs/SOURCES.md) — supported job sources and normalization details.
+- [docs/TERMS_TEMPLATE.md](docs/TERMS_TEMPLATE.md) — template for documenting a new job source's terms of service.
+
+If you change a config key, CLI command, or the score computation, update the matching file in docs/ in the same pull request.
+
+---
+
 ## Architecture Overview
 
 1. **Adapters (`src/adapters/<source>/`)**: fetch public job listings and normalize them to a common schema.
@@ -14,7 +29,7 @@ By contributing, you agree that your contribution is released under the project'
 4. **LLM scorer (`src/llm/`)**: scores top candidates against `profile.json` using Ollama (or optionally OpenRouter), with per-step config inheritance, streaming timeouts, and model lifecycle management.
 5. **Report (`src/report/`)**: Markdown output.
 
-When the profile schema (`CVProfile`) changes, `examples/profile.example.json` must be updated in the same pull request.
+When the profile schema (`CVProfile`) changes, `examples/profile.example.json` must be updated in the same pull request. For full architecture details, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
@@ -83,7 +98,8 @@ Add a section for the new source to [docs/SOURCES.md](docs/SOURCES.md) using the
 ### Before Opening a Pull Request
 - [ ] Adapter subclasses `BaseAdapter`, uses `src/adapters/http.py`, and is wired into config, `run`, and `list-sources`.
 - [ ] `src/adapters/<source>/TERMS.md` is complete and includes a `Last checked` date.
-- [ ] The source has a section in docs/SOURCES.md.
+- [ ] The source has a section in [docs/SOURCES.md](docs/SOURCES.md).
+- [ ] Config key, CLI command, or score computation updates include matching edits in `docs/`.
 - [ ] Synthetic fixture and offline tests are added, and the full offline test suite passes.
 
 ---
