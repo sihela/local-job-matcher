@@ -340,11 +340,27 @@ class LLMConfig(BaseModel):
         return LLMStepConfig.model_validate(merged)
 
 
+VALID_EMBEDDING_DEVICES: tuple[str, ...] = ("cpu", "auto", "cuda")
+
+
 class EmbeddingsConfig(BaseModel):
     model: str = Field(default="all-MiniLM-L6-v2")
     top_n: int = Field(default=30, ge=1, le=200)
     batch_size: int = Field(default=32, ge=1)
     min_score: float = Field(default=0.0, ge=-1.0, le=1.0)
+    device: str = Field(default="cpu")
+
+    @field_validator("device", mode="before")
+    @classmethod
+    def _validate_device(cls, v: Any) -> str:
+        if v is None:
+            return "cpu"
+        norm = str(v).strip().lower()
+        if norm not in VALID_EMBEDDING_DEVICES:
+            raise ValueError(
+                f"Invalid embeddings.device '{v}'. Valid values: {', '.join(VALID_EMBEDDING_DEVICES)}."
+            )
+        return norm
 
 
 class ScoringWeightsConfig(BaseModel):

@@ -55,6 +55,7 @@ def test_load_config_example():
     assert cfg.scoring.weights.model == 0.7
     assert cfg.scoring.weights.coverage == 0.2
     assert cfg.scoring.weights.embedding == 0.1
+    assert cfg.embeddings.device == "cpu"
     assert cfg.report.show_skills_min_score == 40
     assert cfg.benchmark.min_good_vs_bad_accuracy == 0.90
     assert cfg.benchmark.require_good_vs_maybe is False
@@ -272,3 +273,19 @@ def test_scoring_deal_breaker_checks_validation():
     assert "verbatim" in msg
     assert "negation" in msg
     assert "profile_overlap" in msg
+
+
+def test_embeddings_device_validation_and_default():
+    default_cfg = AppConfig()
+    assert default_cfg.embeddings.device == "cpu"
+
+    for valid in ("cpu", "auto", "cuda", " AUTO "):
+        cfg = AppConfig.model_validate({"embeddings": {"device": valid}})
+        assert cfg.embeddings.device == valid.strip().lower()
+
+    with pytest.raises(ValidationError) as exc_info:
+        AppConfig.model_validate({"embeddings": {"device": "tpu"}})
+    msg = str(exc_info.value)
+    assert "cpu" in msg
+    assert "auto" in msg
+    assert "cuda" in msg

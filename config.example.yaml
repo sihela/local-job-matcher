@@ -74,6 +74,7 @@ embeddings:
   top_n: 30                   # Number of top embedding-ranked jobs to forward to LLM scoring (20-50)
   batch_size: 32              # Batch size for local embedding generation
   min_score: 0.0              # Minimum cosine similarity threshold (-1.0 to 1.0)
+  device: "cpu"               # Embedding device: "cpu" (default, keeps VRAM free for Ollama), "auto" (CUDA if supported by installed torch, else CPU), or "cuda" (require compatible CUDA)
 
 # Scoring Caps & Blend Weights (applied at report time after cache lookup; changing these preserves cached LLM outputs)
 scoring:

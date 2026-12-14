@@ -208,6 +208,7 @@ An **embedding** turns text into a list of numbers that capture meaning so jobs 
 | `embeddings.top_n` | integer (`1`–`200` in config) | `30` | Number of top-ranked jobs passed to LLM scoring. In `jobmatcher run`, the ranker clamps this value to `20`–`50`. Overridden via `jobmatcher run --top`. |
 | `embeddings.batch_size` | integer (`>= 1`) | `32` | Number of job texts encoded together per batch. |
 | `embeddings.min_score` | float (`-1.0`–`1.0`) | `0.0` | Minimum cosine similarity required to keep a job for LLM scoring. |
+| `embeddings.device` | string (`cpu` \| `auto` \| `cuda`) | `"cpu"` | Device for embedding inference: `"cpu"` (never uses CUDA; preserves GPU VRAM for Ollama), `"auto"` (uses CUDA only if available and GPU compute capability is supported by installed PyTorch, falling back to CPU on mismatch or CUDA error), or `"cuda"` (requires compatible CUDA, fails clearly otherwise). |
 
 **Example:**
 
@@ -217,6 +218,7 @@ embeddings:
   top_n: 30
   batch_size: 32
   min_score: 0.0
+  device: "cpu"
 ```
 
 ---

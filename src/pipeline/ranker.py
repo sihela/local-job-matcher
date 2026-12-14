@@ -3,15 +3,116 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional
+import re
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from src.adapters.base import clean_html
-from src.config import EmbeddingsConfig
+from src.config import VALID_EMBEDDING_DEVICES, EmbeddingsConfig
 from src.db import Database
 from src.models import Job, UserProfile
 
 logger = logging.getLogger("jobmatcher.pipeline.ranker")
+
+
+def _is_cuda_capability_supported(
+    capability: Tuple[int, int],
+    arch_list: Sequence[str],
+) -> bool:
+    """
+    Check whether a CUDA compute capability `(major, minor)` is supported by the
+    installed PyTorch build's `get_arch_list()` (e.g. `['sm_75', 'sm_80', 'sm_100']`).
+    """
+    if not arch_list:
+        return False
+    major, minor = int(capability[0]), int(capability[1])
+    cap_num = major * 10 + minor
+    for arch in arch_list:
+        norm = str(arch).strip().lower()
+        m_sm = re.match(r"^sm_(\d+)", norm)
+        if m_sm and int(m_sm.group(1)) == cap_num:
+            return True
+        m_compute = re.match(r"^compute_(\d+)", norm)
+        if m_compute and int(m_compute.group(1)) <= cap_num:
+            return True
+    return False
+
+
+def _is_cuda_runtime_error(exc: BaseException) -> bool:
+    """Return True if `exc` looks like a CUDA / accelerator execution error."""
+    msg = str(exc).lower()
+    cls_name = type(exc).__name__.lower()
+    return (
+        "cuda" in msg
+        or "no kernel image" in msg
+        or "accelerator" in cls_name
+        or "cublas" in msg
+        or "cudnn" in msg
+    )
+
+
+def _get_cuda_device_label(torch_mod: Any) -> str:
+    """Best-effort human-readable CUDA device name prefix without failing on mocks."""
+    try:
+        if hasattr(torch_mod.cuda, "get_device_name"):
+            name = torch_mod.cuda.get_device_name(0)
+            if name:
+                return f" '{name}'"
+    except Exception:
+        pass
+    return ""
+
+
+def resolve_embedding_device(requested: str = "cpu") -> str:
+    """
+    Resolve the PyTorch device for SentenceTransformer according to `embeddings.device`:
+      - 'cpu': never touch CUDA; always returns 'cpu'.
+      - 'auto': use 'cuda' only when `torch.cuda.is_available()` and GPU compute
+        capability is present in `torch.cuda.get_arch_list()`; otherwise log one
+        warning and fall back to 'cpu'.
+      - 'cuda': require available + supported CUDA, raising RuntimeError otherwise.
+    """
+    norm = (requested or "cpu").strip().lower()
+    if norm not in VALID_EMBEDDING_DEVICES:
+        raise ValueError(
+            f"Invalid embeddings.device '{requested}'. Valid values: {', '.join(VALID_EMBEDDING_DEVICES)}."
+        )
+    if norm == "cpu":
+        return "cpu"
+
+    import torch
+
+    if not torch.cuda.is_available():
+        if norm == "cuda":
+            raise RuntimeError(
+                "embeddings.device is set to 'cuda', but CUDA is not available in the installed PyTorch build. "
+                "Set `embeddings.device: cpu` in config.yaml or install CPU-only torch."
+            )
+        return "cpu"
+
+    cap = torch.cuda.get_device_capability(0)
+    arch_list = list(torch.cuda.get_arch_list() or [])
+    if _is_cuda_capability_supported(cap, arch_list):
+        return "cuda"
+
+    cap_str = f"sm_{int(cap[0])}{int(cap[1])}"
+    supported_str = ", ".join(str(a) for a in arch_list) if arch_list else "none"
+    gpu_label = _get_cuda_device_label(torch)
+    if norm == "cuda":
+        raise RuntimeError(
+            f"embeddings.device is set to 'cuda', but GPU{gpu_label} ({cap_str}) is not supported by the "
+            f"installed PyTorch build (supported: {supported_str}). "
+            "Set `embeddings.device: cpu` in config.yaml or install CPU-only torch."
+        )
+
+    logger.warning(
+        "CUDA GPU%s (%s) is not supported by the installed PyTorch build (supported: %s); "
+        "falling back to CPU for embeddings.",
+        gpu_label,
+        cap_str,
+        supported_str,
+    )
+    return "cpu"
 
 
 def build_profile_texts(profile: UserProfile | Dict[str, Any]) -> List[str]:
@@ -94,17 +195,75 @@ class EmbeddingRanker:
         self.config = config
         self.db = db
         self.model_name = config.model
+        self.requested_device = getattr(config, "device", "cpu")
         self._model = model_instance
+        self._owns_model = model_instance is None
+        self._resolved_device: Optional[str] = None
+        self._encoded_once = False
+
+    def _load_model_on_device(self, device: str) -> Any:
+        from sentence_transformers import SentenceTransformer
+
+        return SentenceTransformer(self.model_name, device=device)
 
     @property
     def model(self) -> Any:
-        """Lazy load sentence-transformers model to save memory until needed."""
+        """Lazy load sentence-transformers model with safe device resolution."""
         if self._model is None:
+            device = resolve_embedding_device(self.requested_device)
             logger.info("Loading sentence-transformers model: %s", self.model_name)
-            from sentence_transformers import SentenceTransformer
-
-            self._model = SentenceTransformer(self.model_name)
+            try:
+                loaded = self._load_model_on_device(device)
+            except RuntimeError as exc:
+                if _is_cuda_runtime_error(exc) and device == "cuda":
+                    if self.requested_device == "auto":
+                        logger.warning(
+                            "CUDA embedding model load failed (%s); falling back to CPU.",
+                            exc,
+                        )
+                        device = "cpu"
+                        loaded = self._load_model_on_device("cpu")
+                    else:
+                        raise RuntimeError(
+                            f"Failed to load embedding model '{self.model_name}' on CUDA ({exc}). "
+                            "Set `embeddings.device: cpu` in config.yaml or install CPU-only torch."
+                        ) from exc
+                else:
+                    raise
+            self._resolved_device = device
+            logger.info("Embeddings device: %s", device)
+            self._model = loaded
         return self._model
+
+    def _encode(self, texts: List[str], **kwargs: Any) -> np.ndarray:
+        model = self.model
+        try:
+            result = model.encode(texts, **kwargs)
+            self._encoded_once = True
+            return result
+        except RuntimeError as exc:
+            if (
+                self._owns_model
+                and self._resolved_device == "cuda"
+                and _is_cuda_runtime_error(exc)
+            ):
+                if not self._encoded_once and self.requested_device == "auto":
+                    logger.warning(
+                        "CUDA embedding inference failed (%s); falling back to CPU.",
+                        exc,
+                    )
+                    self._resolved_device = "cpu"
+                    self._model = self._load_model_on_device("cpu")
+                    logger.info("Embeddings device: cpu")
+                    result = self._model.encode(texts, **kwargs)
+                    self._encoded_once = True
+                    return result
+                if self.requested_device == "cuda":
+                    raise RuntimeError(
+                        f"CUDA embedding inference failed ({exc}). "
+                        "Set `embeddings.device: cpu` in config.yaml or install CPU-only torch."
+                    ) from exc
+            raise
 
     def compute_similarities(
         self,
@@ -143,7 +302,7 @@ class EmbeddingRanker:
                 len(jobs_to_embed),
                 self.config.batch_size,
             )
-            new_embeddings = self.model.encode(
+            new_embeddings = self._encode(
                 texts_to_embed,
                 batch_size=self.config.batch_size,
                 normalize_embeddings=True,
@@ -160,7 +319,7 @@ class EmbeddingRanker:
 
         # 3. Build and encode profile texts
         profile_texts = build_profile_texts(profile)
-        profile_embs = self.model.encode(
+        profile_embs = self._encode(
             profile_texts,
             normalize_embeddings=True,
             show_progress_bar=False,

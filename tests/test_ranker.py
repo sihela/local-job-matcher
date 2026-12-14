@@ -172,3 +172,218 @@ def test_embedding_ranker_top_n_and_min_score(temp_db: Database):
 
     ranked = ranker.rank(jobs, profile)
     assert len(ranked) == 22
+
+
+def _install_fake_sentence_transformers(monkeypatch: pytest.MonkeyPatch, created_calls: list, *, fail_cuda_encode: bool = False):
+    import sys
+    import types
+
+    class FakeSentenceTransformer:
+        def __init__(self, model_name: str, *, device: str = "cpu", **_kwargs):
+            created_calls.append((model_name, device))
+            self.device = device
+            self._helper = MockSentenceTransformer(dim=8)
+
+        def encode(self, texts, batch_size=32, normalize_embeddings=True, show_progress_bar=False):
+            if fail_cuda_encode and self.device == "cuda":
+                raise RuntimeError("CUDA error: no kernel image is available for execution on the device")
+            return self._helper.encode(
+                texts,
+                batch_size=batch_size,
+                normalize_embeddings=normalize_embeddings,
+                show_progress_bar=show_progress_bar,
+            )
+
+    fake_mod = types.ModuleType("sentence_transformers")
+    fake_mod.SentenceTransformer = FakeSentenceTransformer  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_mod)
+
+
+def test_embedding_ranker_default_cpu_never_touches_cuda(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture):
+    import logging
+    import torch
+
+    cuda_calls: list[str] = []
+
+    def fail_if_called(*_args, **_kwargs):
+        cuda_calls.append("called")
+        raise AssertionError("CUDA function should never be called when embeddings.device='cpu'")
+
+    monkeypatch.setattr(torch.cuda, "is_available", fail_if_called)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", fail_if_called)
+    monkeypatch.setattr(torch.cuda, "get_arch_list", fail_if_called)
+
+    created: list = []
+    _install_fake_sentence_transformers(monkeypatch, created)
+
+    cfg = EmbeddingsConfig()
+    assert cfg.device == "cpu"
+    ranker = EmbeddingRanker(config=cfg)
+    jobs = [
+        Job(
+            id="j-cpu",
+            title="Python Developer",
+            company="Example Labs",
+            description="Python and SQL role.",
+            url="https://example.com/1",
+            source="greenhouse",
+        )
+    ]
+    profile = UserProfile(target_roles=["Python Developer"], skills=["Python"])
+
+    with caplog.at_level(logging.INFO):
+        sims = ranker.compute_similarities(jobs, profile)
+
+    assert "j-cpu" in sims
+    assert cuda_calls == []
+    assert created == [(cfg.model, "cpu")]
+    assert caplog.text.count("Embeddings device: cpu") == 1
+
+
+def test_embedding_ranker_auto_unsupported_arch_falls_back_to_cpu_with_one_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    import logging
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _idx=0: (5, 0))
+    monkeypatch.setattr(torch.cuda, "get_arch_list", lambda: ["sm_75", "sm_80", "sm_120"])
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _idx=0: "GeForce 940MX")
+
+    created: list = []
+    _install_fake_sentence_transformers(monkeypatch, created)
+
+    cfg = EmbeddingsConfig(device="auto")
+    ranker = EmbeddingRanker(config=cfg)
+    jobs = [
+        Job(
+            id="j-auto-unsup",
+            title="Backend Dev",
+            company="Example Labs",
+            description="Python SQL.",
+            url="https://example.com/1",
+            source="greenhouse",
+        )
+    ]
+    profile = UserProfile(target_roles=["Backend Dev"], skills=["Python"])
+
+    with caplog.at_level(logging.INFO):
+        sims = ranker.compute_similarities(jobs, profile)
+
+    assert "j-auto-unsup" in sims
+    assert created == [(cfg.model, "cpu")]
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "sm_50" in warnings[0].message
+    assert "Embeddings device: cpu" in caplog.text
+
+
+def test_embedding_ranker_auto_supported_arch_uses_cuda(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    import logging
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _idx=0: (8, 6))
+    monkeypatch.setattr(torch.cuda, "get_arch_list", lambda: ["sm_75", "sm_80", "sm_86"])
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _idx=0: "GeForce RTX 3060")
+
+    created: list = []
+    _install_fake_sentence_transformers(monkeypatch, created)
+
+    cfg = EmbeddingsConfig(device="auto")
+    ranker = EmbeddingRanker(config=cfg)
+    jobs = [
+        Job(
+            id="j-auto-cuda",
+            title="Backend Dev",
+            company="Example Labs",
+            description="Python SQL.",
+            url="https://example.com/1",
+            source="greenhouse",
+        )
+    ]
+    profile = UserProfile(target_roles=["Backend Dev"], skills=["Python"])
+
+    with caplog.at_level(logging.INFO):
+        sims = ranker.compute_similarities(jobs, profile)
+
+    assert "j-auto-cuda" in sims
+    assert created == [(cfg.model, "cuda")]
+    assert "Embeddings device: cuda" in caplog.text
+
+
+def test_embedding_ranker_auto_falls_back_when_encode_raises_cuda_runtime_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    import logging
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _idx=0: (8, 6))
+    monkeypatch.setattr(torch.cuda, "get_arch_list", lambda: ["sm_86"])
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _idx=0: "Test GPU")
+
+    created: list = []
+    _install_fake_sentence_transformers(monkeypatch, created, fail_cuda_encode=True)
+
+    cfg = EmbeddingsConfig(device="auto")
+    ranker = EmbeddingRanker(config=cfg)
+    jobs = [
+        Job(
+            id="j-rt-fallback",
+            title="Backend Dev",
+            company="Example Labs",
+            description="Python SQL.",
+            url="https://example.com/1",
+            source="greenhouse",
+        )
+    ]
+    profile = UserProfile(target_roles=["Backend Dev"], skills=["Python"])
+
+    with caplog.at_level(logging.INFO):
+        sims = ranker.compute_similarities(jobs, profile)
+
+    assert "j-rt-fallback" in sims
+    assert created == [(cfg.model, "cuda"), (cfg.model, "cpu")]
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "falling back to CPU" in warnings[0].message
+    assert "Embeddings device: cpu" in caplog.text
+
+
+def test_embedding_ranker_cuda_unsupported_arch_raises_clear_error(monkeypatch: pytest.MonkeyPatch):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _idx=0: (5, 0))
+    monkeypatch.setattr(torch.cuda, "get_arch_list", lambda: ["sm_75", "sm_80"])
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _idx=0: "GeForce 940MX")
+
+    created: list = []
+    _install_fake_sentence_transformers(monkeypatch, created)
+
+    cfg = EmbeddingsConfig(device="cuda")
+    ranker = EmbeddingRanker(config=cfg)
+    jobs = [
+        Job(
+            id="j-cuda-err",
+            title="Backend Dev",
+            company="Example Labs",
+            description="Python SQL.",
+            url="https://example.com/1",
+            source="greenhouse",
+        )
+    ]
+    profile = UserProfile(target_roles=["Backend Dev"], skills=["Python"])
+
+    with pytest.raises(RuntimeError) as exc_info:
+        ranker.compute_similarities(jobs, profile)
+
+    msg = str(exc_info.value)
+    assert "sm_50" in msg
+    assert "embeddings.device: cpu" in msg
+    assert "CPU-only torch" in msg
+    assert created == []

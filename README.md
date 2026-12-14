@@ -70,6 +70,7 @@ flowchart TD
    mamba activate jobmatcher
    pip install -e .
    ```
+   If you install without `environment.yml`, install CPU-only PyTorch first with `pip install torch --index-url https://download.pytorch.org/whl/cpu`, because the default Linux PyPI build downloads gigabytes of CUDA libraries and may not support older GPUs; embeddings run fine on CPU.
 3. **Environment variables (optional, OpenRouter only):**
    ```bash
    cp .env.example .env
@@ -147,6 +148,13 @@ To measure model speed (`check-speed`), blind-label real jobs (`label`), compare
 - [docs/TERMS_TEMPLATE.md](docs/TERMS_TEMPLATE.md) — compliance checklist template for adding new adapters.
 - [CHANGELOG.md](CHANGELOG.md) — version history and notable changes.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — adapter rules, fixture guidelines, and test workflow.
+- [Troubleshooting](#troubleshooting) — common runtime and PyTorch CUDA setup fixes.
+
+---
+
+## Troubleshooting
+
+- **`CUDA error: no kernel image is available for execution on the device`**: Your installed PyTorch CUDA build does not include kernels for your GPU's compute capability. Set `embeddings.device: cpu` in `config.yaml` (default in new configs) or install CPU-only PyTorch (`pip install torch --index-url https://download.pytorch.org/whl/cpu`).
 
 ---
 
