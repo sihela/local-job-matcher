@@ -12,6 +12,6 @@
 - **Commercial use:** Unclear. This tool is for personal, local use only.
 - **Redistribution:** Unclear. Job content belongs to the hiring companies. Reports link to the original posting instead of copying descriptions.
 - **Caching/storage:** Local SQLite cache (per page URL) on the user's machine only.
-- **User-Agent:** `JobMatcher/0.1.0 (+https://github.com/sihela/local-job-matcher)`
+- **User-Agent:** `JobMatcher/0.2.0 (+https://github.com/sihela/local-job-matcher)`
 - **Notes:** The API is documented as a way to build a company's own job site. This adapter paginates with `skip` and `limit=100` (up to 50 pages per company) against the global instance only. `createdAt` is not in the official docs but is present in observed responses; postings without it are treated as `date_unknown` by the age filter. Re-check if Lever changes its docs or terms.
 - **Status:** OK for personal local use (no explicit third-party terms found)

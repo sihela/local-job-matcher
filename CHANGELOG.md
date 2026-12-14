@@ -8,16 +8,24 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+---
+
+## [0.2.0] - 2026-12-14
+
 ### Added
 - Blind human job labeling (`jobmatcher label`) and side-by-side real-job model comparison (`jobmatcher compare-models`).
 - Synthetic offline model benchmark (`jobmatcher benchmark`) with pinned fictional profile, `dev`/`final` splits, `clean`/`messy`/`:buried` variants, `code only (no model)` baseline, deterministic warnings, collapsible diagnostics, and JSON sidecar (`schema_version: 1`).
-- Verbatim deal-breaker quote verification, safety schema limits, prompt-injection span stripping for coverage, and separation of `model_score` and `final_score` computed after SQLite cache lookup.
+- Three-stage deal-breaker quote verification (`scoring.deal_breaker_checks`: `verbatim`, anchor-scoped same-clause `negation`, and `profile_overlap` with `coverage >= 0.5` and `scoring.generic_terms`), `Deal-breaker flag audit` report section, and `Flag legit` column.
+- Calibration thresholds on `model_score` (`benchmark.good_jobs_min_average`, `benchmark.good_job_floor`), calibration warnings, and per-variant label averages in the benchmark summary table.
+- Pre-run static-prefix warm-up (`llm.warmup_timeout_seconds`, `num_predict=1`), warm-up token/cold-rate/prefix-reuse/variant timing diagnostics, safety-limit field counts, and `--evidence-first` / `--no-evidence-first` benchmark toggle.
 - Benchmark and speed diagnostics including integrated prompt prefix-reuse probing in `jobmatcher check-speed`, time split breakdowns, steady-state seconds per job, and `--experiment explanations-off`.
 - Restructured documentation (`docs/ARCHITECTURE.md`, `docs/CONFIGURATION.md`, `docs/MODELS.md`, `docs/BENCHMARK.md`, `CHANGELOG.md`) and offline documentation check tests (`tests/test_docs_checks.py`).
 
 ### Changed
-- Consolidated benchmark diagnostics into the standard report and simplified the `jobmatcher benchmark` CLI flags (`--models`, `--split`, `--variants`, `--timeout`, `--no-cache`, `--yes`, `--experiment`).
+- Consolidated benchmark diagnostics into the standard report and simplified the `jobmatcher benchmark` CLI flags (`--models`, `--split`, `--variants`, `--timeout`, `--no-cache`, `--yes`, `--experiment`, `--evidence-first`).
+- Judged non-`deal_breaker` trap cases using `uncapped_score` (without `deal_breaker_cap`) and reported both `model_score` and `Without Deal-Breaker Cap` in `Trap Cases`.
 - Clarified deal-breaker wording convention across schemas, prompt instructions, and examples (thing to avoid rather than negative rule).
+- Synced `__version__` and `DEFAULT_USER_AGENT` from package metadata (`pyproject.toml`).
 
 ---
 

@@ -792,20 +792,25 @@ def test_lever_created_at_and_report_integration(tmp_path: Path):
 
 
 def test_terms_md_files_exist():
+    from src import __version__
+
     greenhouse_terms = Path("src/adapters/greenhouse/TERMS.md")
     lever_terms = Path("src/adapters/lever/TERMS.md")
 
     assert greenhouse_terms.exists(), "Greenhouse TERMS.md must exist in adapter folder"
     assert lever_terms.exists(), "Lever TERMS.md must exist in adapter folder"
 
+    expected_ua = f"JobMatcher/{__version__} (+https://github.com/sihela/local-job-matcher)"
     assert "https://developers.greenhouse.io" in greenhouse_terms.read_text(encoding="utf-8")
     assert "https://github.com/lever/postings-api" in lever_terms.read_text(encoding="utf-8")
-    assert "JobMatcher/0.1.0 (+https://github.com/sihela/local-job-matcher)" in greenhouse_terms.read_text(encoding="utf-8")
-    assert "JobMatcher/0.1.0 (+https://github.com/sihela/local-job-matcher)" in lever_terms.read_text(encoding="utf-8")
+    assert expected_ua in greenhouse_terms.read_text(encoding="utf-8")
+    assert expected_ua in lever_terms.read_text(encoding="utf-8")
 
 
 def test_user_agent_string():
-    expected_ua = "JobMatcher/0.1.0 (+https://github.com/sihela/local-job-matcher)"
+    from src import __version__
+
+    expected_ua = f"JobMatcher/{__version__} (+https://github.com/sihela/local-job-matcher)"
     assert DEFAULT_USER_AGENT == expected_ua
     assert GreenhouseAdapter().user_agent == expected_ua
     assert LeverAdapter().user_agent == expected_ua
