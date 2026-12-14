@@ -77,8 +77,12 @@ embeddings:
 # Scoring Caps & Blend Weights (applied at report time after cache lookup; changing these preserves cached LLM outputs)
 scoring:
   location_low_cap: 50        # Max model_score when location_ok is "low"
-  deal_breaker_cap: 25        # Max model_score when a quoted deal-breaker is verified in the job text
+  deal_breaker_cap: 25        # Max model_score when a quoted deal-breaker passes verification
   zero_coverage_cap: 35       # Max final_score when zero profile skills appear in the job text
+  deal_breaker_checks:        # Checks required to verify a deal-breaker flag (verbatim, negation, profile_overlap)
+    - "verbatim"
+    - "negation"
+    - "profile_overlap"
   weights:
     model: 0.7                # Weight for model_score in the blended final_score
     coverage: 0.2             # Weight for deterministic profile_skill_coverage (0-100)

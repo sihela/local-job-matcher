@@ -24,7 +24,7 @@ flowchart TD
 **Design summary** (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for formulas, schemas, and cache tables):
 - **Local-first:** CV parsing, embeddings, and scoring run on your machine by default (Ollama), so your CV never leaves your device.
 - **Explicit adapters:** Each job source is plain Python mapping into one common schema; the LLM never chooses URLs or API endpoints.
-- **Verified output:** Claimed skills and verbatim deal-breaker quotes are checked against the sanitized job text before scores are computed in Python.
+- **Verified output:** Claimed skills and deal-breaker quotes are checked against the sanitized job text (`scoring.deal_breaker_checks`: `verbatim`, `negation` 6-word-window heuristic, and `profile_overlap` with `profile.deal_breakers`) before scores are computed in Python.
 
 ---
 

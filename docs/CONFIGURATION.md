@@ -43,7 +43,7 @@ The `llm_scores` table stores **only raw, verified model output** (sub-ratings, 
 `(source, job_id, profile_hash, model, prompt_version, settings_hash, job_text_hash)`.
 
 - **Reuses cached LLM results** (no model calls needed on re-run):
-  - `scoring.*` (`location_low_cap`, `deal_breaker_cap`, `zero_coverage_cap`, `weights.*`)
+  - `scoring.*` (`location_low_cap`, `deal_breaker_cap`, `zero_coverage_cap`, `deal_breaker_checks`, `weights.*`)
   - `report.*` (`show_skills_min_score`)
   - `filters.*`, `sources.*`, `benchmark.*`, `paths.*`, `embeddings.*` (note: changing `embeddings.model` recomputes embeddings, not cached LLM outputs for already-scored jobs)
   - Operational LLM keys: `timeout_seconds`, `max_total_seconds`, `host`, `base_url`, `keep_alive`, `unload_after_run`, `acknowledge_third_party`
@@ -228,6 +228,7 @@ Controls score caps and blend weights applied in Python **after** reading cached
 | `scoring.location_low_cap` | integer (`0`–`100`) | `50` | Maximum `model_score` allowed when the model rates `location_ok` as `"low"` (or `false`). |
 | `scoring.deal_breaker_cap` | integer (`0`–`100`) | `25` | Maximum `model_score` allowed when a model-flagged deal-breaker quote is verified verbatim in the job text. |
 | `scoring.zero_coverage_cap` | integer (`0`–`100`) | `35` | Maximum `final_score` allowed when `profile.skills` is non-empty and zero profile skills appear in the sanitized job text. |
+| `scoring.deal_breaker_checks` | list of strings | `["verbatim", "negation", "profile_overlap"]` | Deal-breaker verification checks required to treat a model's `deal_breaker_found` flag as verified. Allowed values: `verbatim`, `negation`, `profile_overlap`. Applied after cache lookup (does not change `settings_hash` or the cache key). |
 | `scoring.weights.model` | float (`>= 0.0`) | `0.7` | Weight given to `model_score` in the blended `final_score`. |
 | `scoring.weights.coverage` | float (`>= 0.0`) | `0.2` | Weight given to `profile_skill_coverage` (0–100) in `final_score`. |
 | `scoring.weights.embedding` | float (`>= 0.0`) | `0.1` | Weight given to normalized `embedding_similarity` (0–100) in `final_score`. The three weights must sum to `> 0.0` and are normalized automatically. |
@@ -239,6 +240,10 @@ scoring:
   location_low_cap: 50
   deal_breaker_cap: 25
   zero_coverage_cap: 35
+  deal_breaker_checks:
+    - "verbatim"
+    - "negation"
+    - "profile_overlap"
   weights:
     model: 0.7
     coverage: 0.2

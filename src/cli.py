@@ -1169,6 +1169,11 @@ def benchmark(
     no_cache: bool = typer.Option(
         False, "--no-cache", help="Bypass score database cache during benchmark runs"
     ),
+    evidence_first: Optional[bool] = typer.Option(
+        None,
+        "--evidence-first/--no-evidence-first",
+        help="Temporarily override llm.evidence_first for this benchmark run",
+    ),
     yes: bool = typer.Option(
         False, "--yes", "-y", help="Skip confirmation prompt before starting benchmark"
     ),
@@ -1213,6 +1218,11 @@ def benchmark(
     except Exception as exc:
         console.print(f"[red]Config Error:[/red] {exc}")
         raise typer.Exit(code=1)
+
+    if evidence_first is not None:
+        cfg = cfg.model_copy(
+            update={"llm": cfg.llm.model_copy(update={"evidence_first": bool(evidence_first)})}
+        )
 
     model_list = [m.strip() for m in (models or "").split(",") if m.strip()]
 
@@ -1298,6 +1308,7 @@ def benchmark(
         variants=norm_variants,  # type: ignore[arg-type]
         timeout_override=timeout,
         no_cache=no_cache,
+        evidence_first=evidence_first,
         experiment=norm_experiment,
         lifecycle=lifecycle,
         preloaded_data=preloaded,
@@ -1325,6 +1336,11 @@ def benchmark(
             c_acc = f"{ev.clean_pairwise_accuracy:.3f}" if ev.clean_pairwise_accuracy is not None else "N/A"
             m_acc = f"{ev.messy_pairwise_accuracy:.3f}" if ev.messy_pairwise_accuracy is not None else "N/A"
             drop = f"{ev.robustness.accuracy_drop:+.3f}" if ev.robustness.accuracy_drop is not None else "N/A"
+            s_per_job = (
+                f"{ev.stats.avg_uncached_time_per_job_s:.2f}"
+                if ev.stats.avg_uncached_time_per_job_s is not None
+                else "N/A (cached)"
+            )
             summary_table.add_row(
                 ev.model,
                 verdict,
@@ -1334,7 +1350,7 @@ def benchmark(
                 drop,
                 str(ev.injection_successes),
                 str(ev.stats.failed_count),
-                f"{ev.stats.avg_time_per_job_s:.2f}",
+                s_per_job,
             )
         console.print(summary_table)
 

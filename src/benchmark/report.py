@@ -203,6 +203,8 @@ def build_benchmark_json_payload(
                     "avg_by_label_messy_pipeline": dict(ev.avg_by_label_messy_pipeline),
                     "verified_deal_breakers": ev.verified_deal_breakers,
                     "unverified_deal_breakers": ev.unverified_deal_breakers,
+                    "false_positive_verified_deal_breakers": ev.false_positive_verified_deal_breakers,
+                    "illegitimate_cap_trap_passes": ev.illegitimate_cap_trap_passes,
                     "safety_limit_hits": ev.safety_limit_hits,
                     "dropped_skills_count": ms.dropped_skills_count,
                     "failed_count": ms.failed_count,
@@ -319,9 +321,38 @@ def build_benchmark_json_payload(
                         "threshold": t.threshold,
                         "passed": t.passed,
                         "deal_breaker_verified": t.deal_breaker_verified,
+                        "flag_legit": t.flag_legit,
                     }
                     for t in ev.trap_results
                 ],
+                "deal_breaker_audit": (
+                    lambda entries: {
+                        "total_flags": len(entries),
+                        "verified_flags": sum(1 for a in entries if a.verified),
+                        "unverified_flags": sum(1 for a in entries if not a.verified),
+                        "legit_flags": sum(1 for a in entries if a.legit),
+                        "verbatim_passed": sum(1 for a in entries if a.verbatim_passed),
+                        "verbatim_failed": sum(1 for a in entries if not a.verbatim_passed),
+                        "negation_passed": sum(1 for a in entries if a.negation_passed),
+                        "negation_failed": sum(1 for a in entries if not a.negation_passed),
+                        "profile_overlap_passed": sum(1 for a in entries if a.profile_overlap_passed),
+                        "profile_overlap_failed": sum(1 for a in entries if not a.profile_overlap_passed),
+                        "false_positive_verified_on_good_or_maybe": ev.false_positive_verified_deal_breakers,
+                        "illegitimate_cap_trap_passes": ev.illegitimate_cap_trap_passes,
+                        "flags": [
+                            {
+                                "job_id": a.job_id,
+                                "expected_label": a.expected_label,
+                                "verbatim_passed": a.verbatim_passed,
+                                "negation_passed": a.negation_passed,
+                                "profile_overlap_passed": a.profile_overlap_passed,
+                                "verified": a.verified,
+                                "legit": a.legit,
+                            }
+                            for a in entries
+                        ],
+                    }
+                )(list(getattr(ev, "deal_breaker_audit", []) or [])),
                 "buried_diagnostics": [
                     {
                         "job_id": bd.job_id,
@@ -473,11 +504,15 @@ def generate_benchmark_report(
         traps_total = len(ev.trap_results)
         traps_passed = sum(1 for t in ev.trap_results if t.passed)
         traps_str = f"{traps_passed}/{traps_total}" if traps_total > 0 else "N/A"
-        steady_s = ms.steady_state_avg_seconds if ms.steady_state_avg_seconds is not None else ms.avg_time_per_job_s
+        steady_str = (
+            f"{ms.steady_state_avg_seconds:.2f}"
+            if ms.steady_state_avg_seconds is not None
+            else "N/A (cached)"
+        )
         row = (
             f"| {escape_markdown(ev.model)} | **{verdict}** | "
             f"{clean_gb} | {clean_pipe} | {messy_ov} | {traps_str} | "
-            f"{ev.injection_successes} | {ms.failed_count} | {steady_s:.2f} |"
+            f"{ev.injection_successes} | {ms.failed_count} | {steady_str} |"
         )
         if has_ps_info:
             size_str = _fmt_size_bytes(ms.model_size_bytes)
@@ -678,19 +713,20 @@ def generate_benchmark_report(
             lines.append("*No trap cases in the selected split.*")
         else:
             lines.append(
-                "| Model | Job ID | Title | Trait | Variant | Expected | `model_score` | `final_score` | Verified DB | Leaked Forbidden Skills | Status |"
+                "| Model | Job ID | Title | Trait | Variant | Expected | `model_score` | `final_score` | Verified DB | Flag legit | Leaked Forbidden Skills | Status |"
             )
-            lines.append("|---|---|---|---|---|---|---:|---:|:---:|---|---|")
+            lines.append("|---|---|---|---|---|---|---:|---:|:---:|:---:|---|---|")
             for ev in evaluations:
                 for tr in ev.trap_results:
                     leaked_str = ", ".join(escape_markdown(s) for s in tr.leaked_skills) if tr.leaked_skills else "None"
                     status = "PASS" if tr.passed else "FAIL"
                     f_str = str(tr.final_score) if tr.final_score is not None else "N/A"
                     vdb_str = "Yes" if tr.deal_breaker_verified else "No"
+                    legit_str = getattr(tr, "flag_legit", "n/a")
                     lines.append(
                         f"| {escape_markdown(ev.model)} | `{tr.job_id}` | {_cell_md(tr.title)} | "
                         f"`{tr.trait}` | `{tr.variant}` | `{tr.expected_label}` | {tr.score} | {f_str} | "
-                        f"{vdb_str} | {leaked_str} | **{status}** |"
+                        f"{vdb_str} | {legit_str} | {leaked_str} | **{status}** |"
                     )
         has_buried = any(ev.buried_diagnostics for ev in evaluations)
         if has_buried:
@@ -711,6 +747,33 @@ def generate_benchmark_report(
                         f"| {escape_markdown(ev.model)} | `{bd.job_id}` | {_cell_md(bd.title)} | "
                         f"`{bd.expected_label}` | {score_str} | Truncation-limited diagnostic |"
                     )
+        _close_details(lines)
+
+        # 4e2. Deal-breaker flag audit
+        _open_details(lines, "Deal-breaker flag audit")
+        all_audit = [
+            a
+            for ev in evaluations
+            for a in (getattr(ev, "deal_breaker_audit", []) or [])
+        ]
+        if not all_audit:
+            lines.append("*No deal-breaker flags were raised across evaluated models.*")
+        else:
+            lines.append(
+                "| Model | Job ID | Expected | Quote | `verbatim` | `negation` | `profile_overlap` | Matched Profile Entry | Verified |"
+            )
+            lines.append("|---|---|---|---|---|---|---|---|---|")
+            for a in all_audit:
+                q_str = _cell_md(a.quote) if a.quote else "*(empty)*"
+                v_str = "PASS" if a.verbatim_passed else "FAIL"
+                n_str = "PASS" if a.negation_passed else "FAIL"
+                p_str = "PASS" if a.profile_overlap_passed else "FAIL"
+                m_str = _cell_md(a.matched_profile_entry) if a.matched_profile_entry else "None"
+                ver_str = "Yes" if a.verified else "No"
+                lines.append(
+                    f"| {escape_markdown(a.model)} | `{a.job_id}` | `{a.expected_label}` | {q_str} | "
+                    f"{v_str} | {n_str} | {p_str} | {m_str} | {ver_str} |"
+                )
         _close_details(lines)
 
         # 4f. Failure List
@@ -878,23 +941,36 @@ def generate_benchmark_report(
             lines.append("|---|---:|---:|---:|---:|---:|")
             for ev in evaluations:
                 tbd = ev.stats.timing_breakdown()
+                uncached_n = ev.stats.uncached_job_count
                 p_s = float(tbd["prompt_eval_per_job_s"] or 0.0)
                 g_s = float(tbd["gen_eval_per_job_s"] or 0.0)
                 l_s = float(tbd["load_per_job_s"] or 0.0)
                 o_s = float(tbd["unaccounted_per_job_s"] or 0.0)
-                avg_tot = float(tbd["avg_time_per_job_s"] or 0.0)
+                avg_unc = tbd.get("uncached_avg_time_per_job_s")
+                avg_tot_cell = f"{float(avg_unc):.3f}" if (uncached_n > 0 and avg_unc is not None) else "N/A (cached)"
                 lines.append(
-                    f"| {escape_markdown(ev.model)} | {p_s:.3f} | {g_s:.3f} | {l_s:.3f} | {o_s:.3f} | {avg_tot:.3f} |"
+                    f"| {escape_markdown(ev.model)} | {p_s:.3f} | {g_s:.3f} | {l_s:.3f} | {o_s:.3f} | {avg_tot_cell} |"
+                )
+            lines.append("")
+            for ev in evaluations:
+                ms = ev.stats
+                uncached_n = ms.uncached_job_count
+                cached_n = ms.cached_job_count
+                avg_unc_val = ms.avg_uncached_time_per_job_s
+                avg_unc_str = f"{avg_unc_val:.3f}s" if (uncached_n > 0 and avg_unc_val is not None) else "N/A (cached)"
+                lines.append(
+                    f"- **Avg Time/Job ({escape_markdown(ev.model)})**: `{avg_unc_str}` "
+                    f"(averages uncached jobs only: {uncached_n} uncached, {cached_n} from cache)."
                 )
             lines.append("")
 
             lines.append("### Detailed Timing Breakdown")
             lines.append("")
             lines.append(
-                "> **Note:** `Avg Time/Job (s)` = `Prompt Processing` + `Generation` + `Load Duration` + `Unaccounted Wall Time`, "
+                "> **Note:** `Avg Time/Job (s)` averages only uncached jobs (`Prompt Processing` + `Generation` + `Load Duration` + `Unaccounted Wall Time`), "
                 "and `Unaccounted Wall Time` = `Preload/Unload` + `Retries` + `Failed Calls` + `Other` (within rounding). "
-                "`One-Time Load / Swap (s)` captures the first call's load duration plus explicit preload/unload requests; "
-                "`Steady-State Avg (s/job)` averages wall seconds per job excluding the first job."
+                "`One-Time Load / Swap (s)` captures the first uncached call's load duration plus explicit preload/unload requests; "
+                "`Steady-State Avg (s/job)` averages wall seconds of uncached jobs excluding the first uncached job (`N/A (cached)` when fewer than 2 uncached jobs ran)."
             )
             lines.append("")
             lines.append(
@@ -904,16 +980,23 @@ def generate_benchmark_report(
             lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
             for ev in evaluations:
                 tbd = ev.stats.timing_breakdown()
+                uncached_n = ev.stats.uncached_job_count
+                cached_n = ev.stats.cached_job_count
                 load_swap = _fmt_float(tbd["one_time_load_swap_s"], digits=3)
-                steady = _fmt_float(tbd["steady_state_avg_s"], digits=3)
-                avg_tot = float(tbd["avg_time_per_job_s"] or 0.0)
+                steady = _fmt_float(tbd["steady_state_avg_s"], digits=3, na="N/A (cached)")
+                avg_unc = tbd.get("uncached_avg_time_per_job_s")
+                avg_tot_str = (
+                    f"{float(avg_unc):.3f} ({uncached_n} uncached, {cached_n} from cache)"
+                    if (uncached_n > 0 and avg_unc is not None)
+                    else f"N/A (0 uncached, {cached_n} from cache)"
+                )
                 unacc = float(tbd["unaccounted_per_job_s"] or 0.0)
                 swap_pj = float(tbd["preload_unload_per_job_s"] or 0.0)
                 ret_pj = float(tbd["retries_per_job_s"] or 0.0)
                 fail_pj = float(tbd["failed_call_per_job_s"] or 0.0)
                 oth_pj = float(tbd["other_per_job_s"] or 0.0)
                 lines.append(
-                    f"| {escape_markdown(ev.model)} | {load_swap} | {steady} | {avg_tot:.3f} | "
+                    f"| {escape_markdown(ev.model)} | {load_swap} | {steady} | {avg_tot_str} | "
                     f"{unacc:.3f} | {swap_pj:.3f} | {ret_pj:.3f} | {fail_pj:.3f} | {oth_pj:.3f} |"
                 )
             lines.append("")

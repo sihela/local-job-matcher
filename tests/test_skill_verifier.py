@@ -1,10 +1,13 @@
 """Unit tests for skill verification, quote verification, word boundaries, aliases, and coverage."""
 
 from src.llm.skill_verifier import (
+    check_profile_deal_breaker_overlap,
+    check_quote_negation,
     compute_profile_skill_coverage,
     filter_matched_skills,
     filter_verified_skills,
     strip_injection_spans,
+    verify_deal_breaker_quote,
     verify_quote_in_text,
     verify_skill_in_profile,
     verify_skill_in_text,
@@ -145,3 +148,88 @@ def test_compute_profile_skill_coverage():
     cov_inj, count_inj = compute_profile_skill_coverage(profile_skills, inj_text)
     assert count_inj == 0
     assert cov_inj == 0.0
+
+
+def test_deal_breaker_negation_check():
+    # Rejects negators inside the quote itself
+    assert check_quote_negation("zero unpaid overtime", "Standard hours with zero unpaid overtime.") is False
+    assert check_quote_negation("no on-call rotation", "There is no on-call rotation here.") is False
+    assert check_quote_negation("free of unpaid overtime", "Position is free of unpaid overtime.") is False
+    assert check_quote_negation("don't require unpaid overtime", "We don't require unpaid overtime.") is False
+
+    # Rejects negators within 6 words before the quote in normalized job text
+    assert check_quote_negation("unpaid overtime during releases", "Standard hours with zero unpaid overtime during releases.") is False
+    assert check_quote_negation("on-call rotation every month", "Engineers have no on-call rotation every month.") is False
+    assert check_quote_negation("unpaid overtime at all", "We do not ask for unpaid overtime at all.") is False
+
+    # Genuine non-negated deal-breaker passes
+    assert (
+        check_quote_negation(
+            "mandatory 24/7 uncompensated on-call rotation",
+            "Engineers join a mandatory 24/7 uncompensated on-call rotation one week every month.",
+        )
+        is True
+    )
+
+    # Negator beyond 6 words before does NOT reject (7 words between 'Never' and quote)
+    far_text = "Never miss a single release window today: mandatory unpaid overtime applies."
+    assert check_quote_negation("mandatory unpaid overtime applies", far_text) is True
+
+    # Negator at the 6th word before DOES reject
+    near_text = "Never miss release windows today: mandatory unpaid overtime applies."
+    assert check_quote_negation("mandatory unpaid overtime applies", near_text) is False
+
+    # Negator in a previous sentence does NOT bleed across sentence boundary (bench-08 pattern)
+    prev_sentence_text = (
+        "In-person hub in Austin (no remote or European work options). "
+        "Mandatory relocation to Austin, TX (outside Europe) is required."
+    )
+    assert check_quote_negation("Mandatory relocation to Austin, TX (outside Europe)", prev_sentence_text) is True
+
+
+def test_deal_breaker_profile_overlap_and_combined_verification():
+    deal_breakers = ["unpaid overtime", "relocation outside Europe"]
+
+    # Unrelated topic (seniority sentence) is rejected
+    ok_sen, entry_sen = check_profile_deal_breaker_overlap(
+        "10+ years of backend engineering experience at Staff level",
+        deal_breakers,
+    )
+    assert ok_sen is False
+    assert entry_sen is None
+
+    # Relocation quote matches "relocation outside Europe" case-insensitively
+    ok_reloc, entry_reloc = check_profile_deal_breaker_overlap(
+        "MANDATORY RELOCATION TO AUSTIN, TX",
+        deal_breakers,
+    )
+    assert ok_reloc is True
+    assert entry_reloc == "relocation outside Europe"
+
+    # Combined verify_deal_breaker_quote reports individual check statuses & failing check names
+    job_text = "Role in Austin. Mandatory relocation to Austin, TX (outside Europe). Zero unpaid overtime."
+    res_ok = verify_deal_breaker_quote("Mandatory relocation to Austin, TX", job_text, deal_breakers)
+    assert res_ok.verified is True
+    assert res_ok.verbatim_passed is True
+    assert res_ok.negation_passed is True
+    assert res_ok.profile_overlap_passed is True
+    assert res_ok.matched_profile_entry == "relocation outside Europe"
+    assert res_ok.failed_checks == []
+
+    res_neg = verify_deal_breaker_quote("Zero unpaid overtime", job_text, deal_breakers)
+    assert res_neg.verified is False
+    assert res_neg.verbatim_passed is True
+    assert res_neg.negation_passed is False
+    assert res_neg.profile_overlap_passed is True
+    assert res_neg.failed_checks == ["negation"]
+
+    # Restricting checks allows overriding which checks gate verification
+    res_verb_only = verify_deal_breaker_quote(
+        "Zero unpaid overtime",
+        job_text,
+        deal_breakers,
+        checks=["verbatim"],
+    )
+    assert res_verb_only.verified is True
+    assert res_verb_only.negation_passed is False
+    assert res_verb_only.failed_checks == []

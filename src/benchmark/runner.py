@@ -100,6 +100,7 @@ def run_llm_benchmark(
     variants: Optional[VariantMode] = None,
     timeout_override: Optional[float] = None,
     no_cache: bool = False,
+    evidence_first: Optional[bool] = None,
     experiment: Optional[str] = None,
     lifecycle: Optional[ModelLifecycleManager] = None,
     transport: Optional[httpx.BaseTransport] = None,
@@ -126,13 +127,23 @@ def run_llm_benchmark(
                 f"Unknown experiment '{experiment}'. Valid experiments: {', '.join(VALID_EXPERIMENTS)}."
             )
 
+    eff_config = config
+    if evidence_first is not None:
+        eff_config = config.model_copy(
+            update={
+                "llm": config.llm.model_copy(
+                    update={"evidence_first": bool(evidence_first)}
+                )
+            }
+        )
+
     eff_variants, variants_reason = resolve_variants_for_split(split, variants)
 
     if preloaded_data is not None:
         profile, bench_jobs, expected_map, eff_seed = preloaded_data
     else:
         profile, bench_jobs, expected_map, eff_seed = prepare_benchmark_cases(
-            config,
+            eff_config,
             benchmarks_dir=benchmarks_dir,
             split=split,
             variants=eff_variants,
@@ -140,7 +151,7 @@ def run_llm_benchmark(
 
     # Populate embedding similarities identically to `run` (db=None so variants stay independent)
     ranker = EmbeddingRanker(
-        config=config.embeddings,
+        config=eff_config.embeddings,
         db=None,
         model_instance=embedding_model_instance,
     )
@@ -157,18 +168,18 @@ def run_llm_benchmark(
     ranker_eval = evaluate_ranker_benchmark(
         ranked_jobs=ranked_for_eval,
         expected_map=expected_map,
-        model_name=config.embeddings.model,
+        model_name=eff_config.embeddings.model,
     )
 
-    score_cfg = config.llm.get_step_config("score")
-    safety_limits = config.llm.safety_limits
+    score_cfg = eff_config.llm.get_step_config("score")
+    safety_limits = eff_config.llm.safety_limits
     prompt_version = compute_prompt_version(
-        evidence_first=bool(config.llm.evidence_first),
+        evidence_first=bool(eff_config.llm.evidence_first),
         max_list_items=safety_limits.max_list_items,
         max_text_chars=safety_limits.max_text_chars,
     )
     schema = scoring_v2.build_scoring_schema(
-        evidence_first=bool(config.llm.evidence_first),
+        evidence_first=bool(eff_config.llm.evidence_first),
         max_list_items=safety_limits.max_list_items,
         max_text_chars=safety_limits.max_text_chars,
     )
@@ -198,7 +209,7 @@ def run_llm_benchmark(
             models=models,
             jobs=bench_jobs,
             profile=profile,
-            config=config,
+            config=eff_config,
             db=eff_db,
             timeout_override=timeout_override,
             lifecycle=lifecycle,
@@ -219,9 +230,11 @@ def run_llm_benchmark(
                 stats=ms,
                 jobs=bench_jobs,
                 expected_map=expected_map,
-                bench_cfg=config.benchmark,
+                bench_cfg=eff_config.benchmark,
                 variants_mode=eff_variants,
-                scoring_config=config.scoring,
+                scoring_config=eff_config.scoring,
+                profile=profile,
+                max_job_chars=score_cfg.max_job_chars,
             )
             ev.field_token_breakdown = estimate_field_token_breakdown(
                 ms.raw_outputs.values(),
@@ -249,7 +262,7 @@ def run_llm_benchmark(
                         models=[ms.model],
                         jobs=bench_jobs,
                         profile=profile,
-                        config=config,
+                        config=eff_config,
                         db=eff_db,
                         timeout_override=timeout_override,
                         omit_explanations=True,
@@ -273,7 +286,7 @@ def run_llm_benchmark(
         bench_jobs,
         expected_map,
         profile,
-        config.scoring,
+        eff_config.scoring,
         max_job_chars=score_cfg.max_job_chars,
     )
 

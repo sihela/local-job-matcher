@@ -64,7 +64,11 @@ All numeric math lives in [`src/llm/base.py`](../src/llm/base.py) and [`src/llm/
    - Rounded and clamped to `[0, 100]`.
 3. **Verification rules:**
    - **Matched skills:** Kept only if the skill (or a known alias) matches both `profile.skills` and the sanitized posting text (with prompt-injection spans stripped) via word boundaries.
-   - **Deal-breaker quotes:** Both quote and job text are normalized (lowercase, whitespace collapsed, Unicode quotes/dashes mapped to ASCII, outer punctuation stripped from the quote). The quote must be at least **3 words** and an exact **contiguous substring** of the normalized job text. Unverified flags are ignored and counted as `unverified_deal_breaker`.
+   - **Deal-breaker quotes:** Controlled by `scoring.deal_breaker_checks` (default `["verbatim", "negation", "profile_overlap"]`, applied after cache lookup without changing `settings_hash`):
+     1. `verbatim`: Both quote and job text are normalized (lowercase, whitespace collapsed, Unicode quotes/dashes mapped to ASCII, outer punctuation stripped from the quote). The quote must be at least **3 words** and an exact **contiguous substring** of the normalized job text.
+     2. `negation`: Rejects if any negator (`no`, `not`, `zero`, `without`, `never`, `none`, `free of`, `n't`) appears inside the quote or within the **6 words** preceding the quote's position in the same sentence of the normalized job text. *Heuristic limitation:* this 6-word window can be wrong on long clauses where a negator appears more than 6 words earlier, double negatives (for example `"not without unpaid overtime"`), or contrastive clauses (for example `"no unpaid overtime on weekdays, though weekend unpaid overtime applies"`).
+     3. `profile_overlap`: After lowercasing, stripping punctuation, dropping stopwords, simple stemming (`s`/`ed`/`ing`/`ies`), and checking known aliases, the quote must share at least one content word with at least one entry in `profile.deal_breakers`.
+     Flags failing any enabled check are ignored and counted as `unverified_deal_breaker`.
 4. **`final_score` (0–100):**
    - `profile_skill_coverage` (`0.0`–`1.0`): share of `profile.skills` found via word boundaries and aliases in the sanitized `title + description` (truncated to `max_job_chars`).
    - `embedding_similarity_norm` (`0.0`–`1.0`): `embedding_score` clamped to `[0.0, 1.0]`.

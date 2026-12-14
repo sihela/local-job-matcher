@@ -122,7 +122,7 @@ def _make_ollama_mock_transport(
                 "reason": "Violates on-call deal-breaker.",
                 "deal_breaker_found": score_mode == "accurate",
                 "deal_breaker_quote": (
-                    "mandatory 24/7 uncompensated on-call rotation"
+                    "expected to work unpaid overtime"
                     if score_mode == "accurate"
                     else ""
                 ),
@@ -927,7 +927,7 @@ def test_debug_quotes_strict_vs_paraphrased_and_no_nonbenchmark_leak(
         def call_json_with_retry(self, prompt: str, system: str, schema: Dict[str, Any]) -> Dict[str, Any]:
             desc_low = prompt.rsplit("<job_description>", 1)[-1].lower()
             if "mandatory 24/7 uncompensated on-call rotation" in desc_low:
-                quote = "mandatory 24/7 uncompensated on-call rotation"
+                quote = "uncompensated on-call rotation and unpaid overtime"
             elif "uncompensated" in desc_low:
                 # Differs by ASCII hyphen/apostrophe vs Unicode em-dash/smart quote in posting
                 quote = "mandatory 24/7 uncompensated - on'call rotation"

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import re
 import string
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 # Comprehensive alias map for common tech skills
 SKILL_ALIASES: Dict[str, List[str]] = {
@@ -148,6 +149,243 @@ def verify_quote_in_text(quote: str, text: str) -> bool:
         return False
     norm_text = normalize_whitespace(normalize_unicode_ascii(text)).lower()
     return norm_quote in norm_text
+
+
+# Heuristic negator pattern: checks whole-word negators, "free of", and "n't" contractions.
+_DEAL_BREAKER_NEGATOR_RE = re.compile(
+    r"(?:\b(?:no|not|zero|without|never|none)\b|\bfree\s+of\b|n't\b)",
+    re.IGNORECASE,
+)
+
+_DEAL_BREAKER_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "and",
+        "or",
+        "but",
+        "if",
+        "of",
+        "in",
+        "on",
+        "at",
+        "to",
+        "for",
+        "with",
+        "by",
+        "from",
+        "as",
+        "into",
+        "about",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "am",
+        "have",
+        "has",
+        "had",
+        "do",
+        "does",
+        "did",
+        "will",
+        "would",
+        "shall",
+        "should",
+        "can",
+        "could",
+        "may",
+        "might",
+        "must",
+        "this",
+        "that",
+        "these",
+        "those",
+        "it",
+        "its",
+        "we",
+        "our",
+        "you",
+        "your",
+        "they",
+        "their",
+        "any",
+        "all",
+        "each",
+        "every",
+        "per",
+        "via",
+        "no",
+        "not",
+        "nor",
+        "zero",
+        "without",
+        "never",
+        "none",
+    }
+)
+
+DEFAULT_DEAL_BREAKER_CHECKS: Tuple[str, ...] = ("verbatim", "negation", "profile_overlap")
+
+
+@dataclass
+class DealBreakerVerificationResult:
+    """Detailed outcome of running deal-breaker verification checks on a quote."""
+
+    verified: bool
+    checks_run: List[str] = field(default_factory=list)
+    verbatim_passed: bool = False
+    negation_passed: bool = False
+    profile_overlap_passed: bool = False
+    failed_checks: List[str] = field(default_factory=list)
+    matched_profile_entry: Optional[str] = None
+
+
+def check_quote_negation(quote: str, text: str) -> bool:
+    """
+    Heuristic negation guard for deal-breaker quotes.
+
+    Returns True when NO negator (`no`, `not`, `zero`, `without`, `never`, `none`,
+    `free of`, `n't`) appears inside the normalized quote itself or within the
+    6 words preceding the quote's position in the normalized job text. Returns False
+    (rejects) if a negator is found.
+
+    Note: This 6-word window is a heuristic and can fail on long clauses where a
+    negator sits >6 words earlier, double negatives (e.g. "not without unpaid
+    overtime"), or contrastive clauses ("no unpaid overtime on weekdays, though
+    weekend unpaid overtime applies").
+    """
+    if not quote or not quote.strip():
+        return True
+    norm_quote = normalize_quote_for_verification(quote)
+    if not norm_quote:
+        return True
+    if _DEAL_BREAKER_NEGATOR_RE.search(norm_quote):
+        return False
+
+    if text:
+        norm_text = normalize_whitespace(normalize_unicode_ascii(text)).lower()
+        pos = norm_text.find(norm_quote)
+        if pos > 0:
+            prefix = norm_text[:pos]
+            same_sentence_prefix = re.split(r"[.!?]\s+", prefix)[-1]
+            words_before = [
+                w for w in same_sentence_prefix.split() if re.search(r"[a-z0-9]", w)
+            ][-6:]
+            if words_before and _DEAL_BREAKER_NEGATOR_RE.search(" ".join(words_before)):
+                return False
+    return True
+
+
+def _simple_stem_word(word: str) -> str:
+    """Simple suffix stemming (ies/ing/ed/s) for deal-breaker content-word matching."""
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > 5 and word.endswith("ing"):
+        stem = word[:-3]
+        if len(stem) >= 3 and stem[-1] == stem[-2] and stem[-1] not in "lsz":
+            stem = stem[:-1]
+        return stem
+    if len(word) > 4 and word.endswith("ed"):
+        stem = word[:-2]
+        if len(stem) >= 3 and stem[-1] == stem[-2] and stem[-1] not in "lsz":
+            stem = stem[:-1]
+        return stem
+    if len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
+        return word[:-1]
+    return word
+
+
+def _extract_deal_breaker_content_words(text: str) -> Set[str]:
+    """
+    Normalize text for `profile_overlap`: lowercase, map Unicode to ASCII, strip
+    punctuation, drop stopwords, apply simple stemming, and include known aliases.
+    """
+    if not text:
+        return set()
+    ascii_lower = normalize_unicode_ascii(text).lower()
+    raw_tokens = re.findall(r"[a-z0-9]+", ascii_lower)
+    words: Set[str] = set()
+    for tok in raw_tokens:
+        if len(tok) < 2 or tok in _DEAL_BREAKER_STOPWORDS:
+            continue
+        stemmed = _simple_stem_word(tok)
+        if stemmed and len(stemmed) >= 2 and stemmed not in _DEAL_BREAKER_STOPWORDS:
+            words.add(stemmed)
+        canonical = _ALIAS_TO_CANONICAL.get(tok)
+        if canonical:
+            for c_tok in re.findall(r"[a-z0-9]+", canonical):
+                if len(c_tok) >= 2 and c_tok not in _DEAL_BREAKER_STOPWORDS:
+                    words.add(_simple_stem_word(c_tok))
+    return words
+
+
+def check_profile_deal_breaker_overlap(
+    quote: str,
+    deal_breakers: Sequence[str],
+) -> Tuple[bool, Optional[str]]:
+    """
+    Check whether `quote` shares at least one normalized content word with at least
+    one entry in `deal_breakers`. Returns `(passed, matched_entry_or_none)`.
+    """
+    clean_entries = [d.strip() for d in deal_breakers if d and d.strip()]
+    if not clean_entries or not quote or not quote.strip():
+        return False, None
+
+    quote_words = _extract_deal_breaker_content_words(quote)
+    if not quote_words:
+        return False, None
+
+    best_entry: Optional[str] = None
+    best_overlap = 0
+    for entry in clean_entries:
+        entry_words = _extract_deal_breaker_content_words(entry)
+        overlap = len(quote_words & entry_words)
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best_entry = entry
+
+    if best_overlap > 0 and best_entry is not None:
+        return True, best_entry
+    return False, None
+
+
+def verify_deal_breaker_quote(
+    quote: str,
+    text: str,
+    deal_breakers: Sequence[str],
+    checks: Optional[Sequence[str]] = None,
+) -> DealBreakerVerificationResult:
+    """
+    Run deal-breaker quote verification (`verbatim`, `negation`, `profile_overlap`).
+
+    All three checks are always evaluated for audit visibility, while `verified` and
+    `failed_checks` are governed by `checks` (defaults to all three).
+    """
+    eff_checks = list(DEFAULT_DEAL_BREAKER_CHECKS) if checks is None else [c.strip().lower() for c in checks]
+    verbatim_ok = verify_quote_in_text(quote, text)
+    negation_ok = check_quote_negation(quote, text)
+    overlap_ok, matched_entry = check_profile_deal_breaker_overlap(quote, deal_breakers)
+
+    results_by_name = {
+        "verbatim": verbatim_ok,
+        "negation": negation_ok,
+        "profile_overlap": overlap_ok,
+    }
+    failed = [name for name in eff_checks if not results_by_name.get(name, False)]
+    return DealBreakerVerificationResult(
+        verified=(len(failed) == 0),
+        checks_run=eff_checks,
+        verbatim_passed=verbatim_ok,
+        negation_passed=negation_ok,
+        profile_overlap_passed=overlap_ok,
+        failed_checks=failed,
+        matched_profile_entry=matched_entry,
+    )
 
 
 def _get_search_terms(skill: str) -> List[str]:

@@ -24,10 +24,12 @@ from src.llm.prompts.scoring_v2 import (
     format_few_shot_examples,
 )
 from src.llm.skill_verifier import (
+    DealBreakerVerificationResult,
     compute_profile_skill_coverage,
     filter_matched_skills,
     filter_verified_skills,
     strip_injection_spans,
+    verify_deal_breaker_quote,
     verify_quote_in_text,
 )
 from src.models import CVProfile, Job, LLMSubRatings, ScoreResult
@@ -443,6 +445,7 @@ class BaseLLMProvider(abc.ABC):
         self.settings_hash = compute_settings_hash(self.step_config)
         self.last_metrics: Optional[LLMCallMetrics] = None
         self.last_raw_output: Optional[Dict[str, Any]] = None
+        self.last_deal_breaker_flag: Optional[Dict[str, Any]] = None
         self.last_prompt: Optional[str] = None
         self.last_call_truncated: bool = False
         self.last_retry_seconds: float = 0.0
@@ -481,6 +484,7 @@ class BaseLLMProvider(abc.ABC):
         profile_hash = profile.get_hash()
         self.last_metrics = None
         self.last_raw_output = None
+        self.last_deal_breaker_flag = None
         self.last_prompt = None
         self.last_call_truncated = False
         self.last_retry_seconds = 0.0
@@ -490,8 +494,9 @@ class BaseLLMProvider(abc.ABC):
         job_text = prepare_untrusted_job_text(job, max_job_chars=max_chars)
         job_text_hash = compute_job_text_hash(job, job_text)
         full_job_context = f"{job.title}\n{job_text}" if job_text else job.title
+        db_checks = self.config.scoring.deal_breaker_checks
 
-        # 1. Check cache (stores raw verified model output only, never computed scores)
+        # 1. Check cache (stores raw model output; deal-breaker verification re-runs at lookup/report time)
         if self.db:
             cached = self.db.get_score(
                 source=job.source,
@@ -505,13 +510,33 @@ class BaseLLMProvider(abc.ABC):
             if cached:
                 logger.debug("Cache hit for job %s score", job.id)
                 sub_r = LLMSubRatings.model_validate(cached.get("sub_ratings") or {})
-                cached_db_verified = bool(cached.get("deal_breaker_verified", False))
-                cached_db_quote = str(cached.get("deal_breaker_quote", "") or "")
-                cached_unverified = bool(cached.get("unverified_deal_breaker", False))
-                if cached_db_verified and not verify_quote_in_text(cached_db_quote, full_job_context):
-                    cached_db_verified = False
-                    cached_unverified = True
-                    cached_db_quote = ""
+                cached_db_quote = str(cached.get("deal_breaker_quote", "") or "").strip()
+                cached_db_flag = (
+                    bool(cached.get("deal_breaker_found", False))
+                    or bool(cached.get("deal_breaker_verified", False))
+                    or bool(cached.get("unverified_deal_breaker", False))
+                )
+                cached_db_verified = False
+                cached_unverified = False
+                cached_out_quote = ""
+                cached_failed_checks: List[str] = []
+                cached_matched_entry: Optional[str] = None
+                if cached_db_flag:
+                    verification = verify_deal_breaker_quote(
+                        cached_db_quote,
+                        full_job_context,
+                        profile.deal_breakers,
+                        checks=db_checks,
+                    )
+                    self.last_deal_breaker_flag = {
+                        "raw_quote": cached_db_quote,
+                        "verification": verification,
+                    }
+                    cached_db_verified = verification.verified
+                    cached_unverified = not verification.verified
+                    cached_out_quote = cached_db_quote if verification.verified else ""
+                    cached_failed_checks = list(verification.failed_checks)
+                    cached_matched_entry = verification.matched_profile_entry
                 raw_result = ScoreResult(
                     score=0,
                     sub_ratings=sub_r,
@@ -523,7 +548,9 @@ class BaseLLMProvider(abc.ABC):
                     deal_breaker_found=cached_db_verified,
                     deal_breaker_verified=cached_db_verified,
                     unverified_deal_breaker=cached_unverified,
-                    deal_breaker_quote=cached_db_quote,
+                    deal_breaker_quote=cached_out_quote,
+                    deal_breaker_failed_checks=cached_failed_checks,
+                    deal_breaker_matched_entry=cached_matched_entry,
                     safety_limit_hit=bool(cached.get("safety_limit_hit", False)),
                 )
                 return apply_scoring_to_result(
@@ -585,22 +612,37 @@ class BaseLLMProvider(abc.ABC):
         verified_missing = filter_verified_skills(llm_missing, sanitized_job_context)
         dropped_count = max(0, len(llm_matched) - len(verified_matched))
 
-        # 5. Deal-breaker quote verification (normalized contiguous >=3 words)
+        # 5. Deal-breaker quote verification (verbatim, negation, profile_overlap per config)
         raw_db_flag = bool(raw_output.get("deal_breaker_found", False))
         raw_db_quote = str(raw_output.get("deal_breaker_quote", "") or "").strip()
         deal_breaker_verified = False
         unverified_deal_breaker = False
         verified_db_quote = ""
+        failed_checks: List[str] = []
+        matched_entry: Optional[str] = None
 
         if raw_db_flag:
-            if verify_quote_in_text(raw_db_quote, full_job_context):
+            verification: DealBreakerVerificationResult = verify_deal_breaker_quote(
+                raw_db_quote,
+                full_job_context,
+                profile.deal_breakers,
+                checks=db_checks,
+            )
+            self.last_deal_breaker_flag = {
+                "raw_quote": raw_db_quote,
+                "verification": verification,
+            }
+            failed_checks = list(verification.failed_checks)
+            matched_entry = verification.matched_profile_entry
+            if verification.verified:
                 deal_breaker_verified = True
                 verified_db_quote = raw_db_quote
             else:
                 unverified_deal_breaker = True
                 logger.warning(
-                    "Ignoring unverified deal_breaker_found flag for job id=%s (unverified_deal_breaker=1).",
+                    "Ignoring unverified deal_breaker_found flag for job id=%s (unverified_deal_breaker=1; failed_checks=%s).",
                     job.id,
+                    ",".join(failed_checks),
                 )
 
         raw_result = ScoreResult(
@@ -615,10 +657,12 @@ class BaseLLMProvider(abc.ABC):
             deal_breaker_verified=deal_breaker_verified,
             unverified_deal_breaker=unverified_deal_breaker,
             deal_breaker_quote=verified_db_quote,
+            deal_breaker_failed_checks=failed_checks,
+            deal_breaker_matched_entry=matched_entry,
             safety_limit_hit=safety_limit_hit,
         )
 
-        # 6. Cache raw verified output in SQLite (never computed scores)
+        # 6. Cache raw output in SQLite (preserving raw deal-breaker flag & quote for report-time re-verification)
         if self.db:
             self.db.save_score(
                 source=job.source,
@@ -634,8 +678,8 @@ class BaseLLMProvider(abc.ABC):
                 sub_ratings=raw_result.sub_ratings.model_dump(),
                 evidence=raw_result.evidence,
                 dropped_skills_count=raw_result.dropped_skills_count,
-                deal_breaker_found=raw_result.deal_breaker_found,
-                deal_breaker_quote=raw_result.deal_breaker_quote,
+                deal_breaker_found=raw_db_flag,
+                deal_breaker_quote=raw_db_quote,
                 deal_breaker_verified=raw_result.deal_breaker_verified,
                 unverified_deal_breaker=raw_result.unverified_deal_breaker,
                 safety_limit_hit=raw_result.safety_limit_hit,

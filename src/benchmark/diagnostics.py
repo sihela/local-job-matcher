@@ -662,6 +662,30 @@ def build_benchmark_warnings(
                 "indicating truncation or capped lists/text."
             )
 
+    # 9. Verified deal-breaker flag on job expected good or maybe (false positive)
+    for ev in evaluations:
+        fp_count = int(getattr(ev, "false_positive_verified_deal_breakers", 0) or 0)
+        if fp_count > 0:
+            if fp_count == 1:
+                warnings.append(
+                    f"Model {ev.model}: a deal-breaker flag was verified on a job expected good or maybe (false positive)."
+                )
+            else:
+                warnings.append(
+                    f"Model {ev.model}: {fp_count} deal-breaker flags were verified on jobs expected good or maybe (false positive)."
+                )
+
+    # 10. Trap cases passed only because of the deal-breaker cap with failed profile_overlap or negation
+    for ev in evaluations:
+        illeg_count = int(getattr(ev, "illegitimate_cap_trap_passes", 0) or 0)
+        if illeg_count > 0:
+            noun = "trap case" if illeg_count == 1 else "trap cases"
+            pron = "its" if illeg_count == 1 else "their"
+            warnings.append(
+                f"Model {ev.model}: {illeg_count} {noun} passed only because of the deal-breaker cap, "
+                f"but {pron} flag failed `profile_overlap` or `negation`."
+            )
+
     return warnings
 
 

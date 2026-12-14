@@ -154,6 +154,7 @@ class ModelRunStats:
     failed_call_seconds_total: float = 0.0
     # In-memory benchmark diagnostics only (never logged or written outside benchmark reports)
     raw_outputs: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    deal_breaker_flags: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     unverified_deal_breaker_quotes: Dict[str, str] = field(default_factory=dict)
     prompt_sections_order: List[str] = field(default_factory=list)
     consecutive_shared_prefix_chars: List[int] = field(default_factory=list)
@@ -162,18 +163,50 @@ class ModelRunStats:
     model_vram_bytes: Optional[int] = None
 
     @property
+    def _uncached_timings(self) -> List[JobTimingEntry]:
+        return [t for t in self.job_timings if not t.cached]
+
+    @property
+    def uncached_job_count(self) -> int:
+        if self.job_timings:
+            return len(self._uncached_timings)
+        return self.uncached_calls + self.failed_count
+
+    @property
+    def cached_job_count(self) -> int:
+        if self.job_timings:
+            return sum(1 for t in self.job_timings if t.cached)
+        return self.cached_hits
+
+    @property
     def _timing_denom(self) -> int:
+        if self.job_timings:
+            return len(self._uncached_timings)
         active = self.uncached_calls + self.failed_count
         if active > 0:
             return active
-        if self.job_timings:
-            return len(self.job_timings)
+        if self.cached_hits > 0:
+            return 0
         return len(self.results) + self.failed_count
 
     @property
-    def avg_time_per_job_s(self) -> float:
+    def uncached_total_time_s(self) -> float:
+        if self.job_timings:
+            return sum(t.wall_seconds for t in self._uncached_timings)
+        return self.total_time_s
+
+    @property
+    def avg_uncached_time_per_job_s(self) -> Optional[float]:
+        """Average wall seconds across uncached jobs only (None when 0 uncached jobs ran)."""
         denom = self._timing_denom
-        return self.total_time_s / denom if denom > 0 else 0.0
+        if denom <= 0:
+            return None
+        return self.uncached_total_time_s / denom
+
+    @property
+    def avg_time_per_job_s(self) -> float:
+        val = self.avg_uncached_time_per_job_s
+        return val if val is not None else 0.0
 
     @property
     def avg_prompt_tok_s(self) -> Optional[float]:
@@ -244,13 +277,10 @@ class ModelRunStats:
 
     @property
     def steady_state_avg_seconds(self) -> Optional[float]:
-        """Average wall seconds per job excluding the first job (steady-state speed)."""
-        non_cached = [t for t in self.job_timings if not t.cached]
+        """Average wall seconds of uncached jobs excluding the first uncached job."""
+        non_cached = self._uncached_timings
         if len(non_cached) >= 2:
             later = non_cached[1:]
-            return sum(t.wall_seconds for t in later) / len(later)
-        if len(self.job_timings) >= 2 and not non_cached:
-            later = self.job_timings[1:]
             return sum(t.wall_seconds for t in later) / len(later)
         return None
 
@@ -263,15 +293,21 @@ class ModelRunStats:
 
     def timing_breakdown(self) -> Dict[str, Optional[float]]:
         """
-        Return wall-time breakdown where per-job parts sum exactly to `avg_time_per_job_s`:
+        Return wall-time breakdown across uncached jobs where per-job parts sum
+        exactly to `avg_time_per_job_s`:
         prompt_eval_per_job + gen_eval_per_job + load_per_job + unaccounted_per_job == avg_time_per_job_s,
         and unaccounted = preload_unload + retries + failed_call + other.
         """
         denom = self._timing_denom
+        uncached_n = float(self.uncached_job_count)
+        cached_n = float(self.cached_job_count)
         if denom <= 0:
             return {
                 "denom": 0.0,
+                "uncached_count": uncached_n,
+                "cached_count": cached_n,
                 "avg_time_per_job_s": 0.0,
+                "uncached_avg_time_per_job_s": None,
                 "prompt_eval_per_job_s": 0.0,
                 "gen_eval_per_job_s": 0.0,
                 "load_per_job_s": 0.0,
@@ -285,7 +321,7 @@ class ModelRunStats:
                 "failed_call_per_job_s": 0.0,
                 "other_total_s": 0.0,
                 "other_per_job_s": 0.0,
-                "one_time_load_swap_s": None,
+                "one_time_load_swap_s": self.one_time_load_swap_seconds,
                 "steady_state_avg_s": None,
             }
 
@@ -294,7 +330,8 @@ class ModelRunStats:
         total_load = sum(self.load_seconds_samples)
         api_total = total_prompt + total_gen + total_load
 
-        unaccounted_total = self.total_time_s - api_total
+        eff_total = self.uncached_total_time_s
+        unaccounted_total = eff_total - api_total
         if -1e-9 < unaccounted_total < 0.0:
             unaccounted_total = 0.0
 
@@ -306,9 +343,13 @@ class ModelRunStats:
             other_total = 0.0
 
         d = float(denom)
+        avg_uncached = eff_total / d
         return {
             "denom": d,
-            "avg_time_per_job_s": self.total_time_s / d,
+            "uncached_count": uncached_n,
+            "cached_count": cached_n,
+            "avg_time_per_job_s": avg_uncached,
+            "uncached_avg_time_per_job_s": avg_uncached,
             "prompt_eval_per_job_s": total_prompt / d,
             "gen_eval_per_job_s": total_gen / d,
             "load_per_job_s": total_load / d,
@@ -635,10 +676,18 @@ def run_model_comparison(
                         if getattr(res, "safety_limit_hit", False) is True:
                             stats.safety_limit_hits += 1
 
+                        db_flag_info = getattr(provider, "last_deal_breaker_flag", None)
+                        if isinstance(db_flag_info, dict):
+                            stats.deal_breaker_flags[job.id] = db_flag_info
+                            if getattr(res, "unverified_deal_breaker", False) is True:
+                                stats.unverified_deal_breaker_quotes[job.id] = str(
+                                    db_flag_info.get("raw_quote", "") or ""
+                                ).strip()
+
                         raw_out = getattr(provider, "last_raw_output", None)
                         if isinstance(raw_out, dict):
                             stats.raw_outputs[job.id] = raw_out
-                            if getattr(res, "unverified_deal_breaker", False) is True:
+                            if getattr(res, "unverified_deal_breaker", False) is True and job.id not in stats.unverified_deal_breaker_quotes:
                                 stats.unverified_deal_breaker_quotes[job.id] = str(
                                     raw_out.get("deal_breaker_quote", "") or ""
                                 ).strip()

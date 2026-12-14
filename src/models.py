@@ -68,6 +68,8 @@ class ScoreResult(BaseModel):
     deal_breaker_verified: bool = False
     unverified_deal_breaker: bool = False
     deal_breaker_quote: str = ""
+    deal_breaker_failed_checks: List[str] = Field(default_factory=list)
+    deal_breaker_matched_entry: Optional[str] = None
     safety_limit_hit: bool = False
 
 

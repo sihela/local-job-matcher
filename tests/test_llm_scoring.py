@@ -249,7 +249,12 @@ def test_prompt_version_changes_and_invalidates_cache(temp_db: Database, monkeyp
 
 
 def test_settings_hash_and_scoring_config_cache_behavior(temp_db: Database):
-    profile = CVProfile(target_titles=["Backend Engineer"], skills=["Python"], summary="Dev")
+    profile = CVProfile(
+        target_titles=["Backend Engineer"],
+        skills=["Python"],
+        deal_breakers=["unpaid overtime"],
+        summary="Dev",
+    )
     job = Job(
         id="j-settings-hash",
         title="Backend Engineer",
@@ -842,3 +847,115 @@ def test_few_shot_examples_overlap_schema_variety_rubric_and_evidence_first():
     for m in re.finditer(r"Expected JSON: (\{.*?\})(?:\n|$)", prompt_ev_first):
         parsed = json.loads(m.group(1))
         assert list(parsed.keys()) == ev_first_order
+
+
+def test_deal_breaker_checks_config_restricts_and_re_verifies_from_cache(temp_db: Database):
+    profile = CVProfile(
+        target_titles=["Backend Engineer"],
+        skills=["Python"],
+        deal_breakers=["unpaid overtime", "relocation outside Europe"],
+        summary="Backend dev",
+    )
+    job_neg = Job(
+        id="j-neg-cache",
+        title="Backend Engineer",
+        company="Example Corp",
+        description="Python role with zero unpaid overtime and standard hours.",
+        url="https://example.com/neg",
+        source="greenhouse",
+        embedding_score=0.8,
+    )
+    job_unrel = Job(
+        id="j-unrel-cache",
+        title="Staff Backend Engineer",
+        company="Example Corp",
+        description="Python role requiring 10+ years of backend architecture experience.",
+        url="https://example.com/unrel",
+        source="greenhouse",
+        embedding_score=0.8,
+    )
+
+    class QuoteByJobProvider(BaseLLMProvider):
+        def __init__(self, config: AppConfig, db: Database):
+            super().__init__(config, db)
+            self.calls = 0
+
+        @property
+        def model_name(self) -> str:
+            return "db-checks-stub"
+
+        def check_model_available(self) -> bool:
+            return True
+
+        def call_json_with_retry(self, prompt: str, system: str, schema: Dict[str, Any]) -> Dict[str, Any]:
+            self.calls += 1
+            desc = prompt.rsplit("<job_description>", 1)[-1].lower()
+            quote = (
+                "zero unpaid overtime"
+                if "zero unpaid overtime" in desc
+                else "10+ years of backend architecture experience"
+            )
+            return {
+                "skills_match": "high",
+                "seniority_match": "high",
+                "location_ok": "high",
+                "evidence": "Python role.",
+                "matched_skills": ["Python"],
+                "missing_skills": [],
+                "reason": "Checked.",
+                "deal_breaker_found": True,
+                "deal_breaker_quote": quote,
+            }
+
+    cfg_all = AppConfig()
+    cfg_no_overlap = AppConfig(scoring=ScoringConfig(deal_breaker_checks=["verbatim", "negation"]))
+    cfg_verbatim_only = AppConfig(scoring=ScoringConfig(deal_breaker_checks=["verbatim"]))
+
+    # deal_breaker_checks must NOT change settings_hash
+    h_all = compute_settings_hash(cfg_all.llm.get_step_config("score"))
+    assert compute_settings_hash(cfg_no_overlap.llm.get_step_config("score")) == h_all
+    assert compute_settings_hash(cfg_verbatim_only.llm.get_step_config("score")) == h_all
+
+    # 1. Default checks reject both (negation on job_neg, profile_overlap on job_unrel)
+    p_all = QuoteByJobProvider(cfg_all, temp_db)
+    r_neg_1 = p_all.score(profile, job_neg)
+    r_unrel_1 = p_all.score(profile, job_unrel)
+    assert p_all.calls == 2
+    assert r_neg_1.deal_breaker_verified is False
+    assert r_neg_1.unverified_deal_breaker is True
+    assert r_neg_1.deal_breaker_failed_checks == ["negation"]
+    assert r_neg_1.model_score == 100
+
+    assert r_unrel_1.deal_breaker_verified is False
+    assert r_unrel_1.unverified_deal_breaker is True
+    assert r_unrel_1.deal_breaker_failed_checks == ["profile_overlap"]
+    assert r_unrel_1.model_score == 100
+
+    # 2. Restricting to verbatim+negation reuses cache (0 new calls) and verifies job_unrel
+    p_no_ov = QuoteByJobProvider(cfg_no_overlap, temp_db)
+    r_neg_2 = p_no_ov.score(profile, job_neg)
+    r_unrel_2 = p_no_ov.score(profile, job_unrel)
+    assert p_no_ov.calls == 0
+    assert r_neg_2.deal_breaker_verified is False
+    assert r_unrel_2.deal_breaker_verified is True
+    assert r_unrel_2.model_score == 25
+
+    # 3. Restricting to verbatim only reuses cache (0 new calls) and verifies both
+    p_verb = QuoteByJobProvider(cfg_verbatim_only, temp_db)
+    r_neg_3 = p_verb.score(profile, job_neg)
+    r_unrel_3 = p_verb.score(profile, job_unrel)
+    assert p_verb.calls == 0
+    assert r_neg_3.deal_breaker_verified is True
+    assert r_neg_3.model_score == 25
+    assert r_unrel_3.deal_breaker_verified is True
+    assert r_unrel_3.model_score == 25
+
+    # 4. Switching back to all 3 re-verifies from cache and rejects both again
+    p_all_again = QuoteByJobProvider(cfg_all, temp_db)
+    r_neg_4 = p_all_again.score(profile, job_neg)
+    r_unrel_4 = p_all_again.score(profile, job_unrel)
+    assert p_all_again.calls == 0
+    assert r_neg_4.deal_breaker_verified is False
+    assert r_unrel_4.deal_breaker_verified is False
+    assert r_neg_4.model_score == 100
+    assert r_unrel_4.model_score == 100

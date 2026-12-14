@@ -360,13 +360,48 @@ class ScoringWeightsConfig(BaseModel):
         return self
 
 
+VALID_DEAL_BREAKER_CHECKS: tuple[str, ...] = ("verbatim", "negation", "profile_overlap")
+
+
 class ScoringConfig(BaseModel):
     """Configurable caps and blend weights applied after cache lookup (not in settings_hash)."""
 
     location_low_cap: int = Field(default=50, ge=0, le=100)
     deal_breaker_cap: int = Field(default=25, ge=0, le=100)
     zero_coverage_cap: int = Field(default=35, ge=0, le=100)
+    deal_breaker_checks: List[str] = Field(
+        default_factory=lambda: list(VALID_DEAL_BREAKER_CHECKS)
+    )
     weights: ScoringWeightsConfig = Field(default_factory=ScoringWeightsConfig)
+
+    @field_validator("deal_breaker_checks", mode="before")
+    @classmethod
+    def _validate_deal_breaker_checks(cls, v: Any) -> List[str]:
+        if v is None:
+            return list(VALID_DEAL_BREAKER_CHECKS)
+        if not isinstance(v, list):
+            raise ValueError(
+                "scoring.deal_breaker_checks must be a list. "
+                f"Valid values: {', '.join(VALID_DEAL_BREAKER_CHECKS)}."
+            )
+        cleaned: List[str] = []
+        seen: set[str] = set()
+        for item in v:
+            if not isinstance(item, str):
+                raise ValueError(
+                    f"Invalid scoring.deal_breaker_checks value {item!r}. "
+                    f"Valid values: {', '.join(VALID_DEAL_BREAKER_CHECKS)}."
+                )
+            norm = item.strip().lower()
+            if norm not in VALID_DEAL_BREAKER_CHECKS:
+                raise ValueError(
+                    f"Unknown scoring.deal_breaker_checks value '{item}'. "
+                    f"Valid values: {', '.join(VALID_DEAL_BREAKER_CHECKS)}."
+                )
+            if norm not in seen:
+                seen.add(norm)
+                cleaned.append(norm)
+        return cleaned
 
 
 class ReportConfig(BaseModel):

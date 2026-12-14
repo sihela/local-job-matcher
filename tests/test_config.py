@@ -255,3 +255,20 @@ llm:
 def test_scoring_weights_must_have_positive_sum():
     with pytest.raises(ValidationError, match="positive sum"):
         AppConfig.model_validate({"scoring": {"weights": {"model": 0.0, "coverage": 0.0, "embedding": 0.0}}})
+
+
+def test_scoring_deal_breaker_checks_validation():
+    default_cfg = AppConfig()
+    assert default_cfg.scoring.deal_breaker_checks == ["verbatim", "negation", "profile_overlap"]
+
+    subset_cfg = AppConfig.model_validate(
+        {"scoring": {"deal_breaker_checks": ["Verbatim", " negation "]}}
+    )
+    assert subset_cfg.scoring.deal_breaker_checks == ["verbatim", "negation"]
+
+    with pytest.raises(ValidationError) as exc_info:
+        AppConfig.model_validate({"scoring": {"deal_breaker_checks": ["verbatim", "bogus_check"]}})
+    msg = str(exc_info.value)
+    assert "verbatim" in msg
+    assert "negation" in msg
+    assert "profile_overlap" in msg

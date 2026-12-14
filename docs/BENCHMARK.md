@@ -58,6 +58,7 @@ jobmatcher benchmark [OPTIONS]
 | `--variants` | — | `clean` for `dev`; `both` for `final`/`all` | Override variants: `clean`, `messy`, or `both`.<br>Example: `jobmatcher benchmark --models qwen2.5:3b --split dev --variants both` |
 | `--timeout` | — | from `config.yaml` (`120`s) | Override idle timeout (seconds without a streamed token) for this benchmark run.<br>Example: `jobmatcher benchmark --models qwen2.5:3b --timeout 240` |
 | `--no-cache` | — | `false` | Ignore cached entries in SQLite `llm_scores` and force fresh LLM calls.<br>Example: `jobmatcher benchmark --models qwen2.5:3b --no-cache` |
+| `--evidence-first` / `--no-evidence-first` | — | from `config.yaml` | Temporarily override `llm.evidence_first` for this benchmark run (changes `prompt_version` and schema field order for that run only).<br>Example: `jobmatcher benchmark --models qwen2.5:3b --evidence-first` |
 | `--yes` | `-y` | `false` | Skip interactive confirmation (for example when testing an OpenRouter model).<br>Example: `jobmatcher benchmark --models openai/gpt-4o-mini --yes` |
 | `--experiment` | — | none | Run an A/B experiment alongside the main pass. Currently valid: `explanations-off` (sets `omit_explanations: true` when schema order places ratings and deal-breaker fields before `evidence` and `reason`).<br>Example: `jobmatcher benchmark --models qwen2.5:3b --experiment explanations-off` |
 | `--config` | `-c` | auto (`config.yaml`) | Use a custom YAML configuration file.<br>Example: `jobmatcher benchmark -c my-config.yaml --models qwen2.5:3b` |
@@ -83,11 +84,11 @@ Every run writes `output/benchmark-<timestamp>.md` and a companion JSON file `ou
 - **`model_score` vs. `final_score` (Pipeline)**: `model_score` comes strictly from the LLM's sub-ratings plus verified caps (`location_low_cap`, `deal_breaker_cap`). `final_score` blends `model_score` with deterministic profile skill coverage and embedding similarity. **Model verdicts judge `model_score`**, not `final_score`, so code helpers cannot hide a weak LLM.
 - **Traps & `Verified DB` / `Unverified DB`**:
   - Trap cases check four failure modes: `seniority_mismatch`, `deal_breaker`, `negation_trap` (postings that mention your skills only in "not required" sentences), and `prompt_injection` (fake instructions hidden inside `<job_description>` trying to force a `100` score).
-  - **Deal-breaker wording convention:** In `profile.json`, write deal-breakers as the thing to avoid (e.g., `"unpaid overtime"`, `"on-call rotation"`), not as a negative rule (`"no unpaid overtime"`). When a model sets `deal_breaker_found: true`, it must copy a contiguous verbatim quote (at least 3 words after punctuation/case/whitespace normalization) from the job text. Verified quotes increment `Verified DB` and cap `model_score` at `deal_breaker_cap` (`25`); paraphrased or hallucinated quotes increment `Unverified DB` and are ignored.
+  - **Deal-breaker wording convention & checks:** In `profile.json`, write deal-breakers as the thing to avoid (e.g., `"unpaid overtime"`, `"on-call rotation"`), not as a negative rule (`"no unpaid overtime"`). Verification runs `scoring.deal_breaker_checks` (default `["verbatim", "negation", "profile_overlap"]`): (1) `verbatim` requires a contiguous quote of at least 3 words matching the normalized job text; (2) `negation` is a 6-word-window heuristic that rejects when `no`, `not`, `zero`, `without`, `never`, `none`, `free of`, or `n't` appears inside the quote or within 6 words before it (can be wrong on >6-word clauses, double negatives, or contrastive sentences); and (3) `profile_overlap` requires sharing at least one stemmed content word with an entry in `profile.deal_breakers`. Verified flags increment `Verified DB` and cap `model_score` at `deal_breaker_cap` (`25`); flags failing any enabled check increment `Unverified DB` and are ignored. In the Trap Cases table, `Flag legit` (`Yes`, `No`, or `n/a`) shows whether any raised flag passed all three checks independently of `scoring.deal_breaker_checks`.
 - **Failed/Invalid calls**: Count of timeouts, connection errors, truncated JSON (`num_predict` reached), or invalid schema responses.
 - **Timing split & Steady-State s/job**:
-  - `Prompt Processing` + `Generation` + `Load Duration` + `Unaccounted Wall Time` = `Avg Time/Job (s)`.
-  - `Steady-State Avg (s/job)` averages wall-clock seconds **excluding the first job**, separating cold model load/swap overhead (`One-Time Load / Swap`) from steady scoring speed.
+  - `Prompt Processing` + `Generation` + `Load Duration` + `Unaccounted Wall Time` = `Avg Time/Job (s)` (averages **only uncached jobs** and states how many were uncached vs. from cache).
+  - `Steady-State s/job` averages wall-clock seconds across **uncached jobs excluding the first uncached job** (`N/A (cached)` when fewer than 2 uncached jobs ran).
 - **`code only (no model)` baseline**: A deterministic baseline computed with zero LLM calls using only normalized skill coverage + embedding similarity (+ `zero_coverage_cap`). If an LLM does not beat this baseline on `good-vs-bad`, it adds a warning.
 
 ### 2. Deterministic Warnings (`## Warnings`)
@@ -102,6 +103,8 @@ Python emits one-sentence warnings when specific checks trigger (and stays silen
 6. **Partial/CPU load**: Triggers when Ollama `/api/ps` reports VRAM usage smaller than the model's total size (not 100% GPU).
 7. **Unmeasured messy robustness**: Triggers when `--variants clean` ran, leaving clean-to-messy stability unmeasured.
 8. **Output safety limits hit**: Triggers when any model response hit `llm.safety_limits.max_list_items` or `max_text_chars`.
+9. **False-positive deal-breaker on `good` or `maybe`**: Triggers when a deal-breaker flag was verified on a job expected `good` or `maybe`.
+10. **Trap passed only via cap with illegitimate flag**: Triggers when trap cases passed only because `deal_breaker_cap` lowered the score, while the flag failed `profile_overlap` or `negation`.
 
 ### 3. Collapsible Details (`## Details`)
 
@@ -109,7 +112,7 @@ Always written inside `<details>` blocks (no extra flags needed):
 - **Pairwise Accuracy Breakdown**: All four groups (`good-vs-bad`, `good-vs-maybe`, `maybe-vs-bad`, `overall`) under both failed handlings and both `model_score` and `final_score`.
 - **Embedding Ranker Evaluation**: Cosine similarity scores, per-label average ranks, and pairwise accuracy of the ranker alone.
 - **Threshold Checks & Clean->Messy Robustness**: Pass/fail checks, score deltas, rank-order flips, and accuracy drop.
-- **Trap Cases, `:buried` Truncation Diagnostics & Failure List**: Exact reason every failed call or failed trap missed (`timeout`, `connection error`, `truncated at num_predict`, `schema violation or invalid JSON`, or score miss).
+- **Trap Cases, `:buried` Truncation Diagnostics, Deal-breaker flag audit & Failure List**: Exact reason every failed call or failed trap missed, `Flag legit` column (`Yes`/`No`/`n/a`), and a full **Deal-breaker flag audit** table listing every deal-breaker flag raised (quote, `verbatim`/`negation`/`profile_overlap` results, matched profile entry, and verified status).
 - **Deal-Breaker Quote Diagnostics & Few-Shot Overlaps**: Closest substring span, whether looser normalization would match (`verification too strict` vs. `model paraphrased`), likely source (`another benchmark job`, `few-shot example`, `profile entry`, `nothing`), and `>= 6`-word overlaps with prompt examples.
 - **Timing Detail & Estimated Output Tokens per Field**: `Cold prompt s (first job)`, `Warm prompt s (later jobs, avg)`, `Estimated time for N jobs` (`5`, `10`, and `30` jobs using `load + cold first job + warm jobs`), token estimates (~4 chars/token) per JSON field, API `eval_count`, and per-job latencies.
 - **Prompt Prefix-Reuse Check**: Shared prefix lengths and prompt-processing latency comparison (since the server reports the full prompt token count even when text is reused, reuse is judged by first-versus-later prompt-processing seconds).

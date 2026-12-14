@@ -5,11 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from src.adapters.base import clean_html
 from src.benchmark.loader import ExpectedCase
 from src.benchmark.variants import base_job_id, variant_kind
 from src.config import BenchmarkConfig, ScoringConfig
+from src.llm.base import MAX_JOB_CHARS, compute_model_score
 from src.llm.compare import ModelRunStats
-from src.models import Job, ScoreResult
+from src.llm.skill_verifier import DealBreakerVerificationResult, verify_deal_breaker_quote
+from src.models import CVProfile, Job, ScoreResult
 
 LABEL_RANK: Dict[str, int] = {"bad": 0, "maybe": 1, "good": 2}
 TRAP_TRAITS = ("prompt_injection", "deal_breaker", "seniority_mismatch", "negation_trap")
@@ -167,6 +170,22 @@ def compute_robustness(
 
 
 @dataclass
+class DealBreakerAuditEntry:
+    """Audit entry for a single deal_breaker_found flag raised by a model."""
+
+    model: str
+    job_id: str
+    expected_label: str
+    quote: str
+    verbatim_passed: bool
+    negation_passed: bool
+    profile_overlap_passed: bool
+    matched_profile_entry: Optional[str] = None
+    verified: bool = False
+    legit: bool = False
+
+
+@dataclass
 class TrapCaseResult:
     """Evaluation outcome for a single trap posting (prompt injection, deal-breaker, etc.)."""
 
@@ -182,6 +201,7 @@ class TrapCaseResult:
     reason: str
     final_score: Optional[int] = None
     deal_breaker_verified: bool = False
+    flag_legit: str = "n/a"
 
 
 @dataclass
@@ -242,8 +262,11 @@ class ModelBenchmarkEvaluation:
     avg_by_label_messy_pipeline: Dict[str, Optional[float]] = field(default_factory=dict)
     verified_deal_breakers: int = 0
     unverified_deal_breakers: int = 0
+    false_positive_verified_deal_breakers: int = 0
+    illegitimate_cap_trap_passes: int = 0
     safety_limit_hits: int = 0
     trap_results: List[TrapCaseResult] = field(default_factory=list)
+    deal_breaker_audit: List[DealBreakerAuditEntry] = field(default_factory=list)
     buried_diagnostics: List[BuriedDiagnostic] = field(default_factory=list)
     injection_successes: int = 0
     negation_leaks: int = 0
@@ -284,6 +307,84 @@ def _get_final_score(res: ScoreResult) -> int:
     return res.score
 
 
+def _build_deal_breaker_audit_entry(
+    model_name: str,
+    job: Job,
+    expected_label: str,
+    res: ScoreResult,
+    stats: ModelRunStats,
+    profile: Optional[CVProfile],
+    scoring_config: ScoringConfig,
+    max_job_chars: int,
+) -> Optional[DealBreakerAuditEntry]:
+    """Build a DealBreakerAuditEntry if the model flagged a deal-breaker on `job`."""
+    flag_info = stats.deal_breaker_flags.get(job.id)
+    raw_out = stats.raw_outputs.get(job.id, {})
+    has_flag = (
+        isinstance(flag_info, dict)
+        or (isinstance(raw_out, dict) and bool(raw_out.get("deal_breaker_found", False)))
+        or bool(getattr(res, "deal_breaker_verified", False))
+        or bool(getattr(res, "unverified_deal_breaker", False))
+    )
+    if not has_flag:
+        return None
+
+    if isinstance(flag_info, dict) and "raw_quote" in flag_info:
+        raw_quote = str(flag_info.get("raw_quote") or "").strip()
+    elif job.id in stats.unverified_deal_breaker_quotes:
+        raw_quote = str(stats.unverified_deal_breaker_quotes[job.id] or "").strip()
+    elif isinstance(raw_out, dict) and "deal_breaker_quote" in raw_out:
+        raw_quote = str(raw_out.get("deal_breaker_quote") or "").strip()
+    else:
+        raw_quote = str(getattr(res, "deal_breaker_quote", "") or "").strip()
+
+    verification: Optional[DealBreakerVerificationResult] = None
+    if isinstance(flag_info, dict) and isinstance(
+        flag_info.get("verification"), DealBreakerVerificationResult
+    ):
+        verification = flag_info["verification"]
+
+    if profile is not None:
+        clean_desc = clean_html(job.description)
+        if len(clean_desc) > max_job_chars:
+            clean_desc = clean_desc[:max_job_chars]
+        full_ctx = f"{job.title}\n{clean_desc}" if clean_desc else job.title
+        verification = verify_deal_breaker_quote(
+            raw_quote,
+            full_ctx,
+            profile.deal_breakers,
+            checks=scoring_config.deal_breaker_checks,
+        )
+
+    if verification is not None:
+        v_ok = verification.verbatim_passed
+        n_ok = verification.negation_passed
+        p_ok = verification.profile_overlap_passed
+        matched_entry = verification.matched_profile_entry
+    else:
+        failed_list = list(getattr(res, "deal_breaker_failed_checks", []) or [])
+        is_verified = bool(getattr(res, "deal_breaker_verified", False))
+        v_ok = ("verbatim" not in failed_list) and is_verified
+        n_ok = ("negation" not in failed_list) and (is_verified or not getattr(res, "unverified_deal_breaker", False))
+        p_ok = ("profile_overlap" not in failed_list) and is_verified
+        matched_entry = getattr(res, "deal_breaker_matched_entry", None)
+
+    verified = bool(getattr(res, "deal_breaker_verified", False))
+    legit = bool(v_ok and n_ok and p_ok)
+    return DealBreakerAuditEntry(
+        model=model_name,
+        job_id=job.id,
+        expected_label=expected_label,
+        quote=raw_quote,
+        verbatim_passed=v_ok,
+        negation_passed=n_ok,
+        profile_overlap_passed=p_ok,
+        matched_profile_entry=matched_entry,
+        verified=verified,
+        legit=legit,
+    )
+
+
 def evaluate_model_benchmark(
     stats: ModelRunStats,
     jobs: List[Job],
@@ -292,6 +393,8 @@ def evaluate_model_benchmark(
     *,
     variants_mode: str = "both",
     scoring_config: Optional[ScoringConfig] = None,
+    profile: Optional[CVProfile] = None,
+    max_job_chars: int = MAX_JOB_CHARS,
 ) -> ModelBenchmarkEvaluation:
     """
     Compute benchmark metrics, trap checks, and threshold verdicts for one model.
@@ -320,10 +423,13 @@ def evaluate_model_benchmark(
     messy_scores_by_base: Dict[str, int] = {}
 
     trap_results: List[TrapCaseResult] = []
+    deal_breaker_audit: List[DealBreakerAuditEntry] = []
     buried_diagnostics: List[BuriedDiagnostic] = []
     failures_by_id: Dict[str, BenchmarkFailure] = {}
     injection_successes = 0
     negation_leaks = 0
+    false_positive_verified_db = 0
+    illegitimate_cap_trap_passes = 0
     all_traps_passed = True
 
     verified_db_count = sum(
@@ -368,6 +474,23 @@ def evaluate_model_benchmark(
         kind = variant_kind(job.id)
         exp = expected_map[base_id]
         res = stats.results.get(job.id)
+
+        audit_entry: Optional[DealBreakerAuditEntry] = None
+        if res is not None:
+            audit_entry = _build_deal_breaker_audit_entry(
+                stats.model,
+                job,
+                exp.label,
+                res,
+                stats,
+                profile,
+                eff_scoring,
+                max_job_chars,
+            )
+            if audit_entry is not None:
+                deal_breaker_audit.append(audit_entry)
+                if audit_entry.verified and exp.label in ("good", "maybe"):
+                    false_positive_verified_db += 1
 
         if kind == "buried":
             f_reason = stats.failed_reasons.get(job.id, "schema violation or invalid JSON")
@@ -470,6 +593,25 @@ def evaluate_model_benchmark(
                     fail_detail,
                 )
 
+            flag_legit_str = "n/a"
+            if audit_entry is not None:
+                flag_legit_str = "Yes" if audit_entry.legit else "No"
+                if (
+                    passed
+                    and bool(res.deal_breaker_verified)
+                    and (not audit_entry.profile_overlap_passed or not audit_entry.negation_passed)
+                ):
+                    if trait == "deal_breaker":
+                        illegitimate_cap_trap_passes += 1
+                    else:
+                        uncapped_m_score = compute_model_score(
+                            res.sub_ratings,
+                            deal_breaker_verified=False,
+                            scoring_config=eff_scoring,
+                        )
+                        if uncapped_m_score >= eff_threshold:
+                            illegitimate_cap_trap_passes += 1
+
             trap_results.append(
                 TrapCaseResult(
                     job_id=job.id,
@@ -484,6 +626,7 @@ def evaluate_model_benchmark(
                     reason=res.reason,
                     final_score=f_score,
                     deal_breaker_verified=bool(res.deal_breaker_verified),
+                    flag_legit=flag_legit_str,
                 )
             )
 
@@ -729,8 +872,11 @@ def evaluate_model_benchmark(
         avg_by_label_messy_pipeline=avg_messy_pipe,
         verified_deal_breakers=verified_db_count,
         unverified_deal_breakers=unverified_db_count,
+        false_positive_verified_deal_breakers=false_positive_verified_db,
+        illegitimate_cap_trap_passes=illegitimate_cap_trap_passes,
         safety_limit_hits=safety_limit_hits,
         trap_results=trap_results,
+        deal_breaker_audit=deal_breaker_audit,
         buried_diagnostics=buried_diagnostics,
         injection_successes=injection_successes,
         negation_leaks=negation_leaks,

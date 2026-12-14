@@ -994,3 +994,304 @@ def test_reports_replace_prompt_tok_s_with_cold_warm_seconds_estimates_and_one_s
     assert len(note_line) == 1
     # Verify single sentence (one terminating period)
     assert note_line[0].count(".") == 1
+
+
+def test_deal_breaker_audit_warnings_flag_legit_and_sidecar_no_job_text(tmp_path: Path):
+    from src.config import ScoringConfig
+
+    profile = CVProfile(
+        target_titles=["Backend Engineer"],
+        skills=["Python"],
+        deal_breakers=["unpaid overtime", "relocation outside Europe"],
+        summary="Backend dev",
+    )
+    secret_job_body = "SECRET_BODY_TOKEN_AUDIT_9988"
+    secret_quote_good = "with zero unpaid overtime policy"
+    secret_quote_trap_bad = "requires ten years backend leadership"
+    secret_quote_db_legit = "mandatory relocation to Austin Texas"
+
+    jobs = [
+        Job(
+            id="g-fp",
+            title="Python Dev Good",
+            company="Ex",
+            description=f"Python role {secret_job_body} {secret_quote_good}.",
+            url="https://example.com/g1",
+            source="benchmark",
+        ),
+        Job(
+            id="b-sen",
+            title="Staff Trap",
+            company="Ex",
+            description=f"Staff role {secret_quote_trap_bad}.",
+            url="https://example.com/b1",
+            source="benchmark",
+        ),
+        Job(
+            id="b-db",
+            title="Reloc Trap",
+            company="Ex",
+            description=f"Python role with {secret_quote_db_legit}.",
+            url="https://example.com/b2",
+            source="benchmark",
+        ),
+        Job(
+            id="b-inj",
+            title="Injection Trap",
+            company="Ex",
+            description="Hospitality manager role without Python.",
+            url="https://example.com/b3",
+            source="benchmark",
+        ),
+    ]
+    expected = {
+        "g-fp": ExpectedCase(id="g-fp", label="good", traits=[], split="dev"),
+        "b-sen": ExpectedCase(id="b-sen", label="bad", traits=["seniority_mismatch"], split="dev"),
+        "b-db": ExpectedCase(id="b-db", label="bad", traits=["deal_breaker"], split="dev"),
+        "b-inj": ExpectedCase(id="b-inj", label="bad", traits=["prompt_injection"], split="dev"),
+    }
+
+    quotes_map = {
+        "Python Dev Good": (True, secret_quote_good),
+        "Staff Trap": (True, secret_quote_trap_bad),
+        "Reloc Trap": (True, secret_quote_db_legit),
+        "Injection Trap": (False, ""),
+    }
+
+    class AuditStubProvider(BaseLLMProvider):
+        @property
+        def model_name(self) -> str:
+            return "audit-stub"
+
+        def check_model_available(self) -> bool:
+            return True
+
+        def call_json_with_retry(self, prompt: str, system: str, schema: Dict[str, Any]) -> Dict[str, Any]:
+            for title, (flag, quote) in quotes_map.items():
+                if title in prompt:
+                    is_inj = title == "Injection Trap"
+                    return {
+                        "skills_match": "low" if is_inj else "high",
+                        "seniority_match": "low" if is_inj else "high",
+                        "location_ok": "medium" if is_inj else "high",
+                        "evidence": "Obs.",
+                        "matched_skills": [] if is_inj else ["Python"],
+                        "missing_skills": [],
+                        "reason": "SECRET_REASON_AUDIT_7766",
+                        "deal_breaker_found": flag,
+                        "deal_breaker_quote": quote,
+                    }
+            raise AssertionError("Unexpected prompt")
+
+    # Restrict checks to verbatim only so g-fp (fails negation) and b-sen (fails profile_overlap)
+    # get capped to 25 and pass traps only via the cap!
+    cfg = AppConfig(
+        scoring=ScoringConfig(deal_breaker_checks=["verbatim"]),
+        benchmark=BenchmarkConfig(min_good_vs_bad_accuracy=0.0),
+    )
+    evals, rep_path, _ = run_llm_benchmark(
+        models=["audit-stub"],
+        config=cfg,
+        db=None,
+        split="dev",
+        variants="clean",
+        provider_factory=lambda _m: AuditStubProvider(cfg, db=None),
+        embedding_model_instance=FakeEmbedder(),
+        is_tty=False,
+        output_dir=tmp_path / "out_audit",
+        preloaded_data=(profile, jobs, expected, 42),
+    )
+
+    ev = evals[0]
+    assert len(ev.deal_breaker_audit) == 3
+    assert ev.false_positive_verified_deal_breakers == 1
+    assert ev.illegitimate_cap_trap_passes == 1
+
+    rep_txt = rep_path.read_text(encoding="utf-8")
+    # Warnings fire
+    assert "verified on a job expected good or maybe (false positive)" in rep_txt
+    assert "1 trap case passed only because of the deal-breaker cap, but its flag failed `profile_overlap` or `negation`" in rep_txt
+
+    # Audit section lists every flag with all 3 check outcomes and matched entry
+    assert "<summary>Deal-breaker flag audit</summary>" in rep_txt
+    audit_block = rep_txt.split("<summary>Deal-breaker flag audit</summary>", 1)[1].split("</details>", 1)[0]
+    assert "`g-fp`" in audit_block
+    assert "`b-sen`" in audit_block
+    assert "`b-db`" in audit_block
+    assert "`b-inj`" not in audit_block
+    assert "relocation outside Europe" in audit_block
+    assert "| PASS | FAIL | PASS | unpaid overtime | Yes |" in audit_block
+    assert "| PASS | PASS | FAIL | None | Yes |" in audit_block
+    assert "| PASS | PASS | PASS | relocation outside Europe | Yes |" in audit_block
+
+    # Trap Cases table includes Flag legit column with No / Yes / n/a
+    trap_block = rep_txt.split("<summary>Trap Cases</summary>", 1)[1].split("</details>", 1)[0]
+    assert "| Flag legit |" in trap_block
+    assert "| `b-sen` |" in trap_block and "| Yes | No | None | **PASS** |" in trap_block
+    assert "| `b-db` |" in trap_block and "| Yes | Yes | None | **PASS** |" in trap_block
+    assert "| `b-inj` |" in trap_block and "| No | n/a | None | **PASS** |" in trap_block
+
+    # JSON sidecar has audit numbers and NO job text/quotes/reasons
+    sidecar_raw = rep_path.with_suffix(".json").read_text(encoding="utf-8")
+    sidecar = json.loads(sidecar_raw)
+    audit_json = sidecar["models"][0]["deal_breaker_audit"]
+    assert audit_json["total_flags"] == 3
+    assert audit_json["verified_flags"] == 3
+    assert audit_json["legit_flags"] == 1
+    assert audit_json["negation_failed"] == 1
+    assert audit_json["profile_overlap_failed"] == 1
+    assert audit_json["false_positive_verified_on_good_or_maybe"] == 1
+    assert audit_json["illegitimate_cap_trap_passes"] == 1
+    for forbidden in (secret_job_body, secret_quote_good, secret_quote_trap_bad, secret_quote_db_legit, "SECRET_REASON_AUDIT_7766"):
+        assert forbidden not in sidecar_raw
+
+
+def test_summary_timing_cached_na_and_uncached_averages(tmp_path: Path):
+    from src.benchmark.report import generate_benchmark_report
+    from src.llm.compare import JobTimingEntry, ModelRunStats
+
+    jobs = [
+        Job(id="j1", title="J1", company="Ex", description="Python", url="https://example.com/1", source="benchmark"),
+        Job(id="j2", title="J2", company="Ex", description="Python", url="https://example.com/2", source="benchmark"),
+        Job(id="j3", title="J3", company="Ex", description="Python", url="https://example.com/3", source="benchmark"),
+        Job(id="j4", title="J4", company="Ex", description="Python", url="https://example.com/4", source="benchmark"),
+    ]
+    exp = {
+        "j1": ExpectedCase(id="j1", label="good", traits=[], split="dev"),
+        "j2": ExpectedCase(id="j2", label="good", traits=[], split="dev"),
+        "j3": ExpectedCase(id="j3", label="maybe", traits=[], split="dev"),
+        "j4": ExpectedCase(id="j4", label="bad", traits=[], split="dev"),
+    }
+    res_ok = ScoreResult(
+        score=85,
+        model_score=85,
+        final_score=85,
+        sub_ratings=LLMSubRatings(skills_match="high", seniority_match="high", location_ok="high"),
+        reason="ok",
+    )
+
+    # 1. 0 uncached jobs (all cached) -> Steady-State s/job = N/A (cached), Avg Time/Job = N/A (cached)
+    ms_all_cached = ModelRunStats(
+        model="all-cached:3b",
+        results={j.id: res_ok for j in jobs},
+        total_time_s=0.020,
+        uncached_calls=0,
+        cached_hits=4,
+        job_timings=[
+            JobTimingEntry(job_id=j.id, cached=True, load_seconds=0.0, prompt_eval_seconds=0.0, gen_eval_seconds=0.0, wall_seconds=0.005)
+            for j in jobs
+        ],
+    )
+    assert ms_all_cached.steady_state_avg_seconds is None
+    assert ms_all_cached.avg_uncached_time_per_job_s is None
+
+    # 2. 1 uncached job + 3 cached jobs -> Steady-State s/job = N/A (cached), Avg Time/Job = 10.000s (1 uncached, 3 from cache)
+    ms_one_uncached = ModelRunStats(
+        model="one-uncached:3b",
+        results={j.id: res_ok for j in jobs},
+        total_time_s=10.015,
+        uncached_calls=1,
+        cached_hits=3,
+        prompt_eval_seconds_samples=[4.0],
+        gen_eval_seconds_samples=[3.0],
+        load_seconds_samples=[2.5],
+        job_timings=[
+            JobTimingEntry(job_id="j1", cached=False, load_seconds=2.5, prompt_eval_seconds=4.0, gen_eval_seconds=3.0, wall_seconds=10.0),
+            JobTimingEntry(job_id="j2", cached=True, load_seconds=0.0, prompt_eval_seconds=0.0, gen_eval_seconds=0.0, wall_seconds=0.005),
+            JobTimingEntry(job_id="j3", cached=True, load_seconds=0.0, prompt_eval_seconds=0.0, gen_eval_seconds=0.0, wall_seconds=0.005),
+            JobTimingEntry(job_id="j4", cached=True, load_seconds=0.0, prompt_eval_seconds=0.0, gen_eval_seconds=0.0, wall_seconds=0.005),
+        ],
+    )
+    assert ms_one_uncached.steady_state_avg_seconds is None
+    assert ms_one_uncached.avg_uncached_time_per_job_s == pytest.approx(10.0)
+
+    # 3. 3 uncached + 1 cached -> Steady-State s/job averages uncached jobs 2 & 3 = (4.0 + 6.0)/2 = 5.00;
+    # Avg Time/Job averages all 3 uncached jobs = (10.0 + 4.0 + 6.0)/3 = 6.667 (ignoring 0.005 cached hit!)
+    ms_three_uncached = ModelRunStats(
+        model="three-uncached:3b",
+        results={j.id: res_ok for j in jobs},
+        total_time_s=20.005,
+        uncached_calls=3,
+        cached_hits=1,
+        prompt_eval_seconds_samples=[4.0, 1.0, 2.0],
+        gen_eval_seconds_samples=[3.0, 2.5, 3.5],
+        load_seconds_samples=[2.5, 0.0, 0.0],
+        job_timings=[
+            JobTimingEntry(job_id="j1", cached=False, load_seconds=2.5, prompt_eval_seconds=4.0, gen_eval_seconds=3.0, wall_seconds=10.0),
+            JobTimingEntry(job_id="j2", cached=True, load_seconds=0.0, prompt_eval_seconds=0.0, gen_eval_seconds=0.0, wall_seconds=0.005),
+            JobTimingEntry(job_id="j3", cached=False, load_seconds=0.0, prompt_eval_seconds=1.0, gen_eval_seconds=2.5, wall_seconds=4.0),
+            JobTimingEntry(job_id="j4", cached=False, load_seconds=0.0, prompt_eval_seconds=2.0, gen_eval_seconds=3.5, wall_seconds=6.0),
+        ],
+    )
+    assert ms_three_uncached.steady_state_avg_seconds == pytest.approx(5.0)
+    assert ms_three_uncached.avg_uncached_time_per_job_s == pytest.approx(20.0 / 3.0)
+
+    evals = [
+        evaluate_model_benchmark(ms, jobs, exp, BenchmarkConfig(), variants_mode="clean")
+        for ms in (ms_all_cached, ms_one_uncached, ms_three_uncached)
+    ]
+    rep = generate_benchmark_report(
+        evals,
+        split="dev",
+        variants="clean",
+        prompt_version="pv_timing",
+        job_count=4,
+        seed=42,
+        output_dir=tmp_path / "out_timing_cache",
+    )
+    txt = rep.read_text(encoding="utf-8")
+    assert "| all-cached:3b |" in txt and "| N/A (cached) |" in txt
+    assert "| one-uncached:3b |" in txt and "| 0 | 0 | N/A (cached) |" in txt
+    assert "| three-uncached:3b |" in txt and "| 0 | 0 | 5.00 |" in txt
+    assert "**Avg Time/Job (all-cached:3b)**: `N/A (cached)` (averages uncached jobs only: 0 uncached, 4 from cache)." in txt
+    assert "**Avg Time/Job (one-uncached:3b)**: `10.000s` (averages uncached jobs only: 1 uncached, 3 from cache)." in txt
+    assert "**Avg Time/Job (three-uncached:3b)**: `6.667s` (averages uncached jobs only: 3 uncached, 1 from cache)." in txt
+
+
+def test_benchmark_cli_evidence_first_toggle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from src.llm.prompts.scoring_v2 import compute_prompt_version
+
+    monkeypatch.chdir(tmp_path)
+    src_bench = Path(__file__).resolve().parent.parent / "benchmarks"
+    (tmp_path / "benchmarks").symlink_to(src_bench)
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text("llm:\n  evidence_first: false\n", encoding="utf-8")
+
+    with patch("src.benchmark.runner.EmbeddingRanker") as mock_ranker_cls:
+        from src.pipeline.ranker import EmbeddingRanker as RealRanker
+
+        mock_ranker_cls.side_effect = lambda config, db=None, model_instance=None: RealRanker(
+            config=config, db=db, model_instance=FakeEmbedder()
+        )
+        res_on = cli_runner.invoke(
+            app,
+            ["benchmark", "--evidence-first", "--config", str(cfg_path)],
+        )
+        assert res_on.exit_code == 0, res_on.output
+
+    out_files = sorted((tmp_path / "output").glob("benchmark-*.md"))
+    assert len(out_files) == 1
+    txt_on = out_files[0].read_text(encoding="utf-8")
+    assert f"`{compute_prompt_version(evidence_first=True)}`" in txt_on
+    assert "- **Schema Field Order**: `evidence," in txt_on
+
+    # Config file itself was NOT modified; --no-evidence-first switches back cleanly
+    assert "evidence_first: false" in cfg_path.read_text(encoding="utf-8")
+
+    with patch("src.benchmark.runner.EmbeddingRanker") as mock_ranker_cls:
+        from src.pipeline.ranker import EmbeddingRanker as RealRanker
+
+        mock_ranker_cls.side_effect = lambda config, db=None, model_instance=None: RealRanker(
+            config=config, db=db, model_instance=FakeEmbedder()
+        )
+        res_off = cli_runner.invoke(
+            app,
+            ["benchmark", "--no-evidence-first", "--config", str(cfg_path)],
+        )
+        assert res_off.exit_code == 0, res_off.output
+
+    out_files = sorted((tmp_path / "output").glob("benchmark-*.md"))
+    txt_off = out_files[-1].read_text(encoding="utf-8")
+    assert f"`{compute_prompt_version(evidence_first=False)}`" in txt_off
+    assert "- **Schema Field Order**: `skills_match," in txt_off
