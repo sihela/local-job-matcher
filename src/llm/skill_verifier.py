@@ -231,6 +231,29 @@ _DEAL_BREAKER_STOPWORDS: frozenset[str] = frozenset(
 
 DEFAULT_DEAL_BREAKER_CHECKS: Tuple[str, ...] = ("verbatim", "negation", "profile_overlap")
 
+DEFAULT_GENERIC_DEAL_BREAKER_TERMS: Tuple[str, ...] = (
+    "europe",
+    "remote",
+    "onsite",
+    "on-site",
+    "office",
+    "work",
+    "working",
+    "required",
+    "requires",
+    "within",
+    "outside",
+    "hours",
+    "role",
+    "location",
+)
+
+_CLAUSE_PUNCT_BOUNDARIES: frozenset[str] = frozenset({",", ";", ":", ".", "!", "?"})
+_CLAUSE_CONJUNCTIONS: frozenset[str] = frozenset({"and", "but", "while", "however", "although"})
+_SINGLE_NEGATORS: frozenset[str] = frozenset({"no", "not", "zero", "without", "never", "none"})
+_POST_NEGATION_PREDICATES: frozenset[str] = frozenset({"required", "needed", "expected", "necessary"})
+_NEGATION_TOKEN_RE = re.compile(r"[a-z0-9]+n't\b|[a-z0-9]+|[.,;:!?]")
+
 
 @dataclass
 class DealBreakerVerificationResult:
@@ -243,42 +266,199 @@ class DealBreakerVerificationResult:
     profile_overlap_passed: bool = False
     failed_checks: List[str] = field(default_factory=list)
     matched_profile_entry: Optional[str] = None
+    matched_anchor_words: List[str] = field(default_factory=list)
 
 
-def check_quote_negation(quote: str, text: str) -> bool:
+def _tokenize_for_negation(text: str) -> List[str]:
+    """Tokenize lowercase ASCII text into word/contraction tokens and clause punctuation."""
+    if not text:
+        return []
+    ascii_lower = normalize_unicode_ascii(text).lower()
+    return _NEGATION_TOKEN_RE.findall(ascii_lower)
+
+
+def _token_content_stems(tok: str) -> Set[str]:
+    """Return stemmed content words (+ known skill alias stems) for a single token."""
+    if not tok or len(tok) < 2 or tok in _DEAL_BREAKER_STOPWORDS or tok in _CLAUSE_PUNCT_BOUNDARIES:
+        return set()
+    stems: Set[str] = set()
+    stemmed = _simple_stem_word(tok)
+    if stemmed and len(stemmed) >= 2 and stemmed not in _DEAL_BREAKER_STOPWORDS:
+        stems.add(stemmed)
+    canonical = _ALIAS_TO_CANONICAL.get(tok)
+    if canonical:
+        for c_tok in re.findall(r"[a-z0-9]+", canonical):
+            if len(c_tok) >= 2 and c_tok not in _DEAL_BREAKER_STOPWORDS:
+                stems.add(_simple_stem_word(c_tok))
+    return stems
+
+
+def _contains_negator(words: Sequence[str]) -> bool:
+    """Return True if a word sequence contains any single-word negator, n't form, 'free of', or 'no longer'."""
+    prev: Optional[str] = None
+    for w in words:
+        if w in _SINGLE_NEGATORS or w.endswith("n't"):
+            return True
+        if prev == "free" and w == "of":
+            return True
+        if prev == "no" and w == "longer":
+            return True
+        prev = w
+    return False
+
+
+def _is_negated_after_anchor(tokens: Sequence[str], anchor_idx: int) -> bool:
     """
-    Heuristic negation guard for deal-breaker quotes.
+    Return True when an anchor occurrence is followed within the same clause by a negator
+    within 3 words after the anchor AND that negator is followed by
+    `required`/`needed`/`expected`/`necessary`.
 
-    Returns True when NO negator (`no`, `not`, `zero`, `without`, `never`, `none`,
-    `free of`, `n't`) appears inside the normalized quote itself or within the
-    6 words preceding the quote's position in the normalized job text. Returns False
-    (rejects) if a negator is found.
+    Example: `"on-call is not required"`, `"on-call duties are not needed"`,
+    `"on-call is no longer expected"`.
+    Counterexample: `"work unpaid overtime during quarterly release freezes ... without additional pay"`
+    returns False because `"without"` is neither within 3 words nor followed by a target predicate.
+    """
+    same_clause_after: List[str] = []
+    for tok in tokens[anchor_idx + 1 :]:
+        if tok in _CLAUSE_PUNCT_BOUNDARIES or tok in _CLAUSE_CONJUNCTIONS:
+            break
+        same_clause_after.append(tok)
 
-    Note: This 6-word window is a heuristic and can fail on long clauses where a
-    negator sits >6 words earlier, double negatives (e.g. "not without unpaid
-    overtime"), or contrastive clauses ("no unpaid overtime on weekdays, though
-    weekend unpaid overtime applies").
+    if len(same_clause_after) < 2:
+        return False
+
+    limit = min(3, len(same_clause_after))
+    for i in range(limit):
+        tok = same_clause_after[i]
+        next_tok = same_clause_after[i + 1] if i + 1 < len(same_clause_after) else ""
+        neg_end: Optional[int] = None
+        if tok == "free" and next_tok == "of":
+            neg_end = i + 2
+        elif tok == "no" and next_tok == "longer":
+            neg_end = i + 2
+        elif tok in _SINGLE_NEGATORS or tok.endswith("n't"):
+            neg_end = i + 1
+
+        if neg_end is not None and neg_end < len(same_clause_after):
+            # Look within 3 words after the negator in the same clause for required/needed/expected/necessary.
+            tail = same_clause_after[neg_end : neg_end + 3]
+            if any(t in _POST_NEGATION_PREDICATES for t in tail):
+                return True
+    return False
+
+
+def _pre_quote_same_clause_words(quote: str, text: str) -> List[str]:
+    """Return up to 6 word tokens from `text` immediately preceding `quote` within the same clause."""
+    if not text or not quote:
+        return []
+    norm_quote = normalize_quote_for_verification(quote)
+    if not norm_quote:
+        return []
+    norm_text = normalize_whitespace(normalize_unicode_ascii(text)).lower()
+    pos = norm_text.find(norm_quote)
+    if pos <= 0:
+        return []
+    prefix_tokens = _tokenize_for_negation(norm_text[:pos])
+    same_clause: List[str] = []
+    for tok in reversed(prefix_tokens):
+        if tok in _CLAUSE_PUNCT_BOUNDARIES or tok in _CLAUSE_CONJUNCTIONS:
+            break
+        same_clause.append(tok)
+        if len(same_clause) >= 6:
+            break
+    same_clause.reverse()
+    return same_clause
+
+
+def check_quote_negation(
+    quote: str,
+    text: str,
+    anchor_words: Optional[Sequence[str]] = None,
+) -> bool:
+    """
+    Anchor-scoped, same-clause negation guard for deal-breaker quotes.
+
+    Algorithm:
+    1. Determine anchor terms (stemmed content words matched from `profile_overlap`, or
+       all content words in the quote when `anchor_words` is not provided/empty).
+    2. Find each occurrence of an anchor term in the tokenized quote.
+    3. For each occurrence, inspect up to 4 words immediately BEFORE it within the same
+       clause (stopping at `,`, `;`, `:`, `.`, `!`, `?`, or `and`, `but`, `while`,
+       `however`, `although`). If the occurrence sits in the quote's opening clause
+       with fewer than 4 words before it inside the quote (e.g. quote starts cleanly
+       with the deal-breaker noun phrase), also inspect up to 6 same-clause words of
+       `text` immediately preceding the quote.
+    4. Also treat `<anchor> ... <negator within 3 words> ... required/needed/expected/necessary`
+       (within the same clause) as negated. Negators after an anchor without one of those
+       predicates are ignored.
+    5. Reject (`False`) ONLY if EVERY anchor occurrence in the quote is negated.
+
+    Heuristic limits: can still miss negation if a negator sits >4 words before an anchor,
+    across complex nested clauses or parentheticals, or on passive/idiomatic phrasing not
+    listed in `{required, needed, expected, necessary}`.
     """
     if not quote or not quote.strip():
         return True
-    norm_quote = normalize_quote_for_verification(quote)
-    if not norm_quote:
+    tokens = _tokenize_for_negation(quote)
+    if not tokens:
         return True
-    if _DEAL_BREAKER_NEGATOR_RE.search(norm_quote):
-        return False
 
-    if text:
-        norm_text = normalize_whitespace(normalize_unicode_ascii(text)).lower()
-        pos = norm_text.find(norm_quote)
-        if pos > 0:
-            prefix = norm_text[:pos]
-            same_sentence_prefix = re.split(r"[.!?]\s+", prefix)[-1]
-            words_before = [
-                w for w in same_sentence_prefix.split() if re.search(r"[a-z0-9]", w)
-            ][-6:]
-            if words_before and _DEAL_BREAKER_NEGATOR_RE.search(" ".join(words_before)):
-                return False
-    return True
+    if anchor_words:
+        anchors: Set[str] = set()
+        for w in anchor_words:
+            stemmed = _simple_stem_word(str(w).strip().lower())
+            if stemmed:
+                anchors.add(stemmed)
+    else:
+        anchors = _extract_deal_breaker_content_words(quote)
+
+    if not anchors:
+        return True
+
+    pre_quote_words = _pre_quote_same_clause_words(quote, text)
+
+    anchor_positions: List[int] = []
+    for idx, tok in enumerate(tokens):
+        next_tok = tokens[idx + 1] if idx + 1 < len(tokens) else ""
+        prev_tok = tokens[idx - 1] if idx > 0 else ""
+        if (
+            tok in _SINGLE_NEGATORS
+            or tok.endswith("n't")
+            or (tok == "free" and next_tok == "of")
+            or (tok == "no" and next_tok == "longer")
+            or (tok == "longer" and prev_tok == "no")
+        ):
+            continue
+        if _token_content_stems(tok) & anchors:
+            anchor_positions.append(idx)
+    if not anchor_positions:
+        return True
+
+    all_negated = True
+    for idx in anchor_positions:
+        before_in_clause: List[str] = []
+        hit_boundary_in_quote = False
+        for k in range(idx - 1, -1, -1):
+            t = tokens[k]
+            if t in _CLAUSE_PUNCT_BOUNDARIES or t in _CLAUSE_CONJUNCTIONS:
+                hit_boundary_in_quote = True
+                break
+            before_in_clause.append(t)
+            if len(before_in_clause) >= 4:
+                break
+        before_in_clause.reverse()
+
+        window_before = list(before_in_clause)
+        if not hit_boundary_in_quote and len(before_in_clause) < 4 and pre_quote_words:
+            window_before = (pre_quote_words + before_in_clause)[-(6 + len(before_in_clause)) :]
+
+        negated_before = _contains_negator(window_before)
+        negated_after = _is_negated_after_anchor(tokens, idx)
+        if not (negated_before or negated_after):
+            all_negated = False
+            break
+
+    return not all_negated
 
 
 def _simple_stem_word(word: str) -> str:
@@ -324,34 +504,85 @@ def _extract_deal_breaker_content_words(text: str) -> Set[str]:
     return words
 
 
-def check_profile_deal_breaker_overlap(
+def _normalize_generic_terms(generic_terms: Optional[Sequence[str]]) -> Set[str]:
+    """Normalize configured generic deal-breaker terms to stemmed content words."""
+    terms = DEFAULT_GENERIC_DEAL_BREAKER_TERMS if generic_terms is None else generic_terms
+    normalized: Set[str] = set()
+    for term in terms:
+        if not term:
+            continue
+        ascii_low = normalize_unicode_ascii(str(term)).lower().strip()
+        if not ascii_low:
+            continue
+        for tok in re.findall(r"[a-z0-9]+", ascii_low):
+            if len(tok) >= 2 and tok not in _DEAL_BREAKER_STOPWORDS:
+                normalized.add(_simple_stem_word(tok))
+        compact = re.sub(r"[^a-z0-9]+", "", ascii_low)
+        if len(compact) >= 2 and compact not in _DEAL_BREAKER_STOPWORDS:
+            normalized.add(_simple_stem_word(compact))
+    return normalized
+
+
+def _analyze_profile_deal_breaker_overlap(
     quote: str,
     deal_breakers: Sequence[str],
-) -> Tuple[bool, Optional[str]]:
+    generic_terms: Optional[Sequence[str]] = None,
+) -> Tuple[bool, Optional[str], Set[str]]:
     """
-    Check whether `quote` shares at least one normalized content word with at least
-    one entry in `deal_breakers`. Returns `(passed, matched_entry_or_none)`.
+    Tightened profile deal-breaker overlap check:
+    - Computes `coverage = len(matched_content_words) / len(entry_content_words)`.
+    - Requires `coverage >= 0.5` AND at least one matched content word NOT in `generic_terms`.
+    - Returns `(passed, best_matching_entry, union_of_matched_anchor_stems)`.
     """
     clean_entries = [d.strip() for d in deal_breakers if d and d.strip()]
     if not clean_entries or not quote or not quote.strip():
-        return False, None
+        return False, None, set()
 
     quote_words = _extract_deal_breaker_content_words(quote)
     if not quote_words:
-        return False, None
+        return False, None, set()
 
+    norm_generic = _normalize_generic_terms(generic_terms)
     best_entry: Optional[str] = None
-    best_overlap = 0
-    for entry in clean_entries:
+    best_rank: Tuple[int, float, int, int] = (-1, -1.0, -1, 0)
+    qualifying_anchors: Set[str] = set()
+
+    for idx, entry in enumerate(clean_entries):
         entry_words = _extract_deal_breaker_content_words(entry)
-        overlap = len(quote_words & entry_words)
-        if overlap > best_overlap:
-            best_overlap = overlap
+        if not entry_words:
+            continue
+        matched = quote_words & entry_words
+        if not matched:
+            continue
+        coverage = len(matched) / len(entry_words)
+        non_generic = matched - norm_generic
+        if coverage < 0.5 or not non_generic:
+            continue
+        qualifying_anchors.update(matched)
+        rank = (len(non_generic), coverage, len(matched), -idx)
+        if rank > best_rank:
+            best_rank = rank
             best_entry = entry
 
-    if best_overlap > 0 and best_entry is not None:
-        return True, best_entry
-    return False, None
+    if best_entry is not None:
+        return True, best_entry, qualifying_anchors
+    return False, None, set()
+
+
+def check_profile_deal_breaker_overlap(
+    quote: str,
+    deal_breakers: Sequence[str],
+    generic_terms: Optional[Sequence[str]] = None,
+) -> Tuple[bool, Optional[str]]:
+    """
+    Check whether `quote` matches at least one entry in `deal_breakers` with
+    `coverage >= 0.5` and at least one non-generic matched content word.
+    Returns `(passed, best_matched_entry_or_none)`.
+    """
+    passed, best_entry, _ = _analyze_profile_deal_breaker_overlap(
+        quote, deal_breakers, generic_terms=generic_terms
+    )
+    return passed, best_entry
 
 
 def verify_deal_breaker_quote(
@@ -359,6 +590,7 @@ def verify_deal_breaker_quote(
     text: str,
     deal_breakers: Sequence[str],
     checks: Optional[Sequence[str]] = None,
+    generic_terms: Optional[Sequence[str]] = None,
 ) -> DealBreakerVerificationResult:
     """
     Run deal-breaker quote verification (`verbatim`, `negation`, `profile_overlap`).
@@ -368,8 +600,10 @@ def verify_deal_breaker_quote(
     """
     eff_checks = list(DEFAULT_DEAL_BREAKER_CHECKS) if checks is None else [c.strip().lower() for c in checks]
     verbatim_ok = verify_quote_in_text(quote, text)
-    negation_ok = check_quote_negation(quote, text)
-    overlap_ok, matched_entry = check_profile_deal_breaker_overlap(quote, deal_breakers)
+    overlap_ok, matched_entry, anchor_stems = _analyze_profile_deal_breaker_overlap(
+        quote, deal_breakers, generic_terms=generic_terms
+    )
+    negation_ok = check_quote_negation(quote, text, anchor_words=sorted(anchor_stems) if anchor_stems else None)
 
     results_by_name = {
         "verbatim": verbatim_ok,
@@ -385,6 +619,7 @@ def verify_deal_breaker_quote(
         profile_overlap_passed=overlap_ok,
         failed_checks=failed,
         matched_profile_entry=matched_entry,
+        matched_anchor_words=sorted(anchor_stems),
     )
 
 

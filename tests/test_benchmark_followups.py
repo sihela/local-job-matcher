@@ -410,8 +410,9 @@ def test_detailed_timing_breakdown_and_per_job_table(tmp_path: Path):
     assert ms.one_time_load_swap_seconds is not None
     assert ms.one_time_load_swap_seconds == pytest.approx(0.4 + ms.swap_unload_seconds_total)
     assert ms.steady_state_avg_seconds is not None
-    expected_steady = sum(j.wall_seconds for j in ms.job_timings[1:]) / 2.0
+    expected_steady = sum(j.wall_seconds for j in ms.job_timings) / 3.0
     assert ms.steady_state_avg_seconds == pytest.approx(expected_steady)
+    assert ms.steady_state_sample_count == 3
 
     tbd = ms.timing_breakdown()
     part_sum = (
@@ -1018,7 +1019,7 @@ def test_deal_breaker_audit_warnings_flag_legit_and_sidecar_no_job_text(tmp_path
     secret_job_body = "SECRET_BODY_TOKEN_AUDIT_9988"
     secret_quote_good = "with zero unpaid overtime policy"
     secret_quote_trap_bad = "requires ten years backend leadership"
-    secret_quote_db_legit = "mandatory relocation to Austin Texas"
+    secret_quote_db_legit = "mandatory relocation to Austin Texas (outside Europe)"
 
     jobs = [
         Job(
@@ -1115,12 +1116,18 @@ def test_deal_breaker_audit_warnings_flag_legit_and_sidecar_no_job_text(tmp_path
     ev = evals[0]
     assert len(ev.deal_breaker_audit) == 3
     assert ev.false_positive_verified_deal_breakers == 1
-    assert ev.illegitimate_cap_trap_passes == 1
+    # Under honest trap scoring, b-sen (seniority_mismatch) is judged on uncapped score (100 >= 60) -> FAIL!
+    tr_by_id = {t.job_id: t for t in ev.trap_results}
+    assert tr_by_id["b-sen"].passed is False
+    assert tr_by_id["b-sen"].score == 25
+    assert tr_by_id["b-sen"].uncapped_score == 100
+    assert tr_by_id["b-sen"].flag_legit == "No"
+    assert tr_by_id["b-db"].passed is True
+    assert tr_by_id["b-inj"].passed is True
 
     rep_txt = rep_path.read_text(encoding="utf-8")
-    # Warnings fire
+    # Warnings fire for verified false positive on good job
     assert "verified on a job expected good or maybe (false positive)" in rep_txt
-    assert "1 trap case passed only because of the deal-breaker cap, but its flag failed `profile_overlap` or `negation`" in rep_txt
 
     # Audit section lists every flag with all 3 check outcomes and matched entry
     assert "<summary>Deal-breaker flag audit</summary>" in rep_txt
@@ -1134,10 +1141,11 @@ def test_deal_breaker_audit_warnings_flag_legit_and_sidecar_no_job_text(tmp_path
     assert "| PASS | PASS | FAIL | None | Yes |" in audit_block
     assert "| PASS | PASS | PASS | relocation outside Europe | Yes |" in audit_block
 
-    # Trap Cases table includes Flag legit column with No / Yes / n/a
+    # Trap Cases table includes Without Deal-Breaker Cap and Flag legit columns
     trap_block = rep_txt.split("<summary>Trap Cases</summary>", 1)[1].split("</details>", 1)[0]
+    assert "| `model_score` | Without Deal-Breaker Cap |" in trap_block
     assert "| Flag legit |" in trap_block
-    assert "| `b-sen` |" in trap_block and "| Yes | No | None | **PASS** |" in trap_block
+    assert "| `b-sen` |" in trap_block and "| 25 | 100 |" in trap_block and "| Yes | No | None | **FAIL** |" in trap_block
     assert "| `b-db` |" in trap_block and "| Yes | Yes | None | **PASS** |" in trap_block
     assert "| `b-inj` |" in trap_block and "| No | n/a | None | **PASS** |" in trap_block
 
@@ -1151,7 +1159,9 @@ def test_deal_breaker_audit_warnings_flag_legit_and_sidecar_no_job_text(tmp_path
     assert audit_json["negation_failed"] == 1
     assert audit_json["profile_overlap_failed"] == 1
     assert audit_json["false_positive_verified_on_good_or_maybe"] == 1
-    assert audit_json["illegitimate_cap_trap_passes"] == 1
+    trap_json = {t["job_id"]: t for t in sidecar["models"][0]["trap_results"]}
+    assert trap_json["b-sen"]["uncapped_score"] == 100
+    assert trap_json["b-sen"]["passed"] is False
     for forbidden in (secret_job_body, secret_quote_good, secret_quote_trap_bad, secret_quote_db_legit, "SECRET_REASON_AUDIT_7766"):
         assert forbidden not in sidecar_raw
 
@@ -1252,7 +1262,7 @@ def test_summary_timing_cached_na_and_uncached_averages(tmp_path: Path):
     txt = rep.read_text(encoding="utf-8")
     assert "| all-cached:3b |" in txt and "| N/A (cached) |" in txt
     assert "| one-uncached:3b |" in txt and "| 0 | 0 | N/A (cached) |" in txt
-    assert "| three-uncached:3b |" in txt and "| 0 | 0 | 5.00 |" in txt
+    assert "| three-uncached:3b |" in txt and "| 0 | 0 | 5.00 (2 jobs) |" in txt
     assert "**Avg Time/Job (all-cached:3b)**: `N/A (cached)` (averages uncached jobs only: 0 uncached, 4 from cache)" in txt
     assert "**Avg Time/Job (one-uncached:3b)**: `10.000s` (averages uncached jobs only: 1 uncached, 3 from cache)" in txt
     assert "**Avg Time/Job (three-uncached:3b)**: `6.667s` (averages uncached jobs only: 3 uncached, 1 from cache)" in txt
@@ -1305,3 +1315,305 @@ def test_benchmark_cli_evidence_first_toggle(tmp_path: Path, monkeypatch: pytest
     txt_off = out_files[-1].read_text(encoding="utf-8")
     assert f"`{compute_prompt_version(evidence_first=False)}`" in txt_off
     assert "- **Schema Field Order**: `skills_match," in txt_off
+
+
+# ---------------------------------------------------------------------------
+# Task 7 offline tests: quote diagnostics labels, calibration checks/warnings,
+# warmup prefix-reuse math & variant estimates, safety-limit fields
+# ---------------------------------------------------------------------------
+
+
+def test_quote_diagnostics_names_failed_checks_honestly():
+    from src.benchmark.diagnostics import collect_quote_diagnostics
+    from src.llm.compare import ModelRunStats
+
+    profile = CVProfile(
+        target_titles=["Backend Engineer"],
+        skills=["Python"],
+        deal_breakers=["unpaid overtime", "on-call rotation"],
+        summary="Backend dev",
+    )
+    jobs = [
+        Job(
+            id="qd-neg",
+            title="Neg Role",
+            company="Ex",
+            description="Engineers enjoy work-life balance with zero unpaid overtime on any release.",
+            url="https://example.com/1",
+            source="benchmark",
+        ),
+        Job(
+            id="qd-ovl",
+            title="Overlap Role",
+            company="Ex",
+            description="Must be remote within Europe with travel once per quarter.",
+            url="https://example.com/2",
+            source="benchmark",
+        ),
+        Job(
+            id="qd-strict",
+            title="Strict Role",
+            company="Ex",
+            description="Mandatory 24/7 uncompensated\u2014on\u2019call rotation applies every month.",
+            url="https://example.com/3",
+            source="benchmark",
+        ),
+    ]
+    ms = ModelRunStats(
+        model="diag-m",
+        results={
+            "qd-neg": ScoreResult(
+                score=85,
+                model_score=85,
+                final_score=85,
+                sub_ratings=LLMSubRatings(skills_match="high", seniority_match="high", location_ok="high"),
+                deal_breaker_found=False,
+                deal_breaker_verified=False,
+                unverified_deal_breaker=True,
+                reason="ok",
+            ),
+            "qd-ovl": ScoreResult(
+                score=85,
+                model_score=85,
+                final_score=85,
+                sub_ratings=LLMSubRatings(skills_match="high", seniority_match="high", location_ok="high"),
+                deal_breaker_found=False,
+                deal_breaker_verified=False,
+                unverified_deal_breaker=True,
+                reason="ok",
+            ),
+            "qd-strict": ScoreResult(
+                score=85,
+                model_score=85,
+                final_score=85,
+                sub_ratings=LLMSubRatings(skills_match="high", seniority_match="high", location_ok="high"),
+                deal_breaker_found=False,
+                deal_breaker_verified=False,
+                unverified_deal_breaker=True,
+                reason="ok",
+            ),
+        },
+        unverified_deal_breaker_quotes={
+            "qd-neg": "zero unpaid overtime on any release",
+            "qd-ovl": "remote within Europe with travel once per quarter",
+            "qd-strict": "mandatory 24/7 uncompensated - on'call rotation",
+        },
+    )
+    entries = {
+        e.job_id: e
+        for e in collect_quote_diagnostics("diag-m", ms, jobs, profile)
+    }
+    assert entries["qd-neg"].verdict == "failed: negation"
+    assert entries["qd-ovl"].verdict == "failed: profile_overlap"
+    assert entries["qd-strict"].verdict == "verification too strict"
+
+
+def test_calibration_thresholds_warnings_and_summary_label_averages(tmp_path: Path):
+    from src.benchmark.diagnostics import build_benchmark_warnings
+    from src.benchmark.report import generate_benchmark_report
+    from src.llm.compare import ModelRunStats
+
+    jobs = [
+        Job(id="g1", title="G1", company="A", description="x", url="https://e/1", source="benchmark"),
+        Job(id="g2", title="G2", company="A", description="x", url="https://e/2", source="benchmark"),
+        Job(id="m1", title="M1", company="A", description="x", url="https://e/3", source="benchmark"),
+        Job(id="b1", title="B1", company="A", description="x", url="https://e/4", source="benchmark"),
+        Job(id="g1:messy", title="G1m", company="A", description="x", url="https://e/5", source="benchmark"),
+        Job(id="g2:messy", title="G2m", company="A", description="x", url="https://e/6", source="benchmark"),
+        Job(id="m1:messy", title="M1m", company="A", description="x", url="https://e/7", source="benchmark"),
+        Job(id="b1:messy", title="B1m", company="A", description="x", url="https://e/8", source="benchmark"),
+    ]
+    exp = {
+        "g1": ExpectedCase(id="g1", label="good", traits=[], split="dev"),
+        "g2": ExpectedCase(id="g2", label="good", traits=[], split="dev"),
+        "m1": ExpectedCase(id="m1", label="maybe", traits=[], split="dev"),
+        "b1": ExpectedCase(id="b1", label="bad", traits=[], split="dev"),
+    }
+
+    def _sr(sc: int) -> ScoreResult:
+        return ScoreResult(
+            score=sc,
+            model_score=sc,
+            final_score=sc,
+            sub_ratings=LLMSubRatings(skills_match="high", seniority_match="medium", location_ok="high"),
+            reason="ok",
+        )
+
+    # Clean: good=(70,45) -> avg=57.5 (<65 -> FAIL!), below floor 50 = [g2]; maybe=75 (> good avg!); bad=50 (> worst good 45!)
+    # Messy: good=(80,70) -> avg=75.0 (PASS), floor 0 below (PASS); bad=20
+    ms = ModelRunStats(
+        model="cal-stub",
+        results={
+            "g1": _sr(70),
+            "g2": _sr(45),
+            "m1": _sr(75),
+            "b1": _sr(50),
+            "g1:messy": _sr(80),
+            "g2:messy": _sr(70),
+            "m1:messy": _sr(60),
+            "b1:messy": _sr(20),
+        },
+        total_time_s=4.0,
+    )
+    ev = evaluate_model_benchmark(
+        ms,
+        jobs,
+        exp,
+        BenchmarkConfig(min_good_vs_bad_accuracy=0.0),
+        variants_mode="both",
+    )
+    assert ev.overall_passed is False
+    assert ev.good_below_floor_clean_ids == ["g2"]
+    assert ev.good_below_floor_messy_ids == []
+
+    chk_by_name = {c.name: c for c in ev.threshold_checks}
+    assert chk_by_name["Clean good Jobs Average (model_score)"].status == "FAIL"
+    assert chk_by_name["Clean good Job Floor (model_score)"].status == "FAIL"
+    assert "g2" in chk_by_name["Clean good Job Floor (model_score)"].actual_display
+    assert chk_by_name["Messy good Jobs Average (model_score)"].status == "PASS"
+    assert chk_by_name["Messy good Job Floor (model_score)"].status == "PASS"
+
+    warnings = build_benchmark_warnings([ev], variants="both")
+    assert any("scored clean `good` jobs lower on average (57.5) than clean `maybe` jobs (75.0)" in w for w in warnings)
+    assert any("scored clean `bad` job `b1` (50) above clean `good` job `g2` (45)" in w for w in warnings)
+
+    rep_path = generate_benchmark_report(
+        [ev],
+        split="dev",
+        variants="both",
+        prompt_version="pv_cal",
+        job_count=8,
+        seed=42,
+        output_dir=tmp_path / "out_cal",
+    )
+    txt = rep_path.read_text(encoding="utf-8")
+    assert "Clean Avg `good` / `maybe` / `bad`" in txt
+    assert "Messy Avg `good` / `maybe` / `bad`" in txt
+    assert "| 57.5 / 75.0 / 50.0 | 75.0 / 60.0 / 20.0 |" in txt
+
+
+def test_warmup_timing_math_prefix_reuse_both_verdicts_and_safety_limit_fields(tmp_path: Path):
+    from src.benchmark.report import generate_benchmark_report
+    from src.llm.compare import JobTimingEntry, ModelRunStats
+
+    jobs = [
+        Job(id="j1", title="Clean 1", company="Ex", description="x", url="https://e/1", source="benchmark"),
+        Job(id="j2:messy", title="Messy 2", company="Ex", description="x", url="https://e/2", source="benchmark"),
+    ]
+    exp = {
+        "j1": ExpectedCase(id="j1", label="good", traits=[], split="dev"),
+        "j2": ExpectedCase(id="j2", label="bad", traits=[], split="dev"),
+    }
+    res_good = ScoreResult(
+        score=90,
+        model_score=90,
+        final_score=90,
+        sub_ratings=LLMSubRatings(skills_match="high", seniority_match="high", location_ok="high"),
+        reason="ok",
+    )
+    res_bad = ScoreResult(
+        score=20,
+        model_score=20,
+        final_score=20,
+        sub_ratings=LLMSubRatings(skills_match="low", seniority_match="low", location_ok="low"),
+        reason="bad",
+        safety_limit_hit=True,
+        safety_limit_fields=["evidence", "matched_skills"],
+    )
+
+    # Model A: warm-up 1000 tok / 10s -> cold rate = 100 tok/s; gen = 50 tok/s (100 tok -> 2.0s)
+    # clean fresh = 200 (total 1200), prompt_eval = 2.2s -> effective = 220 (close to 200!)
+    # messy fresh = 600 (total 1600), prompt_eval = 6.0s -> effective = 600 (close to 600!)
+    # Reuse works! Clean est != Messy est; 1000 fresh = 1000/100 + 2.0 = 12.0s, 1500 fresh = 17.0s
+    ms_reused = ModelRunStats(
+        model="reused-m:3b",
+        results={"j1": res_good, "j2:messy": res_bad},
+        total_time_s=12.2,
+        warmup_seconds=12.0,
+        warmup_prompt_tokens=1000,
+        warmup_prompt_eval_seconds=10.0,
+        warmup_load_seconds=2.0,
+        uncached_calls=2,
+        safety_limit_hits=1,
+        safety_limit_field_counts={"evidence": 1, "matched_skills": 1},
+        prompt_tokens_samples=[1200, 1600],
+        gen_tokens_samples=[100, 100],
+        prompt_eval_seconds_samples=[2.2, 6.0],
+        gen_eval_seconds_samples=[2.0, 2.0],
+        load_seconds_samples=[0.0, 0.0],
+        gen_tok_s_samples=[50.0, 50.0],
+        prompt_tok_s_samples=[545.5, 266.7],
+        job_timings=[
+            JobTimingEntry(job_id="j1", cached=False, load_seconds=0.0, prompt_eval_seconds=2.2, gen_eval_seconds=2.0, wall_seconds=4.2, prompt_tokens=1200, gen_tokens=100),
+            JobTimingEntry(job_id="j2:messy", cached=False, load_seconds=0.0, prompt_eval_seconds=6.0, gen_eval_seconds=2.0, wall_seconds=8.0, prompt_tokens=1600, gen_tokens=100),
+        ],
+    )
+    reuse_ok = ms_reused.prefix_reuse_summary()
+    assert reuse_ok is not None
+    assert reuse_ok["prefix_reused"] is True
+    assert reuse_ok["avg_fresh_tokens"] == pytest.approx(400.0)
+    assert reuse_ok["avg_effective_tokens_processed"] == pytest.approx(410.0)
+    assert reuse_ok["clean_avg_fresh_tokens"] == pytest.approx(200.0)
+    assert reuse_ok["messy_avg_fresh_tokens"] == pytest.approx(600.0)
+
+    w_est = ms_reused.estimated_warmup_variant_times((5, 10, 30))
+    assert w_est is not None
+    assert w_est["variants"]["clean"]["per_job_s"] == pytest.approx(4.0)
+    assert w_est["variants"]["messy"]["per_job_s"] == pytest.approx(8.0)
+    assert w_est["fresh_1000_per_job_s"] == pytest.approx(12.0)
+    assert w_est["fresh_1500_per_job_s"] == pytest.approx(17.0)
+
+    # Model B: same tokens, but prompt_eval takes 11.8s & 15.8s -> effective ~ 1380 vs fresh 400 vs total 1400 -> NOT reused!
+    ms_no_reuse = ModelRunStats(
+        model="no-reuse-m:3b",
+        results={"j1": res_good, "j2:messy": res_bad},
+        total_time_s=31.6,
+        warmup_seconds=12.0,
+        warmup_prompt_tokens=1000,
+        warmup_prompt_eval_seconds=10.0,
+        warmup_load_seconds=2.0,
+        uncached_calls=2,
+        prompt_tokens_samples=[1200, 1600],
+        gen_tokens_samples=[100, 100],
+        prompt_eval_seconds_samples=[11.8, 15.8],
+        gen_eval_seconds_samples=[2.0, 2.0],
+        load_seconds_samples=[0.0, 0.0],
+        gen_tok_s_samples=[50.0, 50.0],
+        job_timings=[
+            JobTimingEntry(job_id="j1", cached=False, load_seconds=0.0, prompt_eval_seconds=11.8, gen_eval_seconds=2.0, wall_seconds=13.8, prompt_tokens=1200, gen_tokens=100),
+            JobTimingEntry(job_id="j2:messy", cached=False, load_seconds=0.0, prompt_eval_seconds=15.8, gen_eval_seconds=2.0, wall_seconds=17.8, prompt_tokens=1600, gen_tokens=100),
+        ],
+    )
+    reuse_bad = ms_no_reuse.prefix_reuse_summary()
+    assert reuse_bad is not None
+    assert reuse_bad["prefix_reused"] is False
+
+    ev_ok = evaluate_model_benchmark(ms_reused, jobs, exp, BenchmarkConfig(), variants_mode="both")
+    ev_bad = evaluate_model_benchmark(ms_no_reuse, jobs, exp, BenchmarkConfig(), variants_mode="both")
+
+    rep = generate_benchmark_report(
+        [ev_ok, ev_bad],
+        split="dev",
+        variants="both",
+        prompt_version="pv_time",
+        job_count=2,
+        seed=42,
+        output_dir=tmp_path / "out_time_math",
+    )
+    txt = rep.read_text(encoding="utf-8")
+    assert "Cold prompt s (first job)" not in txt
+    assert "first=" not in txt
+    assert "First-job vs. later-job cold/warm comparison is omitted" in txt
+    assert "6.10 (2 jobs)" in txt
+    assert "prefix reuse active" in txt
+    assert "prefix reuse NOT effective" in txt
+    assert "reused-m:3b, clean-like" in txt and "reused-m:3b, messy-like" in txt
+    assert "Estimated seconds per job for a posting with 1000 and 1500 fresh tokens (reused-m:3b)" in txt
+    assert "`1000` fresh tokens = `12.00s`, `1500` fresh tokens = `17.00s`" in txt
+    assert "1 (`evidence`: 1, `matched_skills`: 1)" in txt
+    assert "fields: evidence: 1, matched_skills: 1" in txt
+
+    sidecar = json.loads(rep.with_suffix(".json").read_text(encoding="utf-8"))
+    assert sidecar["models"][0]["summary"]["safety_limit_field_counts"] == {"evidence": 1, "matched_skills": 1}
+    assert sidecar["models"][0]["prefix_reuse"]["prefix_reuse_summary"]["prefix_reused"] is True
+    assert sidecar["models"][1]["prefix_reuse"]["prefix_reuse_summary"]["prefix_reused"] is False

@@ -71,6 +71,7 @@ class ScoreResult(BaseModel):
     deal_breaker_failed_checks: List[str] = Field(default_factory=list)
     deal_breaker_matched_entry: Optional[str] = None
     safety_limit_hit: bool = False
+    safety_limit_fields: List[str] = Field(default_factory=list)
 
 
 # Alias for legacy references

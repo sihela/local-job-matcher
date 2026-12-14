@@ -246,6 +246,7 @@ def run_llm_benchmark(
                 bench_jobs,
                 profile,
                 max_job_chars=score_cfg.max_job_chars,
+                scoring_config=eff_config.scoring,
             )
             ev.few_shot_overlaps = list(few_shot_overlaps)
 

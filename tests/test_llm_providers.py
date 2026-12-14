@@ -603,11 +603,16 @@ def test_warmup_no_job_text_slow_warmup_exempt_from_job_timeout_and_failure_mess
     assert "JOB DETAILS" not in warmup_req["prompt"]
     assert "\n<job_description>\n" not in warmup_req["prompt"]
 
-    # Warm-up (25s) is reported separately and EXCLUDED from per-job averages (1.0s & 2.0s -> avg 1.5s, steady 2.0s)
+    # Warm-up (25s) is reported separately and EXCLUDED from per-job averages (1.0s & 2.0s -> avg 1.5s, steady 1.5s)
     ms = evals[0].stats
     assert ms.warmup_seconds == pytest.approx(25.0)
+    assert ms.warmup_prompt_tokens == 1500
+    assert ms.warmup_prompt_eval_seconds == pytest.approx(20.0)
+    assert ms.warmup_load_seconds == pytest.approx(5.0)
+    assert ms.warmup_cold_prompt_tok_s == pytest.approx(75.0)
     assert ms.avg_uncached_time_per_job_s == pytest.approx(1.5)
-    assert ms.steady_state_avg_seconds == pytest.approx(2.0)
+    assert ms.steady_state_avg_seconds == pytest.approx(1.5)
+    assert ms.steady_state_sample_count == 2
     assert ms.avg_load_seconds == pytest.approx(0.0)
 
     rep_txt = rep_path.read_text(encoding="utf-8")

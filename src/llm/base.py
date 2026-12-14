@@ -205,6 +205,22 @@ class LLMCallMetrics:
     load_seconds: float = 0.0
 
 
+@dataclass
+class WarmupMetrics:
+    """Prompt token, processing-time, load-time, and cold-rate metrics for a warm-up call."""
+
+    prompt_tokens: int = 0
+    prompt_eval_seconds: float = 0.0
+    load_seconds: float = 0.0
+    elapsed_seconds: float = 0.0
+
+    @property
+    def cold_prompt_tok_s(self) -> Optional[float]:
+        if self.prompt_tokens > 0 and self.prompt_eval_seconds > 0:
+            return self.prompt_tokens / self.prompt_eval_seconds
+        return None
+
+
 def strip_think_blocks(text: str) -> str:
     """
     Defensively strip <think>...</think> reasoning blocks and markdown code fences
@@ -437,25 +453,34 @@ def apply_scoring_to_result(
     )
 
 
+def _find_safety_limit_fields(
+    raw_output: Dict[str, Any],
+    safety_limits: LLMSafetyLimitsConfig,
+) -> List[str]:
+    """Return ordered list of field names that reached their configured safety limit."""
+    max_items = int(safety_limits.max_list_items)
+    max_chars = int(safety_limits.max_text_chars)
+    hit_fields: List[str] = []
+
+    for list_field in ("matched_skills", "missing_skills"):
+        val = raw_output.get(list_field)
+        if isinstance(val, list) and len(val) >= max_items:
+            hit_fields.append(list_field)
+
+    for text_field in ("evidence", "reason", "deal_breaker_quote"):
+        val = raw_output.get(text_field)
+        if isinstance(val, str) and len(val) >= max_chars:
+            hit_fields.append(text_field)
+
+    return hit_fields
+
+
 def _check_safety_limits_reached(
     raw_output: Dict[str, Any],
     safety_limits: LLMSafetyLimitsConfig,
 ) -> bool:
     """Return True if any list or free-text field reached its configured safety limit."""
-    max_items = int(safety_limits.max_list_items)
-    max_chars = int(safety_limits.max_text_chars)
-
-    for list_field in ("matched_skills", "missing_skills"):
-        val = raw_output.get(list_field)
-        if isinstance(val, list) and len(val) >= max_items:
-            return True
-
-    for text_field in ("evidence", "reason", "deal_breaker_quote"):
-        val = raw_output.get(text_field)
-        if isinstance(val, str) and len(val) >= max_chars:
-            return True
-
-    return False
+    return bool(_find_safety_limit_fields(raw_output, safety_limits))
 
 
 class BaseLLMProvider(abc.ABC):
@@ -483,8 +508,10 @@ class BaseLLMProvider(abc.ABC):
         )
         self.settings_hash = compute_settings_hash(self.step_config)
         self.last_metrics: Optional[LLMCallMetrics] = None
+        self.last_warmup_metrics: Optional[WarmupMetrics] = None
         self.last_raw_output: Optional[Dict[str, Any]] = None
         self.last_deal_breaker_flag: Optional[Dict[str, Any]] = None
+        self.last_safety_limit_fields: List[str] = []
         self.last_prompt: Optional[str] = None
         self.last_call_truncated: bool = False
         self.last_retry_seconds: float = 0.0
@@ -619,6 +646,7 @@ class BaseLLMProvider(abc.ABC):
         self.last_metrics = None
         self.last_raw_output = None
         self.last_deal_breaker_flag = None
+        self.last_safety_limit_fields = []
         self.last_prompt = None
         self.last_call_truncated = False
         self.last_retry_seconds = 0.0
@@ -629,6 +657,7 @@ class BaseLLMProvider(abc.ABC):
         job_text_hash = compute_job_text_hash(job, job_text)
         full_job_context = f"{job.title}\n{job_text}" if job_text else job.title
         db_checks = self.config.scoring.deal_breaker_checks
+        db_generic_terms = getattr(self.config.scoring, "generic_terms", None)
 
         # 1. Check cache (stores raw model output; deal-breaker verification re-runs at lookup/report time)
         if self.db:
@@ -661,6 +690,7 @@ class BaseLLMProvider(abc.ABC):
                         full_job_context,
                         profile.deal_breakers,
                         checks=db_checks,
+                        generic_terms=db_generic_terms,
                     )
                     self.last_deal_breaker_flag = {
                         "raw_quote": cached_db_quote,
@@ -671,6 +701,9 @@ class BaseLLMProvider(abc.ABC):
                     cached_out_quote = cached_db_quote if verification.verified else ""
                     cached_failed_checks = list(verification.failed_checks)
                     cached_matched_entry = verification.matched_profile_entry
+                cached_safety_fields = _find_safety_limit_fields(cached, self.safety_limits)
+                cached_safety_hit = bool(cached.get("safety_limit_hit", False)) or bool(cached_safety_fields)
+                self.last_safety_limit_fields = list(cached_safety_fields)
                 raw_result = ScoreResult(
                     score=0,
                     sub_ratings=sub_r,
@@ -685,7 +718,8 @@ class BaseLLMProvider(abc.ABC):
                     deal_breaker_quote=cached_out_quote,
                     deal_breaker_failed_checks=cached_failed_checks,
                     deal_breaker_matched_entry=cached_matched_entry,
-                    safety_limit_hit=bool(cached.get("safety_limit_hit", False)),
+                    safety_limit_hit=cached_safety_hit,
+                    safety_limit_fields=cached_safety_fields,
                 )
                 return apply_scoring_to_result(
                     raw_result,
@@ -722,7 +756,9 @@ class BaseLLMProvider(abc.ABC):
             raise ValueError(f"Expected dict JSON response, got {type(raw_output)}")
         self.last_raw_output = raw_output
 
-        safety_limit_hit = _check_safety_limits_reached(raw_output, self.safety_limits)
+        safety_limit_fields = _find_safety_limit_fields(raw_output, self.safety_limits)
+        safety_limit_hit = bool(safety_limit_fields)
+        self.last_safety_limit_fields = list(safety_limit_fields)
 
         sub_ratings = LLMSubRatings.model_validate(
             {
@@ -761,6 +797,7 @@ class BaseLLMProvider(abc.ABC):
                 full_job_context,
                 profile.deal_breakers,
                 checks=db_checks,
+                generic_terms=db_generic_terms,
             )
             self.last_deal_breaker_flag = {
                 "raw_quote": raw_db_quote,
@@ -794,6 +831,7 @@ class BaseLLMProvider(abc.ABC):
             deal_breaker_failed_checks=failed_checks,
             deal_breaker_matched_entry=matched_entry,
             safety_limit_hit=safety_limit_hit,
+            safety_limit_fields=safety_limit_fields,
         )
 
         # 6. Cache raw output in SQLite (preserving raw deal-breaker flag & quote for report-time re-verification)

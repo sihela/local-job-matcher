@@ -35,6 +35,7 @@ from src.llm.skill_verifier import (
     normalize_quote_for_verification,
     normalize_unicode_ascii,
     normalize_whitespace,
+    verify_deal_breaker_quote,
 )
 from src.models import CVProfile, Job
 
@@ -382,7 +383,7 @@ class QuoteDebugEntry:
     closest_span: str
     span_similarity: float
     loose_would_match: bool
-    verdict: str  # "verification too strict" or "model paraphrased"
+    verdict: str  # "verification too strict", "model paraphrased", or "failed: <check>"
     matched_deal_breaker: Optional[str]
     deal_breaker_similarity: float
     quote_source_kind: str = "nothing"
@@ -397,11 +398,13 @@ def collect_quote_diagnostics(
     jobs: List[Job],
     profile: CVProfile,
     max_job_chars: int = MAX_JOB_CHARS,
+    scoring_config: Optional[ScoringConfig] = None,
 ) -> List[QuoteDebugEntry]:
     """
     Collect quote diagnostics for every job where the model set
     `deal_breaker_found` true but quote verification failed.
     """
+    eff_scoring = scoring_config or ScoringConfig()
     entries: List[QuoteDebugEntry] = []
     for job in jobs:
         res = stats.results.get(job.id)
@@ -421,7 +424,27 @@ def collect_quote_diagnostics(
 
         closest_span, span_sim = find_closest_text_span(raw_quote, full_job_context)
         loose_match = loose_quote_matches_text(raw_quote, full_job_context)
-        verdict = "verification too strict" if loose_match else "model paraphrased"
+
+        verification = verify_deal_breaker_quote(
+            raw_quote,
+            full_job_context,
+            profile.deal_breakers,
+            checks=eff_scoring.deal_breaker_checks,
+            generic_terms=eff_scoring.generic_terms,
+        )
+        other_failed: List[str] = []
+        if not verification.negation_passed:
+            other_failed.append("negation")
+        if not verification.profile_overlap_passed:
+            other_failed.append("profile_overlap")
+
+        if loose_match and not verification.verbatim_passed and not other_failed:
+            verdict = "verification too strict"
+        elif other_failed and (verification.verbatim_passed or loose_match):
+            verdict = "failed: " + ", ".join(other_failed)
+        else:
+            verdict = "model paraphrased"
+
         matched_db, db_sim = best_profile_deal_breaker_match(raw_quote, profile.deal_breakers)
         src_kind, src_detail, src_ratio, src_words = classify_quote_source(
             raw_quote,
@@ -657,8 +680,14 @@ def build_benchmark_warnings(
     # 8. Safety limits reached
     for ev in evaluations:
         if ev.safety_limit_hits > 0:
+            sf_counts = dict(getattr(ev, "safety_limit_field_counts", {}) or {})
+            fields_desc = (
+                f" (fields: {', '.join(f'{k}: {v}' for k, v in sorted(sf_counts.items()))})"
+                if sf_counts
+                else ""
+            )
             warnings.append(
-                f"Model {ev.model} hit output safety limits on {ev.safety_limit_hits} job(s), "
+                f"Model {ev.model} hit output safety limits on {ev.safety_limit_hits} job(s){fields_desc}, "
                 "indicating truncation or capped lists/text."
             )
 
@@ -684,6 +713,36 @@ def build_benchmark_warnings(
             warnings.append(
                 f"Model {ev.model}: {illeg_count} {noun} passed only because of the deal-breaker cap, "
                 f"but {pron} flag failed `profile_overlap` or `negation`."
+            )
+
+    # 11. Good jobs average below maybe jobs (calibration inversion)
+    for ev in evaluations:
+        c_g = ev.avg_by_label_clean.get("good")
+        c_m = ev.avg_by_label_clean.get("maybe")
+        if variants != "messy" and c_g is not None and c_m is not None and c_g < c_m:
+            warnings.append(
+                f"Model {ev.model} scored clean `good` jobs lower on average ({c_g:.1f}) than clean `maybe` jobs ({c_m:.1f})."
+            )
+        m_g = ev.avg_by_label_messy.get("good")
+        m_m = ev.avg_by_label_messy.get("maybe")
+        if variants in ("messy", "both") and m_g is not None and m_m is not None and m_g < m_m:
+            warnings.append(
+                f"Model {ev.model} scored messy `good` jobs lower on average ({m_g:.1f}) than messy `maybe` jobs ({m_m:.1f})."
+            )
+
+    # 12. Best-scoring bad job scores above worst-scoring good job (list both IDs)
+    for ev in evaluations:
+        bb_clean = getattr(ev, "best_bad_vs_worst_good_clean", None)
+        if variants != "messy" and bb_clean is not None:
+            bad_id, bad_score, good_id, good_score = bb_clean
+            warnings.append(
+                f"Model {ev.model} scored clean `bad` job `{bad_id}` ({bad_score}) above clean `good` job `{good_id}` ({good_score})."
+            )
+        bb_messy = getattr(ev, "best_bad_vs_worst_good_messy", None)
+        if variants in ("messy", "both") and bb_messy is not None:
+            bad_id, bad_score, good_id, good_score = bb_messy
+            warnings.append(
+                f"Model {ev.model} scored messy `bad` job `{bad_id}` ({bad_score}) above messy `good` job `{good_id}` ({good_score})."
             )
 
     return warnings

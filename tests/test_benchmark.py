@@ -882,7 +882,7 @@ def test_debug_quotes_strict_vs_paraphrased_and_no_nonbenchmark_leak(
     profile = CVProfile(
         target_titles=["Backend Developer"],
         skills=["Python", "PostgreSQL"],
-        deal_breakers=["No unpaid overtime", "Requires relocation outside Europe"],
+        deal_breakers=["No unpaid overtime", "Requires relocation outside Europe", "No 24/7 on-call rotation"],
         summary="Mid-level Python backend engineer.",
     )
     jobs = [
@@ -1594,15 +1594,15 @@ def test_benchmark_json_sidecar_and_prefix_reuse_judged_by_seconds(tmp_path: Pat
             return httpx.Response(200, json={"done": True})
         if (body.get("options") or {}).get("num_predict") == 1:
             w1 = json.dumps({"response": "{", "done": False})
-            w2 = json.dumps({"response": "", "done": True, "prompt_eval_count": 1000, "prompt_eval_duration": 50_000_000, "eval_count": 1, "eval_duration": 10_000_000})
+            # 1000 warm-up prompt tokens in 1.0s -> cold rate = 1000.0 tok/s
+            w2 = json.dumps({"response": "", "done": True, "prompt_eval_count": 1000, "prompt_eval_duration": 1_000_000_000, "eval_count": 1, "eval_duration": 10_000_000})
             return httpx.Response(200, content=(w1 + "\n" + w2 + "\n").encode("utf-8"))
 
         call_idx["n"] += 1
-        n = call_idx["n"]
-        # First call slow prompt_eval_duration (1.0s); later calls fast (0.1s),
-        # while prompt_eval_count stays IDENTICAL (1600) across ALL calls!
-        pe_ns = 1_000_000_000 if n == 1 else 100_000_000
-        clock_t["t"] += 1.2 if n == 1 else 0.3
+        # Shared prefix = 1000 tokens, total = 1600 -> fresh = 600 tokens.
+        # Prompt eval takes 0.55s per job -> effective = 550 tokens << 1600 total -> prefix reuse active!
+        pe_ns = 550_000_000
+        clock_t["t"] += 0.75
 
         is_good = secret_desc.lower() in body["prompt"].lower()
         payload = {
@@ -1646,8 +1646,10 @@ def test_benchmark_json_sidecar_and_prefix_reuse_judged_by_seconds(tmp_path: Pat
 
     md_txt = rep_md.read_text(encoding="utf-8")
     assert "no reduction observed" not in md_txt.lower()
-    assert "prompt prefix likely reused by prompt-processing seconds" in md_txt
-    assert "first=1.000s vs later avg=0.100s" in md_txt
+    assert "prefix reuse active" in md_txt
+    assert "Cold prompt s (first job)" not in md_txt
+    assert "first=" not in md_txt
+    assert "First-job vs. later-job cold/warm comparison is omitted" in md_txt
     assert "## Summary" in md_txt and "## Warnings" in md_txt and "## Details" in md_txt
     assert md_txt.index("## Summary") < md_txt.index("## Warnings") < md_txt.index("## Details")
     assert md_txt.count("<details>") == md_txt.count("</details>")
@@ -1664,9 +1666,9 @@ def test_benchmark_json_sidecar_and_prefix_reuse_judged_by_seconds(tmp_path: Pat
     assert data["ranker"]["model_name"] == cfg.embeddings.model
     assert len(data["models"]) == 1
     m0 = data["models"][0]
-    assert m0["prefix_reuse"]["first_job_prompt_eval_seconds"] == pytest.approx(1.0)
-    assert m0["prefix_reuse"]["later_jobs_avg_prompt_eval_seconds"] == pytest.approx(0.1)
-    assert m0["prefix_reuse"]["prefix_reused_by_seconds"] is True
+    assert m0["prefix_reuse"]["first_vs_later_omitted"] is True
+    assert m0["prefix_reuse"]["prefix_reuse_summary"]["prefix_reused"] is True
+    assert m0["timing"]["warmup_cold_prompt_tok_s"] == pytest.approx(1000.0)
     assert len(m0["timing"]["per_job_timings"]) == 3
     assert m0["field_token_breakdown"] is not None
     # Strictly no job text, titles, quotes, or reasons in JSON sidecar

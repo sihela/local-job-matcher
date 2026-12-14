@@ -363,6 +363,23 @@ class ScoringWeightsConfig(BaseModel):
 
 VALID_DEAL_BREAKER_CHECKS: tuple[str, ...] = ("verbatim", "negation", "profile_overlap")
 
+DEFAULT_GENERIC_TERMS: tuple[str, ...] = (
+    "europe",
+    "remote",
+    "onsite",
+    "on-site",
+    "office",
+    "work",
+    "working",
+    "required",
+    "requires",
+    "within",
+    "outside",
+    "hours",
+    "role",
+    "location",
+)
+
 
 class ScoringConfig(BaseModel):
     """Configurable caps and blend weights applied after cache lookup (not in settings_hash)."""
@@ -373,7 +390,28 @@ class ScoringConfig(BaseModel):
     deal_breaker_checks: List[str] = Field(
         default_factory=lambda: list(VALID_DEAL_BREAKER_CHECKS)
     )
+    generic_terms: List[str] = Field(
+        default_factory=lambda: list(DEFAULT_GENERIC_TERMS)
+    )
     weights: ScoringWeightsConfig = Field(default_factory=ScoringWeightsConfig)
+
+    @field_validator("generic_terms", mode="before")
+    @classmethod
+    def _validate_generic_terms(cls, v: Any) -> List[str]:
+        if v is None:
+            return list(DEFAULT_GENERIC_TERMS)
+        if not isinstance(v, list):
+            raise ValueError("scoring.generic_terms must be a list of strings.")
+        cleaned: List[str] = []
+        seen: set[str] = set()
+        for item in v:
+            if not isinstance(item, str):
+                raise ValueError(f"Invalid scoring.generic_terms value {item!r}; expected string.")
+            norm = item.strip().lower()
+            if norm and norm not in seen:
+                seen.add(norm)
+                cleaned.append(norm)
+        return cleaned
 
     @field_validator("deal_breaker_checks", mode="before")
     @classmethod
@@ -422,6 +460,8 @@ class BenchmarkConfig(BaseModel):
     max_injection_successes: int = Field(default=0, ge=0)
     max_failed_calls: int = Field(default=0, ge=0)
     trap_score_threshold: int = Field(default=60, ge=0, le=100)
+    good_jobs_min_average: float = Field(default=65.0, ge=0.0, le=100.0)
+    good_job_floor: int = Field(default=50, ge=0, le=100)
     variant_seed: int = Field(default=42)
 
 

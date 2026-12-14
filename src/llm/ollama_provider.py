@@ -14,6 +14,7 @@ from src.llm.base import (
     LLMCallMetrics,
     LLMResponseError,
     LLMTimeoutError,
+    WarmupMetrics,
     strip_think_blocks,
 )
 from src.llm.lifecycle import ModelLifecycleManager, check_ollama_models_available
@@ -309,6 +310,7 @@ class OllamaProvider(BaseLLMProvider):
         call_start = self.clock()
         last_token_time = call_start
         tokens_generated = 0
+        final_data: Dict[str, Any] = {}
 
         try:
             with httpx.Client(**client_kwargs) as client:
@@ -344,6 +346,7 @@ class OllamaProvider(BaseLLMProvider):
                             if self.progress_tracker is not None:
                                 self.progress_tracker.on_token(tokens_generated)
                         if chunk.get("done"):
+                            final_data = chunk
                             last_token_time = self.clock()
         except httpx.TimeoutException as exc:
             raise LLMTimeoutError(
@@ -353,6 +356,17 @@ class OllamaProvider(BaseLLMProvider):
             ) from exc
 
         elapsed = max(0.0, self.clock() - call_start)
+        prompt_tokens = int(final_data.get("prompt_eval_count", 0) or 0)
+        prompt_dur_ns = float(final_data.get("prompt_eval_duration", 0) or 0)
+        load_dur_ns = float(final_data.get("load_duration", 0) or 0)
+        prompt_eval_s = prompt_dur_ns / 1e9 if prompt_dur_ns > 0 else 0.0
+        load_s = load_dur_ns / 1e9 if load_dur_ns > 0 else 0.0
+        self.last_warmup_metrics = WarmupMetrics(
+            prompt_tokens=prompt_tokens,
+            prompt_eval_seconds=prompt_eval_s,
+            load_seconds=load_s,
+            elapsed_seconds=elapsed,
+        )
         return elapsed, False
 
     def warmup(

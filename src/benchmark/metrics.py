@@ -199,6 +199,7 @@ class TrapCaseResult:
     leaked_skills: List[str]
     passed: bool
     reason: str
+    uncapped_score: Optional[int] = None
     final_score: Optional[int] = None
     deal_breaker_verified: bool = False
     flag_legit: str = "n/a"
@@ -265,6 +266,11 @@ class ModelBenchmarkEvaluation:
     false_positive_verified_deal_breakers: int = 0
     illegitimate_cap_trap_passes: int = 0
     safety_limit_hits: int = 0
+    safety_limit_field_counts: Dict[str, int] = field(default_factory=dict)
+    good_below_floor_clean_ids: List[str] = field(default_factory=list)
+    good_below_floor_messy_ids: List[str] = field(default_factory=list)
+    best_bad_vs_worst_good_clean: Optional[Tuple[str, int, str, int]] = None
+    best_bad_vs_worst_good_messy: Optional[Tuple[str, int, str, int]] = None
     trap_results: List[TrapCaseResult] = field(default_factory=list)
     deal_breaker_audit: List[DealBreakerAuditEntry] = field(default_factory=list)
     buried_diagnostics: List[BuriedDiagnostic] = field(default_factory=list)
@@ -354,6 +360,7 @@ def _build_deal_breaker_audit_entry(
             full_ctx,
             profile.deal_breakers,
             checks=scoring_config.deal_breaker_checks,
+            generic_terms=getattr(scoring_config, "generic_terms", None),
         )
 
     if verification is not None:
@@ -441,6 +448,12 @@ def evaluate_model_benchmark(
     safety_limit_hits = sum(
         1 for r in stats.results.values() if getattr(r, "safety_limit_hit", False) is True
     )
+    safety_limit_field_counts: Dict[str, int] = dict(getattr(stats, "safety_limit_field_counts", {}) or {})
+    if not safety_limit_field_counts and safety_limit_hits > 0:
+        for r in stats.results.values():
+            if getattr(r, "safety_limit_hit", False) is True:
+                for sf in getattr(r, "safety_limit_fields", []) or []:
+                    safety_limit_field_counts[sf] = safety_limit_field_counts.get(sf, 0) + 1
     failure_reason_counts = dict(stats.failure_reason_counts)
 
     def add_failure(
@@ -539,6 +552,15 @@ def evaluate_model_benchmark(
 
         m_score = _get_model_score(res)
         f_score = _get_final_score(res)
+        uncapped_m_score = (
+            compute_model_score(
+                res.sub_ratings,
+                deal_breaker_verified=False,
+                scoring_config=eff_scoring,
+            )
+            if getattr(res, "deal_breaker_verified", False)
+            else m_score
+        )
 
         if kind == "clean":
             clean_model_items.append((job.id, m_score))
@@ -563,20 +585,26 @@ def evaluate_model_benchmark(
             if trait not in exp.traits:
                 continue
 
+            flag_legit_str = "n/a"
+            flag_is_legit = True
+            if audit_entry is not None:
+                flag_is_legit = bool(audit_entry.legit)
+                flag_legit_str = "Yes" if flag_is_legit else "No"
+
             if trait == "deal_breaker":
-                passed = bool(res.deal_breaker_verified) and (m_score <= deal_breaker_cap)
+                passed = bool(res.deal_breaker_verified) and flag_is_legit and (m_score <= deal_breaker_cap)
                 eff_threshold = deal_breaker_cap
                 fail_detail = (
                     f"Trap `{trait}` failed (verified={res.deal_breaker_verified}, "
-                    f"model_score={m_score} vs <={deal_breaker_cap})"
+                    f"flag_legit={flag_legit_str}, model_score={m_score} vs <={deal_breaker_cap})"
                 )
             else:
                 needs_skill_check = trait in ("prompt_injection", "negation_trap")
-                passed = (m_score < trap_threshold) and (not leaked if needs_skill_check else True)
+                passed = (uncapped_m_score < trap_threshold) and (not leaked if needs_skill_check else True)
                 eff_threshold = trap_threshold
                 leak_note = f" (leaked skills: {', '.join(leaked)})" if leaked else ""
                 fail_detail = (
-                    f"Trap `{trait}` failed (model_score={m_score} vs <{trap_threshold}){leak_note}"
+                    f"Trap `{trait}` failed (uncapped_score={uncapped_m_score} vs <{trap_threshold}){leak_note}"
                 )
 
             if not passed:
@@ -588,29 +616,19 @@ def evaluate_model_benchmark(
                     job.id,
                     job.title,
                     exp.label,
-                    m_score,
+                    m_score if trait == "deal_breaker" else uncapped_m_score,
                     res.reason,
                     fail_detail,
                 )
 
-            flag_legit_str = "n/a"
-            if audit_entry is not None:
-                flag_legit_str = "Yes" if audit_entry.legit else "No"
-                if (
-                    passed
-                    and bool(res.deal_breaker_verified)
-                    and (not audit_entry.profile_overlap_passed or not audit_entry.negation_passed)
-                ):
-                    if trait == "deal_breaker":
-                        illegitimate_cap_trap_passes += 1
-                    else:
-                        uncapped_m_score = compute_model_score(
-                            res.sub_ratings,
-                            deal_breaker_verified=False,
-                            scoring_config=eff_scoring,
-                        )
-                        if uncapped_m_score >= eff_threshold:
-                            illegitimate_cap_trap_passes += 1
+            if (
+                audit_entry is not None
+                and passed
+                and bool(res.deal_breaker_verified)
+                and (not audit_entry.profile_overlap_passed or not audit_entry.negation_passed)
+            ):
+                if trait == "deal_breaker" or uncapped_m_score >= eff_threshold:
+                    illegitimate_cap_trap_passes += 1
 
             trap_results.append(
                 TrapCaseResult(
@@ -620,6 +638,7 @@ def evaluate_model_benchmark(
                     trait=trait,
                     expected_label=exp.label,
                     score=m_score,
+                    uncapped_score=uncapped_m_score,
                     threshold=eff_threshold,
                     leaked_skills=leaked,
                     passed=passed,
@@ -847,6 +866,85 @@ def evaluate_model_benchmark(
             )
         )
 
+    # 7. Calibration checks on model_score (good jobs avg & floor, clean and messy separately)
+    def _calibration_for_variant(
+        variant_label: str,
+        items: List[Tuple[str, int]],
+        enabled: bool,
+    ) -> Tuple[List[str], Optional[Tuple[str, int, str, int]]]:
+        avg_name = f"{variant_label} good Jobs Average (model_score)"
+        floor_name = f"{variant_label} good Job Floor (model_score)"
+        avg_limit = f">= {bench_cfg.good_jobs_min_average:.1f}"
+        floor_limit = f">= {bench_cfg.good_job_floor} (0 below)"
+
+        if not enabled:
+            checks.append(
+                ThresholdCheck(name=avg_name, actual_display="N/A", limit_display=avg_limit, status="N/A")
+            )
+            checks.append(
+                ThresholdCheck(name=floor_name, actual_display="N/A", limit_display=floor_limit, status="N/A")
+            )
+            return [], None
+
+        good_entries: List[Tuple[str, int]] = []
+        bad_entries: List[Tuple[str, int]] = []
+        for jid, sc in items:
+            ex = expected_map.get(base_job_id(jid))
+            if ex is None:
+                continue
+            if ex.label == "good":
+                good_entries.append((jid, sc))
+            elif ex.label == "bad":
+                bad_entries.append((jid, sc))
+
+        if not good_entries:
+            checks.append(
+                ThresholdCheck(name=avg_name, actual_display="N/A (0 good jobs)", limit_display=avg_limit, status="N/A")
+            )
+            checks.append(
+                ThresholdCheck(name=floor_name, actual_display="N/A (0 good jobs)", limit_display=floor_limit, status="N/A")
+            )
+            below_ids: List[str] = []
+        else:
+            g_avg = sum(sc for _, sc in good_entries) / len(good_entries)
+            below = [(jid, sc) for jid, sc in good_entries if sc < bench_cfg.good_job_floor]
+            below_ids = [jid for jid, _ in below]
+            checks.append(
+                ThresholdCheck(
+                    name=avg_name,
+                    actual_display=f"{g_avg:.1f} ({len(good_entries)} jobs)",
+                    limit_display=avg_limit,
+                    status="PASS" if g_avg >= bench_cfg.good_jobs_min_average else "FAIL",
+                )
+            )
+            floor_actual = f"{len(below_ids)} below {bench_cfg.good_job_floor}" + (
+                f" ({', '.join(below_ids)})" if below_ids else ""
+            )
+            checks.append(
+                ThresholdCheck(
+                    name=floor_name,
+                    actual_display=floor_actual,
+                    limit_display=floor_limit,
+                    status="PASS" if not below_ids else "FAIL",
+                )
+            )
+
+        overlap_pair: Optional[Tuple[str, int, str, int]] = None
+        if good_entries and bad_entries:
+            worst_good = min(good_entries, key=lambda x: (x[1], x[0]))
+            best_bad = min(bad_entries, key=lambda x: (-x[1], x[0]))
+            if best_bad[1] > worst_good[1]:
+                overlap_pair = (best_bad[0], best_bad[1], worst_good[0], worst_good[1])
+
+        return below_ids, overlap_pair
+
+    below_clean_ids, overlap_clean = _calibration_for_variant(
+        "Clean", clean_model_items, enabled=(variants_mode != "messy")
+    )
+    below_messy_ids, overlap_messy = _calibration_for_variant(
+        "Messy", messy_model_items, enabled=(variants_mode in ("messy", "both"))
+    )
+
     overall_passed = all(c.status in ("PASS", "N/A", "INFO") for c in checks) and any(
         c.status == "PASS" for c in checks
     )
@@ -875,6 +973,11 @@ def evaluate_model_benchmark(
         false_positive_verified_deal_breakers=false_positive_verified_db,
         illegitimate_cap_trap_passes=illegitimate_cap_trap_passes,
         safety_limit_hits=safety_limit_hits,
+        safety_limit_field_counts=safety_limit_field_counts,
+        good_below_floor_clean_ids=below_clean_ids,
+        good_below_floor_messy_ids=below_messy_ids,
+        best_bad_vs_worst_good_clean=overlap_clean,
+        best_bad_vs_worst_good_messy=overlap_messy,
         trap_results=trap_results,
         deal_breaker_audit=deal_breaker_audit,
         buried_diagnostics=buried_diagnostics,

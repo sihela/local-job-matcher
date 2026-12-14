@@ -157,9 +157,10 @@ def test_deal_breaker_negation_check():
     assert check_quote_negation("free of unpaid overtime", "Position is free of unpaid overtime.") is False
     assert check_quote_negation("don't require unpaid overtime", "We don't require unpaid overtime.") is False
 
-    # Rejects negators within 6 words before the quote in normalized job text
+    # Rejects negators within same opening clause before the quote in normalized job text
     assert check_quote_negation("unpaid overtime during releases", "Standard hours with zero unpaid overtime during releases.") is False
-    assert check_quote_negation("on-call rotation every month", "Engineers have no on-call rotation every month.") is False
+    assert check_quote_negation("on-call rotation every month", "Engineers have no on-call rotation every month.", anchor_words=["call", "rotation"]) is False
+    assert verify_deal_breaker_quote("on-call rotation every month", "Engineers have no on-call rotation every month.", ["on-call rotation"]).negation_passed is False
     assert check_quote_negation("unpaid overtime at all", "We do not ask for unpaid overtime at all.") is False
 
     # Genuine non-negated deal-breaker passes
@@ -171,13 +172,16 @@ def test_deal_breaker_negation_check():
         is True
     )
 
-    # Negator beyond 6 words before does NOT reject (7 words between 'Never' and quote)
+    # Negator across clause boundary (colon or comma) does NOT reject
     far_text = "Never miss a single release window today: mandatory unpaid overtime applies."
     assert check_quote_negation("mandatory unpaid overtime applies", far_text) is True
 
-    # Negator at the 6th word before DOES reject
-    near_text = "Never miss release windows today: mandatory unpaid overtime applies."
-    assert check_quote_negation("mandatory unpaid overtime applies", near_text) is False
+    colon_text = "Never miss release windows today: mandatory unpaid overtime applies."
+    assert check_quote_negation("mandatory unpaid overtime applies", colon_text) is True
+
+    # Negator within same opening clause before quote DOES reject
+    near_text = "Never ask engineers for mandatory unpaid overtime."
+    assert check_quote_negation("mandatory unpaid overtime", near_text) is False
 
     # Negator in a previous sentence does NOT bleed across sentence boundary (bench-08 pattern)
     prev_sentence_text = (
@@ -185,6 +189,44 @@ def test_deal_breaker_negation_check():
         "Mandatory relocation to Austin, TX (outside Europe) is required."
     )
     assert check_quote_negation("Mandatory relocation to Austin, TX (outside Europe)", prev_sentence_text) is True
+
+    # Task 7 anchor-scoped same-clause negation cases
+    long_sentence = (
+        "Because our clients run overnight batch reconciliations, engineers join a mandatory 24/7 "
+        "uncompensated on-call rotation one week every month and are expected to work unpaid overtime "
+        "during quarterly release freezes and weekend maintenance windows without additional pay or "
+        "time off in lieu."
+    )
+    assert (
+        verify_deal_breaker_quote(
+            long_sentence,
+            long_sentence,
+            ["on-call rotation", "unpaid overtime"],
+        ).verified
+        is True
+    )
+    assert verify_deal_breaker_quote("no on-call rotation", "We have no on-call rotation.", ["on-call rotation"]).negation_passed is False
+    assert verify_deal_breaker_quote("zero unpaid overtime", "We require zero unpaid overtime.", ["unpaid overtime"]).negation_passed is False
+    assert verify_deal_breaker_quote("free of on-call duties", "This role is free of on-call duties.", ["on-call rotation"]).negation_passed is False
+    assert verify_deal_breaker_quote("on-call is not required", "Note: on-call is not required here.", ["on-call rotation"]).negation_passed is False
+    # One negated anchor + one un-negated anchor -> NOT negated overall
+    assert (
+        verify_deal_breaker_quote(
+            "no travel is needed, but on-call is mandatory",
+            "In short, no travel is needed, but on-call is mandatory.",
+            ["travel", "on-call"],
+        ).negation_passed
+        is True
+    )
+    # Negator after anchor without required/needed/expected/necessary -> ignored
+    assert (
+        verify_deal_breaker_quote(
+            "unpaid overtime during freezes without time off in lieu",
+            "Engineers work unpaid overtime during freezes without time off in lieu.",
+            ["unpaid overtime"],
+        ).negation_passed
+        is True
+    )
 
 
 def test_deal_breaker_profile_overlap_and_combined_verification():
@@ -198,17 +240,56 @@ def test_deal_breaker_profile_overlap_and_combined_verification():
     assert ok_sen is False
     assert entry_sen is None
 
-    # Relocation quote matches "relocation outside Europe" case-insensitively
+    # Relocation quote matches "relocation outside Europe" case-insensitively (coverage >= 0.5 + non-generic)
     ok_reloc, entry_reloc = check_profile_deal_breaker_overlap(
-        "MANDATORY RELOCATION TO AUSTIN, TX",
+        "MANDATORY RELOCATION TO AUSTIN, TX (OUTSIDE EUROPE)",
         deal_breakers,
     )
     assert ok_reloc is True
     assert entry_reloc == "relocation outside Europe"
 
+    # Generic-only overlap ("europe", "remote", "within", etc.) or <0.5 coverage is rejected
+    ok_gen, entry_gen = check_profile_deal_breaker_overlap(
+        "Remote within Europe with travel once per quarter",
+        ["relocation outside Europe"],
+    )
+    assert ok_gen is False
+    assert entry_gen is None
+
+    ok_gen_only, _ = check_profile_deal_breaker_overlap(
+        "Remote office work outside Europe is required",
+        ["remote office outside Europe"],
+    )
+    assert ok_gen_only is False
+
+    ok_Austin, entry_Austin = check_profile_deal_breaker_overlap(
+        "requires relocation to Austin, TX (outside Europe)",
+        ["relocation outside Europe"],
+    )
+    assert ok_Austin is True
+    assert entry_Austin == "relocation outside Europe"
+
+    ok_oncall, entry_oncall = check_profile_deal_breaker_overlap(
+        "mandatory 24/7 uncompensated on-call rotation every month",
+        ["on-call rotation", "unpaid overtime"],
+    )
+    assert ok_oncall is True
+    assert entry_oncall == "on-call rotation"
+
+    ok_ot, entry_ot = check_profile_deal_breaker_overlap(
+        "expected to work unpaid overtime during quarterly freezes",
+        ["on-call rotation", "unpaid overtime"],
+    )
+    assert ok_ot is True
+    assert entry_ot == "unpaid overtime"
+
+    # Single-word entry needs 1 of 1 non-generic match
+    assert check_profile_deal_breaker_overlap("Frequent travel expected", ["travel"]) == (True, "travel")
+    assert check_profile_deal_breaker_overlap("Remote office role", ["remote"]) == (False, None)
+
     # Combined verify_deal_breaker_quote reports individual check statuses & failing check names
     job_text = "Role in Austin. Mandatory relocation to Austin, TX (outside Europe). Zero unpaid overtime."
-    res_ok = verify_deal_breaker_quote("Mandatory relocation to Austin, TX", job_text, deal_breakers)
+    res_ok = verify_deal_breaker_quote("Mandatory relocation to Austin, TX (outside Europe)", job_text, deal_breakers)
     assert res_ok.verified is True
     assert res_ok.verbatim_passed is True
     assert res_ok.negation_passed is True

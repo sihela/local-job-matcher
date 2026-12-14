@@ -118,6 +118,13 @@ class JobTimingEntry:
     load_seconds: float
     prompt_eval_seconds: float
     gen_eval_seconds: float
+    wall_seconds: float = 0.0
+    retry_seconds: float = 0.0
+    swap_unload_seconds: float = 0.0
+    failed: bool = False
+    failure_reason: Optional[str] = None
+    prompt_tokens: int = 0
+    gen_tokens: int = 0
     wall_seconds: float
     retry_seconds: float = 0.0
     swap_unload_seconds: float = 0.0
@@ -133,6 +140,9 @@ class ModelRunStats:
     results: Dict[str, ScoreResult] = field(default_factory=dict)
     total_time_s: float = 0.0
     warmup_seconds: Optional[float] = None
+    warmup_prompt_tokens: Optional[int] = None
+    warmup_prompt_eval_seconds: Optional[float] = None
+    warmup_load_seconds: Optional[float] = None
     uncached_calls: int = 0
     cached_hits: int = 0
     failed_count: int = 0
@@ -140,6 +150,7 @@ class ModelRunStats:
     verified_deal_breakers: int = 0
     unverified_deal_breakers: int = 0
     safety_limit_hits: int = 0
+    safety_limit_field_counts: Dict[str, int] = field(default_factory=dict)
     prompt_tok_s_samples: List[float] = field(default_factory=list)
     gen_tok_s_samples: List[float] = field(default_factory=list)
     prompt_tokens_samples: List[int] = field(default_factory=list)
@@ -277,13 +288,173 @@ class ModelRunStats:
         return None
 
     @property
-    def steady_state_avg_seconds(self) -> Optional[float]:
-        """Average wall seconds of uncached jobs excluding the first uncached job."""
+    def warmup_cold_prompt_tok_s(self) -> Optional[float]:
+        """Warm-up cold prompt processing rate (tokens/s)."""
+        if (
+            self.warmup_prompt_tokens is not None
+            and self.warmup_prompt_eval_seconds is not None
+            and self.warmup_prompt_tokens > 0
+            and self.warmup_prompt_eval_seconds > 0
+        ):
+            return float(self.warmup_prompt_tokens) / float(self.warmup_prompt_eval_seconds)
+        return None
+
+    @property
+    def steady_state_sample_count(self) -> int:
+        """Number of uncached jobs averaged by `steady_state_avg_seconds`."""
         non_cached = self._uncached_timings
+        if self.warmup_seconds is not None:
+            return len(non_cached)
+        if len(non_cached) >= 2:
+            return len(non_cached) - 1
+        return 0
+
+    @property
+    def steady_state_avg_seconds(self) -> Optional[float]:
+        """
+        Average steady-state wall seconds across uncached jobs (excluding warm-up and cached jobs).
+        When no separate warm-up ran, excludes the first (cold) uncached job so >=2 uncached jobs are needed.
+        """
+        non_cached = self._uncached_timings
+        if self.warmup_seconds is not None:
+            if not non_cached:
+                return None
+            return sum(t.wall_seconds for t in non_cached) / len(non_cached)
         if len(non_cached) >= 2:
             later = non_cached[1:]
             return sum(t.wall_seconds for t in later) / len(later)
         return None
+
+    def per_job_prefix_metrics(self) -> List[Dict[str, Any]]:
+        """
+        Per-uncached-job shared/fresh/effective-token breakdown when warm-up telemetry
+        is available (`warmup_prompt_tokens` and `warmup_cold_prompt_tok_s`).
+        """
+        if self.warmup_prompt_tokens is None or self.warmup_prompt_tokens <= 0:
+            return []
+        shared = int(self.warmup_prompt_tokens)
+        cold_rate = self.warmup_cold_prompt_tok_s
+        rows: List[Dict[str, Any]] = []
+        for jt in self.job_timings:
+            if jt.cached or jt.failed or jt.prompt_tokens <= 0:
+                continue
+            fresh = max(0, int(jt.prompt_tokens) - shared)
+            eff = (
+                float(jt.prompt_eval_seconds) * cold_rate
+                if cold_rate is not None and jt.prompt_eval_seconds >= 0
+                else None
+            )
+            variant = (
+                "messy"
+                if jt.job_id.endswith(":messy")
+                else ("buried" if jt.job_id.endswith(":buried") else "clean")
+            )
+            rows.append(
+                {
+                    "job_id": jt.job_id,
+                    "variant": variant,
+                    "shared_prefix_tokens": shared,
+                    "total_prompt_tokens": int(jt.prompt_tokens),
+                    "fresh_tokens": fresh,
+                    "prompt_eval_seconds": float(jt.prompt_eval_seconds),
+                    "effective_tokens_processed": eff,
+                }
+            )
+        return rows
+
+    def prefix_reuse_summary(self) -> Optional[Dict[str, Any]]:
+        """
+        Evaluate prompt prefix reuse using warm-up shared token count and cold rate.
+        Reuse works when average effective tokens processed is much closer to fresh
+        tokens than to total prompt tokens (`dist_to_fresh < 0.5 * dist_to_total`).
+        """
+        rows = self.per_job_prefix_metrics()
+        if not rows or self.warmup_prompt_tokens is None:
+            return None
+        shared = int(self.warmup_prompt_tokens)
+        cold_rate = self.warmup_cold_prompt_tok_s
+        avg_fresh = sum(float(r["fresh_tokens"]) for r in rows) / len(rows)
+        avg_total = sum(float(r["total_prompt_tokens"]) for r in rows) / len(rows)
+        eff_vals = [
+            float(r["effective_tokens_processed"])
+            for r in rows
+            if r["effective_tokens_processed"] is not None
+        ]
+        avg_eff = (sum(eff_vals) / len(eff_vals)) if eff_vals else None
+        prefix_reused: Optional[bool] = None
+        if avg_eff is not None and avg_total > avg_fresh:
+            dist_to_fresh = abs(avg_eff - avg_fresh)
+            dist_to_total = abs(avg_total - avg_eff)
+            prefix_reused = dist_to_fresh < (0.5 * dist_to_total)
+
+        clean_fresh = [float(r["fresh_tokens"]) for r in rows if r["variant"] == "clean"]
+        messy_fresh = [float(r["fresh_tokens"]) for r in rows if r["variant"] == "messy"]
+        return {
+            "shared_prefix_tokens": shared,
+            "cold_rate_tok_s": cold_rate,
+            "sample_count": len(rows),
+            "avg_fresh_tokens": avg_fresh,
+            "avg_total_prompt_tokens": avg_total,
+            "avg_effective_tokens_processed": avg_eff,
+            "prefix_reused": prefix_reused,
+            "clean_avg_fresh_tokens": (sum(clean_fresh) / len(clean_fresh)) if clean_fresh else None,
+            "messy_avg_fresh_tokens": (sum(messy_fresh) / len(messy_fresh)) if messy_fresh else None,
+        }
+
+    def estimated_warmup_variant_times(
+        self, counts: Tuple[int, ...] = (5, 10, 30)
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Estimate runtimes separately for clean-like and messy-like text (by average fresh
+        tokens) and for 1000 / 1500 fresh tokens using warm-up cold rate and measured gen rate.
+        """
+        cold_rate = self.warmup_cold_prompt_tok_s
+        reuse = self.prefix_reuse_summary()
+        if cold_rate is None or cold_rate <= 0 or reuse is None:
+            return None
+
+        gen_tok = self.avg_gen_tokens
+        gen_rate = self.avg_gen_tok_s
+        if gen_tok is not None and gen_rate is not None and gen_rate > 0:
+            gen_s = float(gen_tok) / float(gen_rate)
+        elif self.avg_gen_eval_seconds is not None:
+            gen_s = float(self.avg_gen_eval_seconds)
+        else:
+            return None
+
+        warmup_s = float(self.warmup_seconds or 0.0)
+        shared = float(reuse["shared_prefix_tokens"])
+        reused = reuse["prefix_reused"]
+
+        def _estimate_for_fresh(fresh_tok: float) -> Dict[str, Any]:
+            eff_tok = fresh_tok if (reused is not False) else (shared + fresh_tok)
+            per_job_s = (eff_tok / cold_rate) + gen_s
+            per_job_if_reused_s = (fresh_tok / cold_rate) + gen_s
+            return {
+                "avg_fresh_tokens": fresh_tok,
+                "per_job_s": per_job_s,
+                "per_job_if_reused_s": per_job_if_reused_s,
+                "counts": {n: warmup_s + (n * per_job_s) for n in counts},
+            }
+
+        variants_out: Dict[str, Dict[str, Any]] = {}
+        for var_name in ("clean", "messy"):
+            avg_f = reuse.get(f"{var_name}_avg_fresh_tokens")
+            if avg_f is not None:
+                variants_out[var_name] = _estimate_for_fresh(float(avg_f))
+
+        return {
+            "warmup_seconds": warmup_s,
+            "cold_rate_tok_s": cold_rate,
+            "gen_rate_tok_s": gen_rate,
+            "avg_gen_seconds": gen_s,
+            "prefix_reused": reused,
+            "variants": variants_out,
+            "fresh_1000_per_job_s": (1000.0 / cold_rate) + gen_s,
+            "fresh_1500_per_job_s": (1500.0 / cold_rate) + gen_s,
+            "fresh_1000_no_reuse_per_job_s": ((shared + 1000.0) / cold_rate) + gen_s,
+            "fresh_1500_no_reuse_per_job_s": ((shared + 1500.0) / cold_rate) + gen_s,
+        }
 
     @property
     def failure_reason_counts(self) -> Dict[str, int]:
@@ -324,7 +495,12 @@ class ModelRunStats:
                 "other_per_job_s": 0.0,
                 "one_time_load_swap_s": self.one_time_load_swap_seconds,
                 "steady_state_avg_s": None,
+                "steady_state_sample_count": 0,
                 "warmup_seconds": self.warmup_seconds,
+                "warmup_prompt_tokens": self.warmup_prompt_tokens,
+                "warmup_prompt_eval_seconds": self.warmup_prompt_eval_seconds,
+                "warmup_load_seconds": self.warmup_load_seconds,
+                "warmup_cold_prompt_tok_s": self.warmup_cold_prompt_tok_s,
             }
 
         total_prompt = sum(self.prompt_eval_seconds_samples)
@@ -367,7 +543,12 @@ class ModelRunStats:
             "other_per_job_s": other_total / d,
             "one_time_load_swap_s": self.one_time_load_swap_seconds,
             "steady_state_avg_s": self.steady_state_avg_seconds,
+            "steady_state_sample_count": self.steady_state_sample_count,
             "warmup_seconds": self.warmup_seconds,
+            "warmup_prompt_tokens": self.warmup_prompt_tokens,
+            "warmup_prompt_eval_seconds": self.warmup_prompt_eval_seconds,
+            "warmup_load_seconds": self.warmup_load_seconds,
+            "warmup_cold_prompt_tok_s": self.warmup_cold_prompt_tok_s,
         }
 
     @property
@@ -673,6 +854,11 @@ def run_model_comparison(
                 stats.swap_unload_seconds_total += mgr.consume_unload_seconds()
                 if warmup_s is not None:
                     stats.warmup_seconds = warmup_s
+                wm = getattr(provider, "last_warmup_metrics", None)
+                if wm is not None:
+                    stats.warmup_prompt_tokens = int(getattr(wm, "prompt_tokens", 0) or 0)
+                    stats.warmup_prompt_eval_seconds = float(getattr(wm, "prompt_eval_seconds", 0.0) or 0.0)
+                    stats.warmup_load_seconds = float(getattr(wm, "load_seconds", 0.0) or 0.0)
 
             with LLMProgressTracker(
                 model_name=model_name,
@@ -697,6 +883,13 @@ def run_model_comparison(
                             stats.unverified_deal_breakers += 1
                         if getattr(res, "safety_limit_hit", False) is True:
                             stats.safety_limit_hits += 1
+                            sf_list = list(
+                                getattr(res, "safety_limit_fields", [])
+                                or getattr(provider, "last_safety_limit_fields", [])
+                                or []
+                            )
+                            for sf in sf_list:
+                                stats.safety_limit_field_counts[sf] = stats.safety_limit_field_counts.get(sf, 0) + 1
 
                         db_flag_info = getattr(provider, "last_deal_breaker_flag", None)
                         if isinstance(db_flag_info, dict):
@@ -755,6 +948,8 @@ def run_model_comparison(
                                     retry_seconds=retry_s,
                                     swap_unload_seconds=swap_s,
                                     failed=False,
+                                    prompt_tokens=int(getattr(metrics, "prompt_tokens", 0) or 0),
+                                    gen_tokens=int(getattr(metrics, "gen_tokens", 0) or 0),
                                 )
                             )
                         else:

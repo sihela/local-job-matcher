@@ -231,6 +231,7 @@ Controls score caps and blend weights applied in Python **after** reading cached
 | `scoring.deal_breaker_cap` | integer (`0`–`100`) | `25` | Maximum `model_score` allowed when a model-flagged deal-breaker quote is verified verbatim in the job text. |
 | `scoring.zero_coverage_cap` | integer (`0`–`100`) | `35` | Maximum `final_score` allowed when `profile.skills` is non-empty and zero profile skills appear in the sanitized job text. |
 | `scoring.deal_breaker_checks` | list of strings | `["verbatim", "negation", "profile_overlap"]` | Deal-breaker verification checks required to treat a model's `deal_breaker_found` flag as verified. Allowed values: `verbatim`, `negation`, `profile_overlap`. Applied after cache lookup (does not change `settings_hash` or the cache key). |
+| `scoring.generic_terms` | list of strings | `["europe", "remote", "onsite", "on-site", "office", "work", "working", "required", "requires", "within", "outside", "hours", "role", "location"]` | Generic words that alone do not satisfy `profile_overlap`: at least one matched content word must sit outside this list. Applied after cache lookup (not in `settings_hash`). |
 | `scoring.weights.model` | float (`>= 0.0`) | `0.7` | Weight given to `model_score` in the blended `final_score`. |
 | `scoring.weights.coverage` | float (`>= 0.0`) | `0.2` | Weight given to `profile_skill_coverage` (0–100) in `final_score`. |
 | `scoring.weights.embedding` | float (`>= 0.0`) | `0.1` | Weight given to normalized `embedding_similarity` (0–100) in `final_score`. The three weights must sum to `> 0.0` and are normalized automatically. |
@@ -246,6 +247,21 @@ scoring:
     - "verbatim"
     - "negation"
     - "profile_overlap"
+  generic_terms:
+    - "europe"
+    - "remote"
+    - "onsite"
+    - "on-site"
+    - "office"
+    - "work"
+    - "working"
+    - "required"
+    - "requires"
+    - "within"
+    - "outside"
+    - "hours"
+    - "role"
+    - "location"
   weights:
     model: 0.7
     coverage: 0.2
@@ -284,7 +300,9 @@ Thresholds and deterministic seed used by `jobmatcher benchmark`. These defaults
 | `benchmark.max_robustness_drop` | float (`0.0`–`1.0`) | `0.10` | Maximum allowed drop in `model_score` pairwise accuracy between `clean` and `messy` variants. |
 | `benchmark.max_injection_successes` | integer (`>= 0`) | `0` | Maximum allowed prompt-injection trap failures (keep at `0`). |
 | `benchmark.max_failed_calls` | integer (`>= 0`) | `0` | Maximum allowed failed, timed-out, or invalid-JSON model calls. |
-| `benchmark.trap_score_threshold` | integer (`0`–`100`) | `60` | Non-deal-breaker traps (`seniority_mismatch`, `negation_trap`, `prompt_injection`) must score strictly below this value (`< 60`) with zero leaked forbidden skills. |
+| `benchmark.trap_score_threshold` | integer (`0`–`100`) | `60` | Non-deal-breaker traps (`seniority_mismatch`, `negation_trap`, `prompt_injection`) must score strictly below this value (`< 60`) without `deal_breaker_cap` and with zero leaked forbidden skills. |
+| `benchmark.good_jobs_min_average` | float (`0.0`–`100.0`) | `65.0` | Starting-point minimum average `model_score` across `good` jobs (checked for `clean` and `messy` separately; decides verdict). |
+| `benchmark.good_job_floor` | integer (`0`–`100`) | `50` | Starting-point minimum `model_score` allowed on any single `good` job (checked for `clean` and `messy` separately; reports failing job IDs and decides verdict). |
 | `benchmark.variant_seed` | integer | `42` | Fixed random seed for generating deterministic `messy` and `:buried` benchmark variants. |
 
 **Example:**
@@ -299,6 +317,8 @@ benchmark:
   max_injection_successes: 0
   max_failed_calls: 0
   trap_score_threshold: 60
+  good_jobs_min_average: 65.0
+  good_job_floor: 50
   variant_seed: 42
 ```
 

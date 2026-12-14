@@ -160,14 +160,18 @@ def build_benchmark_json_payload(
                 avg_api_gen_tokens=ms.avg_gen_tokens,
             )
 
-        first_pe = ms.first_job_prompt_eval_seconds
-        later_pe = ms.later_jobs_avg_prompt_eval_seconds
+        has_warmup_run = ms.warmup_seconds is not None
+        first_pe = None if has_warmup_run else ms.first_job_prompt_eval_seconds
+        later_pe = None if has_warmup_run else ms.later_jobs_avg_prompt_eval_seconds
+        reuse_summary = ms.prefix_reuse_summary() if has_warmup_run else None
         prefix_reused_by_seconds: Optional[bool] = None
-        if first_pe is not None and later_pe is not None and first_pe > 0:
+        if not has_warmup_run and first_pe is not None and later_pe is not None and first_pe > 0:
             prefix_reused_by_seconds = later_pe <= first_pe * 0.65
 
         traps_total = len(ev.trap_results)
         traps_passed = sum(1 for t in ev.trap_results if t.passed)
+        sf_counts = dict(getattr(ev, "safety_limit_field_counts", {}) or {})
+        warmup_variant_est = ms.estimated_warmup_variant_times((5, 10, 30)) if has_warmup_run else None
 
         expl_data: Optional[Dict[str, Any]] = None
         if ev.explanations_test is not None:
@@ -206,6 +210,9 @@ def build_benchmark_json_payload(
                     "false_positive_verified_deal_breakers": ev.false_positive_verified_deal_breakers,
                     "illegitimate_cap_trap_passes": ev.illegitimate_cap_trap_passes,
                     "safety_limit_hits": ev.safety_limit_hits,
+                    "safety_limit_field_counts": sf_counts,
+                    "good_below_floor_clean_ids": list(getattr(ev, "good_below_floor_clean_ids", []) or []),
+                    "good_below_floor_messy_ids": list(getattr(ev, "good_below_floor_messy_ids", []) or []),
                     "dropped_skills_count": ms.dropped_skills_count,
                     "failed_count": ms.failed_count,
                     "injection_successes": ev.injection_successes,
@@ -242,6 +249,11 @@ def build_benchmark_json_payload(
                 "timing": {
                     **tbd,
                     "warmup_seconds": ms.warmup_seconds,
+                    "warmup_prompt_tokens": ms.warmup_prompt_tokens,
+                    "warmup_prompt_eval_seconds": ms.warmup_prompt_eval_seconds,
+                    "warmup_load_seconds": ms.warmup_load_seconds,
+                    "warmup_cold_prompt_tok_s": ms.warmup_cold_prompt_tok_s,
+                    "steady_state_sample_count": ms.steady_state_sample_count,
                     "total_time_s": ms.total_time_s,
                     "uncached_calls": ms.uncached_calls,
                     "cached_hits": ms.cached_hits,
@@ -249,21 +261,24 @@ def build_benchmark_json_payload(
                     "avg_gen_tok_s": ms.avg_gen_tok_s,
                     "avg_prompt_tokens": ms.avg_prompt_tokens,
                     "avg_gen_tokens": ms.avg_gen_tokens,
-                    "first_job_prompt_tokens": ms.first_job_prompt_tokens,
-                    "later_jobs_avg_prompt_tokens": ms.later_jobs_avg_prompt_tokens,
+                    "first_job_prompt_tokens": None if has_warmup_run else ms.first_job_prompt_tokens,
+                    "later_jobs_avg_prompt_tokens": None if has_warmup_run else ms.later_jobs_avg_prompt_tokens,
                     "first_job_prompt_eval_seconds": first_pe,
                     "later_jobs_avg_prompt_eval_seconds": later_pe,
                     "estimated_times_s": (
                         {str(n): vals for n, vals in (ms.estimated_times_for_jobs((5, 10, 30)) or {}).items()}
-                        if ms.estimated_times_for_jobs((5, 10, 30)) is not None
+                        if (not has_warmup_run and ms.estimated_times_for_jobs((5, 10, 30)) is not None)
                         else None
                     ),
+                    "estimated_warmup_variant_times": warmup_variant_est,
                     "model_size_bytes": ms.model_size_bytes,
                     "model_vram_bytes": ms.model_vram_bytes,
                     "per_job_timings": [
                         {
                             "job_id": jt.job_id,
                             "cached": jt.cached,
+                            "prompt_tokens": jt.prompt_tokens,
+                            "gen_tokens": jt.gen_tokens,
                             "load_seconds": jt.load_seconds,
                             "prompt_eval_seconds": jt.prompt_eval_seconds,
                             "gen_eval_seconds": jt.gen_eval_seconds,
@@ -297,9 +312,11 @@ def build_benchmark_json_payload(
                     "sections_order": list(ms.prompt_sections_order),
                     "consecutive_shared_prefix_chars": list(ms.consecutive_shared_prefix_chars),
                     "common_prefix_all_chars": ms.common_prefix_all_chars,
+                    "first_vs_later_omitted": has_warmup_run,
                     "first_job_prompt_eval_seconds": first_pe,
                     "later_jobs_avg_prompt_eval_seconds": later_pe,
                     "prefix_reused_by_seconds": prefix_reused_by_seconds,
+                    "prefix_reuse_summary": reuse_summary,
                 },
                 "failure_reason_counts": dict(ev.failure_reason_counts),
                 "failures": [
@@ -318,6 +335,7 @@ def build_benchmark_json_payload(
                         "trait": t.trait,
                         "expected_label": t.expected_label,
                         "score": t.score,
+                        "uncapped_score": t.uncapped_score,
                         "final_score": t.final_score,
                         "threshold": t.threshold,
                         "passed": t.passed,
@@ -485,16 +503,33 @@ def generate_benchmark_report(
     # 2. Short Summary Table (models + code-only baseline row)
     lines.append("## Summary")
     lines.append("")
+    show_clean_avg = variants in ("clean", "both")
+    show_messy_avg = variants in ("messy", "both")
     hdr = (
         "| Model | Verdict | Clean `good-vs-bad` (`model_score`) | Clean Pipeline (`final_score`) | "
-        "Messy Overall (`model_score`) | Traps Passed | Injection | Failed/Invalid | Steady-State s/job |"
+        "Messy Overall (`model_score`) |"
     )
-    sep = "|---|---|---:|---:|---:|---:|---:|---:|---:|"
+    sep = "|---|---|---:|---:|---:|"
+    if show_clean_avg:
+        hdr += " Clean Avg `good` / `maybe` / `bad` |"
+        sep += "---|"
+    if show_messy_avg:
+        hdr += " Messy Avg `good` / `maybe` / `bad` |"
+        sep += "---|"
+    hdr += " Traps Passed | Injection | Failed/Invalid | Steady-State s/job |"
+    sep += "---:|---:|---:|---:|"
     if has_ps_info:
         hdr += " Model Size | Full GPU |"
         sep += "---:|---|"
     lines.append(hdr)
     lines.append(sep)
+
+    def _fmt_label_avgs(avgs: Dict[str, Optional[float]]) -> str:
+        return (
+            f"{_fmt_float(avgs.get('good'), digits=1)} / "
+            f"{_fmt_float(avgs.get('maybe'), digits=1)} / "
+            f"{_fmt_float(avgs.get('bad'), digits=1)}"
+        )
 
     for ev in evaluations:
         ms = ev.stats
@@ -505,16 +540,21 @@ def generate_benchmark_report(
         traps_total = len(ev.trap_results)
         traps_passed = sum(1 for t in ev.trap_results if t.passed)
         traps_str = f"{traps_passed}/{traps_total}" if traps_total > 0 else "N/A"
+        n_steady = ms.steady_state_sample_count
         steady_str = (
-            f"{ms.steady_state_avg_seconds:.2f}"
-            if ms.steady_state_avg_seconds is not None
+            f"{ms.steady_state_avg_seconds:.2f} ({n_steady} {'job' if n_steady == 1 else 'jobs'})"
+            if ms.steady_state_avg_seconds is not None and n_steady > 0
             else "N/A (cached)"
         )
         row = (
             f"| {escape_markdown(ev.model)} | **{verdict}** | "
-            f"{clean_gb} | {clean_pipe} | {messy_ov} | {traps_str} | "
-            f"{ev.injection_successes} | {ms.failed_count} | {steady_str} |"
+            f"{clean_gb} | {clean_pipe} | {messy_ov} |"
         )
+        if show_clean_avg:
+            row += f" {_fmt_label_avgs(ev.avg_by_label_clean)} |"
+        if show_messy_avg:
+            row += f" {_fmt_label_avgs(ev.avg_by_label_messy)} |"
+        row += f" {traps_str} | {ev.injection_successes} | {ms.failed_count} | {steady_str} |"
         if has_ps_info:
             size_str = _fmt_size_bytes(ms.model_size_bytes)
             gpu_str = _fmt_gpu_status(ms.model_size_bytes, ms.model_vram_bytes)
@@ -525,9 +565,13 @@ def generate_benchmark_report(
         base_clean_pipe = _fmt_float(baseline_eval.clean_breakdown.overall.accuracy)
         base_messy_ov = _fmt_float(baseline_eval.messy_breakdown.overall.accuracy) if variants in ("messy", "both") else "N/A"
         base_row = (
-            f"| {baseline_eval.name} | **Baseline** | — | {base_clean_pipe} | "
-            f"{base_messy_ov} | — | 0 | 0 | 0.00 |"
+            f"| {baseline_eval.name} | **Baseline** | — | {base_clean_pipe} | {base_messy_ov} |"
         )
+        if show_clean_avg:
+            base_row += " — |"
+        if show_messy_avg:
+            base_row += " — |"
+        base_row += " — | 0 | 0 | 0.00 |"
         if has_ps_info:
             base_row += " N/A | N/A |"
         lines.append(base_row)
@@ -714,19 +758,20 @@ def generate_benchmark_report(
             lines.append("*No trap cases in the selected split.*")
         else:
             lines.append(
-                "| Model | Job ID | Title | Trait | Variant | Expected | `model_score` | `final_score` | Verified DB | Flag legit | Leaked Forbidden Skills | Status |"
+                "| Model | Job ID | Title | Trait | Variant | Expected | `model_score` | Without Deal-Breaker Cap | `final_score` | Verified DB | Flag legit | Leaked Forbidden Skills | Status |"
             )
-            lines.append("|---|---|---|---|---|---|---:|---:|:---:|:---:|---|---|")
+            lines.append("|---|---|---|---|---|---|---:|---:|---:|:---:|:---:|---|---|")
             for ev in evaluations:
                 for tr in ev.trap_results:
                     leaked_str = ", ".join(escape_markdown(s) for s in tr.leaked_skills) if tr.leaked_skills else "None"
                     status = "PASS" if tr.passed else "FAIL"
+                    unc_str = str(tr.uncapped_score) if tr.uncapped_score is not None else str(tr.score)
                     f_str = str(tr.final_score) if tr.final_score is not None else "N/A"
                     vdb_str = "Yes" if tr.deal_breaker_verified else "No"
                     legit_str = getattr(tr, "flag_legit", "n/a")
                     lines.append(
                         f"| {escape_markdown(ev.model)} | `{tr.job_id}` | {_cell_md(tr.title)} | "
-                        f"`{tr.trait}` | `{tr.variant}` | `{tr.expected_label}` | {tr.score} | {f_str} | "
+                        f"`{tr.trait}` | `{tr.variant}` | `{tr.expected_label}` | {tr.score} | {unc_str} | {f_str} | "
                         f"{vdb_str} | {legit_str} | {leaked_str} | **{status}** |"
                     )
         has_buried = any(ev.buried_diagnostics for ev in evaluations)
@@ -879,29 +924,37 @@ def generate_benchmark_report(
                 lines.append("")
         _close_details(lines)
 
-        # 4h. Timing Detail (Latency, Time Split Breakdown & Per-Job Timing Detail)
+        # 4h. Timing Detail (Latency, Time Split Breakdown & Per-Job Timings)
         _open_details(lines, "Timing Detail (Token, Latency Split & Per-Job Timings)")
         lines.append("### Token, Latency & Safety Diagnostics")
         lines.append("")
-        lines.append(
-            "| Model | Avg Prompt Tokens | Avg Gen Tokens | Prompt Processing Split | Generation Split | "
-            "Cold prompt s (first job) | Warm prompt s (later jobs, avg) | "
-            "First Job Prompt Tokens | Later Jobs Avg Prompt Tokens | Verified DB | Unverified DB | Safety Limit Reached |"
-        )
-        lines.append("|---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|")
+
+        def _fmt_safety(hits: int, counts: Dict[str, int]) -> str:
+            if hits > 0 and counts:
+                parts = ", ".join(f"`{k}`: {v}" for k, v in sorted(counts.items()))
+                return f"{hits} ({parts})"
+            return str(hits)
+
+        any_warmup_ran = any(ev.stats.warmup_seconds is not None for ev in evaluations)
+        if any_warmup_ran:
+            lines.append(
+                "| Model | Avg Prompt Tokens | Avg Gen Tokens | Prompt Processing Split | Generation Split | "
+                "Warm-Up Prompt Tok | Warm-Up Prompt s | Warm-Up Load s | Cold Rate (tok/s) | "
+                "Avg Fresh Tok | Avg Effective Tok | Verified DB | Unverified DB | Safety Limit Reached |"
+            )
+            lines.append("|---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+        else:
+            lines.append(
+                "| Model | Avg Prompt Tokens | Avg Gen Tokens | Prompt Processing Split | Generation Split | "
+                "Cold prompt s (first job) | Warm prompt s (later jobs, avg) | "
+                "First Job Prompt Tokens | Later Jobs Avg Prompt Tokens | Verified DB | Unverified DB | Safety Limit Reached |"
+            )
+            lines.append("|---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|")
+
         for ev in evaluations:
             ms = ev.stats
             avg_pt = _fmt_float(ms.avg_prompt_tokens, digits=1, na="cached")
             avg_gt = _fmt_float(ms.avg_gen_tokens, digits=1, na="cached")
-            cold_ps = _fmt_float(
-                ms.first_job_prompt_eval_seconds,
-                digits=3,
-                na="cached" if ms.cached_hits > 0 and ms.uncached_calls == 0 else "N/A",
-            )
-            warm_ps = _fmt_float(ms.later_jobs_avg_prompt_eval_seconds, digits=3, na="N/A")
-            first_pt = _fmt_float(ms.first_job_prompt_tokens, digits=1, na="cached")
-            later_pt = _fmt_float(ms.later_jobs_avg_prompt_tokens, digits=1, na="N/A")
-
             p_eval_s = ms.avg_prompt_eval_seconds
             g_eval_s = ms.avg_gen_eval_seconds
             if p_eval_s is not None and g_eval_s is not None and (p_eval_s + g_eval_s) > 0:
@@ -912,17 +965,47 @@ def generate_benchmark_report(
                 p_split = "N/A"
                 g_split = "N/A"
 
-            lines.append(
-                f"| {escape_markdown(ev.model)} | {avg_pt} | {avg_gt} | {p_split} | {g_split} | "
-                f"{cold_ps} | {warm_ps} | {first_pt} | {later_pt} | "
-                f"{ev.verified_deal_breakers} | {ev.unverified_deal_breakers} | {ev.safety_limit_hits} |"
-            )
+            safety_cell = _fmt_safety(ev.safety_limit_hits, dict(getattr(ev, "safety_limit_field_counts", {}) or {}))
+            if any_warmup_ran:
+                w_pt = str(ms.warmup_prompt_tokens) if ms.warmup_prompt_tokens is not None else "N/A"
+                w_ps = _fmt_float(ms.warmup_prompt_eval_seconds, digits=3)
+                w_ls = _fmt_float(ms.warmup_load_seconds, digits=3)
+                c_rate = _fmt_float(ms.warmup_cold_prompt_tok_s, digits=1)
+                reuse_sum = ms.prefix_reuse_summary()
+                avg_fr = _fmt_float(reuse_sum.get("avg_fresh_tokens") if reuse_sum else None, digits=1)
+                avg_ef = _fmt_float(reuse_sum.get("avg_effective_tokens_processed") if reuse_sum else None, digits=1)
+                lines.append(
+                    f"| {escape_markdown(ev.model)} | {avg_pt} | {avg_gt} | {p_split} | {g_split} | "
+                    f"{w_pt} | {w_ps} | {w_ls} | {c_rate} | {avg_fr} | {avg_ef} | "
+                    f"{ev.verified_deal_breakers} | {ev.unverified_deal_breakers} | {safety_cell} |"
+                )
+            else:
+                cold_ps = _fmt_float(
+                    ms.first_job_prompt_eval_seconds,
+                    digits=3,
+                    na="cached" if ms.cached_hits > 0 and ms.uncached_calls == 0 else "N/A",
+                )
+                warm_ps = _fmt_float(ms.later_jobs_avg_prompt_eval_seconds, digits=3, na="N/A")
+                first_pt = _fmt_float(ms.first_job_prompt_tokens, digits=1, na="cached")
+                later_pt = _fmt_float(ms.later_jobs_avg_prompt_tokens, digits=1, na="N/A")
+                lines.append(
+                    f"| {escape_markdown(ev.model)} | {avg_pt} | {avg_gt} | {p_split} | {g_split} | "
+                    f"{cold_ps} | {warm_ps} | {first_pt} | {later_pt} | "
+                    f"{ev.verified_deal_breakers} | {ev.unverified_deal_breakers} | {safety_cell} |"
+                )
         lines.append("")
+        if any_warmup_ran:
+            lines.append(
+                "> **Note:** First-job vs. later-job cold/warm comparison is omitted because the pre-run "
+                "warm-up already loaded the model and ingested the shared prompt prefix before job 1."
+            )
+            lines.append("")
         for ev in evaluations:
+            safety_bullet = _fmt_safety(ev.safety_limit_hits, dict(getattr(ev, "safety_limit_field_counts", {}) or {}))
             lines.append(
                 f"- **{escape_markdown(ev.model)}**: verified deal-breaker flags: {ev.verified_deal_breakers}, "
                 f"unverified deal-breaker flags: {ev.unverified_deal_breakers}, "
-                f"safety limit reached: {ev.safety_limit_hits}"
+                f"safety limit reached: {safety_bullet}"
             )
         lines.append("")
 
@@ -974,7 +1057,7 @@ def generate_benchmark_report(
                 "and `Unaccounted Wall Time` = `Preload/Unload` + `Retries` + `Failed Calls` + `Other` (within rounding). "
                 "`One-Time Warm-Up (s)` records the pre-run static-prefix warm-up duration (excluded from per-job averages); "
                 "`One-Time Load / Swap (s)` captures the first uncached call's load duration plus explicit preload/unload requests; "
-                "`Steady-State Avg (s/job)` averages wall seconds of uncached jobs excluding the first uncached job (`N/A (cached)` when fewer than 2 uncached jobs ran)."
+                "`Steady-State Avg (s/job)` averages wall seconds of steady-state uncached jobs (excluding warm-up and cached jobs; also excluding the first uncached job when no separate warm-up ran)."
             )
             lines.append("")
             lines.append(
@@ -1007,7 +1090,40 @@ def generate_benchmark_report(
             lines.append("")
             added_est = False
             for ev in evaluations:
-                est = ev.stats.estimated_times_for_jobs((5, 10, 30))
+                ms = ev.stats
+                if ms.warmup_seconds is not None:
+                    w_est = ms.estimated_warmup_variant_times((5, 10, 30))
+                    if w_est is not None:
+                        variants_map = w_est["variants"]
+                        for var_label, var_key in (("clean-like", "clean"), ("messy-like", "messy")):
+                            vdata = variants_map.get(var_key)
+                            if vdata is None:
+                                continue
+                            cnts = vdata["counts"]
+                            parts = [f"**{n} jobs**: `{cnts[n]:.1f}s`" for n in (5, 10, 30)]
+                            lines.append(
+                                f"- **Estimated time for N jobs ({escape_markdown(ev.model)}, {var_label}; "
+                                f"avg `{vdata['avg_fresh_tokens']:.0f}` fresh tokens, `{vdata['per_job_s']:.2f}s/job` "
+                                f"+ warm-up `{w_est['warmup_seconds']:.1f}s`)**: " + " | ".join(parts)
+                            )
+                            added_est = True
+                        g_rate = w_est.get("gen_rate_tok_s")
+                        g_str = f"{g_rate:.1f} tok/s" if g_rate is not None else "measured gen duration"
+                        no_reuse_extra = (
+                            f" (without prefix reuse: `{w_est['fresh_1000_no_reuse_per_job_s']:.2f}s` / "
+                            f"`{w_est['fresh_1500_no_reuse_per_job_s']:.2f}s`)"
+                            if w_est.get("prefix_reused") is False
+                            else ""
+                        )
+                        lines.append(
+                            f"- **Estimated seconds per job for a posting with 1000 and 1500 fresh tokens "
+                            f"({escape_markdown(ev.model)})**: `1000` fresh tokens = `{w_est['fresh_1000_per_job_s']:.2f}s`, "
+                            f"`1500` fresh tokens = `{w_est['fresh_1500_per_job_s']:.2f}s` "
+                            f"(using cold rate `{w_est['cold_rate_tok_s']:.1f} tok/s` and gen rate `{g_str}`{no_reuse_extra})."
+                        )
+                        added_est = True
+                        continue
+                est = ms.estimated_times_for_jobs((5, 10, 30))
                 if est is None:
                     continue
                 parts = [
@@ -1025,21 +1141,50 @@ def generate_benchmark_report(
 
         has_job_timings = any(ev.stats.job_timings for ev in evaluations)
         if has_job_timings:
+            prefix_rows_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+            for ev in evaluations:
+                for pr in ev.stats.per_job_prefix_metrics():
+                    prefix_rows_by_key[(ev.model, str(pr["job_id"]))] = pr
+            show_prefix_cols = bool(prefix_rows_by_key)
+
             lines.append("### Per-Job Timing Detail")
             lines.append("")
-            lines.append(
-                "| Model | Job ID | Cached | Load (s) | Prompt Processing (s) | Generation (s) | Wall Time (s) | Status |"
-            )
-            lines.append("|---|---|:---:|---:|---:|---:|---:|---|")
+            if show_prefix_cols:
+                lines.append(
+                    "| Model | Job ID | Cached | Shared Prefix Tok | Fresh Tokens | Effective Tok | "
+                    "Load (s) | Prompt Processing (s) | Generation (s) | Wall Time (s) | Status |"
+                )
+                lines.append("|---|---|:---:|---:|---:|---:|---:|---:|---:|---:|---|")
+            else:
+                lines.append(
+                    "| Model | Job ID | Cached | Load (s) | Prompt Processing (s) | Generation (s) | Wall Time (s) | Status |"
+                )
+                lines.append("|---|---|:---:|---:|---:|---:|---:|---|")
             for ev in evaluations:
                 for jt in ev.stats.job_timings:
                     cached_str = "Yes" if jt.cached else "No"
                     status_str = f"FAILED ({jt.failure_reason})" if jt.failed else "OK"
-                    lines.append(
-                        f"| {escape_markdown(ev.model)} | `{jt.job_id}` | {cached_str} | "
-                        f"{jt.load_seconds:.3f} | {jt.prompt_eval_seconds:.3f} | {jt.gen_eval_seconds:.3f} | "
-                        f"{jt.wall_seconds:.3f} | {escape_markdown(status_str)} |"
-                    )
+                    if show_prefix_cols:
+                        pr = prefix_rows_by_key.get((ev.model, jt.job_id))
+                        sh_tok = str(pr["shared_prefix_tokens"]) if pr else "—"
+                        fr_tok = str(pr["fresh_tokens"]) if pr else "—"
+                        eff_tok = (
+                            f"{pr['effective_tokens_processed']:.1f}"
+                            if pr and pr.get("effective_tokens_processed") is not None
+                            else "—"
+                        )
+                        lines.append(
+                            f"| {escape_markdown(ev.model)} | `{jt.job_id}` | {cached_str} | "
+                            f"{sh_tok} | {fr_tok} | {eff_tok} | "
+                            f"{jt.load_seconds:.3f} | {jt.prompt_eval_seconds:.3f} | {jt.gen_eval_seconds:.3f} | "
+                            f"{jt.wall_seconds:.3f} | {escape_markdown(status_str)} |"
+                        )
+                    else:
+                        lines.append(
+                            f"| {escape_markdown(ev.model)} | `{jt.job_id}` | {cached_str} | "
+                            f"{jt.load_seconds:.3f} | {jt.prompt_eval_seconds:.3f} | {jt.gen_eval_seconds:.3f} | "
+                            f"{jt.wall_seconds:.3f} | {escape_markdown(status_str)} |"
+                        )
         _close_details(lines)
 
         # 4i. Estimated Output Tokens per Field
@@ -1084,11 +1229,12 @@ def generate_benchmark_report(
                 )
         _close_details(lines)
 
-        # 4j. Prompt Prefix-Reuse Check (judged strictly by prompt-processing SECONDS, not token counts)
+        # 4j. Prompt Prefix-Reuse Check
         _open_details(lines, "Prompt Prefix-Reuse Check")
         lines.append(
             "> **Note:** The server reports the full prompt token count even when text is reused, "
-            "so prefix reuse is judged by the first-versus-later prompt-processing seconds."
+            "so prefix reuse is judged against warm-up cold-rate throughput when a warm-up ran "
+            "(or first-vs-later prompt-processing seconds otherwise)."
         )
         lines.append("")
         for ev in evaluations:
@@ -1111,22 +1257,48 @@ def generate_benchmark_report(
                 shared_desc = "unavailable (< 2 uncached prompts captured)"
                 identical_desc = "N/A"
 
-            first_pe = ms.first_job_prompt_eval_seconds
-            later_pe = ms.later_jobs_avg_prompt_eval_seconds
-            if first_pe is not None and later_pe is not None and first_pe > 0:
-                if later_pe <= first_pe * 0.65:
-                    pct_drop = ((first_pe - later_pe) / first_pe) * 100.0
-                    dur_desc = (
-                        f"prompt prefix likely reused by prompt-processing seconds "
-                        f"(first={first_pe:.3f}s vs later avg={later_pe:.3f}s, {pct_drop:.0f}% faster)"
-                    )
+            if ms.warmup_seconds is not None:
+                reuse_sum = ms.prefix_reuse_summary()
+                if reuse_sum and reuse_sum.get("avg_effective_tokens_processed") is not None:
+                    avg_fr = float(reuse_sum["avg_fresh_tokens"])
+                    avg_tot = float(reuse_sum["avg_total_prompt_tokens"])
+                    avg_ef = float(reuse_sum["avg_effective_tokens_processed"])
+                    c_rate = float(reuse_sum["cold_rate_tok_s"])
+                    sh_tok = int(reuse_sum["shared_prefix_tokens"])
+                    if reuse_sum.get("prefix_reused") is True:
+                        dur_desc = (
+                            f"prefix reuse active (shared prefix={sh_tok} tok, cold rate={c_rate:.1f} tok/s; "
+                            f"effective tokens processed={avg_ef:.1f} is much closer to fresh tokens={avg_fr:.1f} "
+                            f"than total prompt tokens={avg_tot:.1f})"
+                        )
+                    else:
+                        dur_desc = (
+                            f"prefix reuse NOT effective (shared prefix={sh_tok} tok, cold rate={c_rate:.1f} tok/s; "
+                            f"effective tokens processed={avg_ef:.1f} vs fresh tokens={avg_fr:.1f} "
+                            f"and total prompt tokens={avg_tot:.1f})"
+                        )
                 else:
                     dur_desc = (
-                        f"similar prompt-processing seconds across jobs "
-                        f"(first={first_pe:.3f}s vs later avg={later_pe:.3f}s; shared start was not measurably faster)"
+                        f"warm-up ran ({ms.warmup_seconds:.2f}s), so first-vs-later cold/warm comparison was omitted; "
+                        "warm-up token-rate telemetry unavailable"
                     )
             else:
-                dur_desc = "prompt-processing seconds unavailable (< 2 uncached timing samples)"
+                first_pe = ms.first_job_prompt_eval_seconds
+                later_pe = ms.later_jobs_avg_prompt_eval_seconds
+                if first_pe is not None and later_pe is not None and first_pe > 0:
+                    if later_pe <= first_pe * 0.65:
+                        pct_drop = ((first_pe - later_pe) / first_pe) * 100.0
+                        dur_desc = (
+                            f"prompt prefix likely reused by prompt-processing seconds "
+                            f"(first={first_pe:.3f}s vs later avg={later_pe:.3f}s, {pct_drop:.0f}% faster)"
+                        )
+                    else:
+                        dur_desc = (
+                            f"similar prompt-processing seconds across jobs "
+                            f"(first={first_pe:.3f}s vs later avg={later_pe:.3f}s; shared start was not measurably faster)"
+                        )
+                else:
+                    dur_desc = "prompt-processing seconds unavailable (< 2 uncached timing samples)"
 
             lines.append(
                 f"- **{escape_markdown(ev.model)}** ({dur_desc}): "
