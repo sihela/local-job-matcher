@@ -92,6 +92,10 @@ def _make_ollama_mock_transport(
         recorded_requests.append(body)
         if "prompt" not in body:
             return httpx.Response(200, json={"done": True})
+        if (body.get("options") or {}).get("num_predict") == 1:
+            line1 = json.dumps({"response": "{", "done": False})
+            line2 = json.dumps({"response": "", "done": True, "prompt_eval_count": 200, "prompt_eval_duration": 100_000_000, "eval_count": 1, "eval_duration": 10_000_000})
+            return httpx.Response(200, content=(line1 + "\n" + line2 + "\n").encode("utf-8"))
 
         gen_call_idx += 1
         p_tokens = first_prompt_tokens if gen_call_idx == 1 else later_prompt_tokens
@@ -338,7 +342,10 @@ def test_expected_never_reaches_prompt_and_injection_prompt_structure(tmp_path: 
     )
 
     gen_reqs = [r for r in recorded if "prompt" in r]
-    assert len(gen_reqs) == len(dev_jobs)
+    warmup_reqs = [r for r in gen_reqs if (r.get("options") or {}).get("num_predict") == 1]
+    score_reqs = [r for r in gen_reqs if (r.get("options") or {}).get("num_predict") != 1]
+    assert len(warmup_reqs) == 1
+    assert len(score_reqs) == len(dev_jobs)
     for req in gen_reqs:
         req_blob = json.dumps(req)
         assert "must_not_match_skills" not in req_blob
@@ -1585,6 +1592,10 @@ def test_benchmark_json_sidecar_and_prefix_reuse_judged_by_seconds(tmp_path: Pat
         body = json.loads(request.content.decode("utf-8"))
         if "prompt" not in body:
             return httpx.Response(200, json={"done": True})
+        if (body.get("options") or {}).get("num_predict") == 1:
+            w1 = json.dumps({"response": "{", "done": False})
+            w2 = json.dumps({"response": "", "done": True, "prompt_eval_count": 1000, "prompt_eval_duration": 50_000_000, "eval_count": 1, "eval_duration": 10_000_000})
+            return httpx.Response(200, content=(w1 + "\n" + w2 + "\n").encode("utf-8"))
 
         call_idx["n"] += 1
         n = call_idx["n"]

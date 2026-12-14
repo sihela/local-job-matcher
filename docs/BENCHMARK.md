@@ -88,6 +88,7 @@ Every run writes `output/benchmark-<timestamp>.md` and a companion JSON file `ou
 - **Failed/Invalid calls**: Count of timeouts, connection errors, truncated JSON (`num_predict` reached), or invalid schema responses.
 - **Timing split & Steady-State s/job**:
   - `Prompt Processing` + `Generation` + `Load Duration` + `Unaccounted Wall Time` = `Avg Time/Job (s)` (averages **only uncached jobs** and states how many were uncached vs. from cache).
+  - `One-time warm-up` reports the pre-run static-prefix warm-up duration separately and is **excluded from per-job averages**.
   - `Steady-State s/job` averages wall-clock seconds across **uncached jobs excluding the first uncached job** (`N/A (cached)` when fewer than 2 uncached jobs ran).
 - **`code only (no model)` baseline**: A deterministic baseline computed with zero LLM calls using only normalized skill coverage + embedding similarity (+ `zero_coverage_cap`). If an LLM does not beat this baseline on `good-vs-bad`, it adds a warning.
 

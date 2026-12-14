@@ -226,10 +226,14 @@ def test_compare_models_resumes_from_cache_and_lifecycle(tmp_path: Path):
     assert len(stats[1].results) == 2
 
     # Expected requests:
-    # m1 job1, m1 job2, unload m1, m2 job1, m2 job2, unload m2 => 6 requests
+    # m1 warmup + m1 job1, m1 job2, unload m1, m2 warmup + m2 job1, m2 job2, unload m2
     gen_calls = [r for r in recorded_requests if "prompt" in r]
+    warmup_calls = [r for r in gen_calls if (r.get("options") or {}).get("num_predict") == 1]
+    score_calls = [r for r in gen_calls if (r.get("options") or {}).get("num_predict") != 1]
     unload_calls = [r for r in recorded_requests if "prompt" not in r]
-    assert len(gen_calls) == 4
+    assert len(warmup_calls) == 2
+    assert len(score_calls) == 4
+    assert all("JOB DETAILS" not in r["prompt"] and "\n<job_description>\n" not in r["prompt"] for r in warmup_calls)
     assert unload_calls == [
         {"model": "m1", "keep_alive": 0},
         {"model": "m2", "keep_alive": 0},
@@ -248,8 +252,8 @@ def test_compare_models_resumes_from_cache_and_lifecycle(tmp_path: Path):
     )
     assert len(stats_rerun) == 3
     gen_calls_2 = [r for r in recorded_requests if "prompt" in r]
-    # Only m3 should have made generation calls!
-    assert len(gen_calls_2) == 2
+    # Only m3 should have made warm-up + generation calls!
+    assert len(gen_calls_2) == 3
     assert all(r["model"] == "m3" for r in gen_calls_2)
 
     # Changing operational timeout/keep_alive still hits cache for m1
@@ -282,7 +286,11 @@ def test_compare_models_resumes_from_cache_and_lifecycle(tmp_path: Path):
         is_tty=False,
     )
     assert stats_temp[0].uncached_calls == 2
-    gen_calls_temp = [r for r in recorded_requests if "prompt" in r]
+    gen_calls_temp = [
+        r
+        for r in recorded_requests
+        if "prompt" in r and (r.get("options") or {}).get("num_predict") != 1
+    ]
     assert len(gen_calls_temp) == 2
     assert all(r["options"]["temperature"] == 0.3 for r in gen_calls_temp)
 

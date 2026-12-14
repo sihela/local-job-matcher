@@ -64,6 +64,11 @@ PROFILE_JSON_SCHEMA: Dict[str, Any] = {
 }
 
 
+def build_profile_extraction_warmup_prompt() -> str:
+    """Static instruction prefix for CV extraction warm-up (no CV text)."""
+    return build_profile_extraction_prompt("").split("\n\n<cv_text>", 1)[0]
+
+
 def build_profile_extraction_prompt(cv_text: str) -> str:
     return f"""Extract a structured candidate profile from the following CV text.
 
@@ -108,6 +113,14 @@ def extract_profile_from_cv(
 
     prompt = build_profile_extraction_prompt(cv_text)
     system = "You are an expert technical recruiter analyzing a CV into structured JSON."
+
+    # 3b. Warm up local model with static instructions (no CV text)
+    if getattr(llm, "supports_warmup", False) and not getattr(llm, "_warmed_up", False):
+        llm.warmup_with_progress(
+            build_profile_extraction_warmup_prompt(),
+            system,
+            PROFILE_JSON_SCHEMA,
+        )
 
     # 4. Call LLM with schema and retry once on invalid output (never retries on timeout)
     raw_output = llm.call_json_with_retry(

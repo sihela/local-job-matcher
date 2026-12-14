@@ -42,6 +42,7 @@ llm:
   unload_after_run: true      # Unload models loaded by this tool when the command exits
   evidence_first: false       # If true, place `evidence` before rating enums in the scoring schema
   acknowledge_third_party: false # Set true only if you acknowledge OpenRouter third-party data transfer
+  warmup_timeout_seconds: 600 # Cold-start timeout (seconds) for the pre-run static-prefix warm-up call
 
   safety_limits:              # Generous JSON schema bounds only on otherwise unbounded fields
     max_list_items: 12        # Max items allowed in matched_skills, missing_skills, and evidence

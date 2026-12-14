@@ -24,6 +24,8 @@ logger = logging.getLogger("jobmatcher.llm.ollama")
 class OllamaProvider(BaseLLMProvider):
     """Local LLM provider using Ollama streaming API."""
 
+    supports_warmup: bool = True
+
     def __init__(
         self,
         config: AppConfig,
@@ -280,6 +282,121 @@ class OllamaProvider(BaseLLMProvider):
                 )
             raise ValueError(f"Expected dict JSON response from Ollama, got {type(parsed)}")
         return parsed
+
+    def _stream_warmup_once(
+        self,
+        url: str,
+        payload: Dict[str, Any],
+        include_think: bool,
+    ) -> tuple[float, bool]:
+        """Execute a single streaming warm-up call with `warmup_timeout_seconds` and `num_predict=1`."""
+        req_payload = dict(payload)
+        if include_think and self._supports_think:
+            req_payload["think"] = bool(self.thinking)
+        else:
+            req_payload.pop("think", None)
+
+        timeout_cfg = httpx.Timeout(
+            connect=10.0,
+            read=self.warmup_timeout_seconds,
+            write=30.0,
+            pool=10.0,
+        )
+        client_kwargs: Dict[str, Any] = {"timeout": timeout_cfg}
+        if self.transport is not None:
+            client_kwargs["transport"] = self.transport
+
+        call_start = self.clock()
+        last_token_time = call_start
+        tokens_generated = 0
+
+        try:
+            with httpx.Client(**client_kwargs) as client:
+                with client.stream("POST", url, json=req_payload) as resp:
+                    if resp.status_code in (400, 422) and "think" in req_payload:
+                        return 0.0, True
+                    resp.raise_for_status()
+
+                    self.lifecycle.mark_loaded(self.host, self.model_name, self.keep_alive)
+
+                    for line in resp.iter_lines():
+                        now = self.clock()
+                        if (
+                            now - call_start > self.warmup_timeout_seconds
+                            or now - last_token_time > self.warmup_timeout_seconds
+                        ):
+                            raise LLMTimeoutError(
+                                "Ollama warm-up timed out while loading model and reading shared prompt",
+                                timeout_seconds=self.warmup_timeout_seconds,
+                                kind="warmup",
+                            )
+                        if not line:
+                            continue
+                        stripped = line.strip()
+                        if not stripped:
+                            continue
+                        chunk = json.loads(stripped)
+                        if chunk.get("error"):
+                            raise RuntimeError(f"Ollama API error: {chunk['error']}")
+                        if chunk.get("response", "") or chunk.get("thinking", ""):
+                            tokens_generated += 1
+                            last_token_time = self.clock()
+                            if self.progress_tracker is not None:
+                                self.progress_tracker.on_token(tokens_generated)
+                        if chunk.get("done"):
+                            last_token_time = self.clock()
+        except httpx.TimeoutException as exc:
+            raise LLMTimeoutError(
+                "Ollama warm-up timed out while loading model and reading shared prompt",
+                timeout_seconds=self.warmup_timeout_seconds,
+                kind="warmup",
+            ) from exc
+
+        elapsed = max(0.0, self.clock() - call_start)
+        return elapsed, False
+
+    def warmup(
+        self,
+        prompt: str,
+        system: str,
+        schema: Optional[Dict[str, Any]] = None,
+    ) -> float:
+        """
+        Send one pre-run warm-up request with the static prompt prefix and `num_predict=1`
+        under `llm.warmup_timeout_seconds` so model loading and prefix ingestion do not
+        trigger the per-job idle timeout. Does not populate per-job `last_metrics`.
+        """
+        self.lifecycle.before_model_use(self.host, self.model_name)
+
+        url = f"{self.host}/api/generate"
+        payload: Dict[str, Any] = {
+            "model": self.model_name,
+            "prompt": prompt,
+            "system": system,
+            "stream": True,
+            "keep_alive": self.keep_alive,
+            "options": {
+                "temperature": self.temperature,
+                "num_ctx": self.num_ctx,
+                "num_predict": 1,
+            },
+        }
+        if schema:
+            payload["format"] = schema
+
+        elapsed, think_rejected = self._stream_warmup_once(
+            url, payload, include_think=self._supports_think
+        )
+        if think_rejected:
+            logger.warning(
+                "Ollama server rejected 'think' parameter during warm-up; retrying without it."
+            )
+            self._supports_think = False
+            elapsed, _ = self._stream_warmup_once(url, payload, include_think=False)
+
+        self._warmed_up = True
+        logger.info("Ollama warm-up (%s): elapsed=%.2fs", self.model_name, elapsed)
+        return elapsed
 
     def call_json_with_retry(
         self,

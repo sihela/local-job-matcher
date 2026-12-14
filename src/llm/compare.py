@@ -132,6 +132,7 @@ class ModelRunStats:
     model: str
     results: Dict[str, ScoreResult] = field(default_factory=dict)
     total_time_s: float = 0.0
+    warmup_seconds: Optional[float] = None
     uncached_calls: int = 0
     cached_hits: int = 0
     failed_count: int = 0
@@ -323,6 +324,7 @@ class ModelRunStats:
                 "other_per_job_s": 0.0,
                 "one_time_load_swap_s": self.one_time_load_swap_seconds,
                 "steady_state_avg_s": None,
+                "warmup_seconds": self.warmup_seconds,
             }
 
         total_prompt = sum(self.prompt_eval_seconds_samples)
@@ -365,6 +367,7 @@ class ModelRunStats:
             "other_per_job_s": other_total / d,
             "one_time_load_swap_s": self.one_time_load_swap_seconds,
             "steady_state_avg_s": self.steady_state_avg_seconds,
+            "warmup_seconds": self.warmup_seconds,
         }
 
     @property
@@ -619,7 +622,16 @@ def run_model_comparison(
     """
     mgr = lifecycle or ModelLifecycleManager(transport=transport, clock=clock)
     all_stats: List[ModelRunStats] = []
-    base_score_cfg = config.llm.get_step_config("score")
+    eff_config = config
+    if timeout_override is not None and float(timeout_override) > float(config.llm.warmup_timeout_seconds):
+        eff_config = config.model_copy(
+            update={
+                "llm": config.llm.model_copy(
+                    update={"warmup_timeout_seconds": float(timeout_override)}
+                )
+            }
+        )
+    base_score_cfg = eff_config.llm.get_step_config("score")
 
     try:
         for model_name in models:
@@ -641,7 +653,7 @@ def run_model_comparison(
                     updates["omit_explanations"] = bool(omit_explanations)
                 step_cfg = base_score_cfg.model_copy(update=updates)
                 provider = get_llm_provider(
-                    config,
+                    eff_config,
                     db,
                     step="score",
                     step_config=step_cfg,
@@ -651,6 +663,16 @@ def run_model_comparison(
                 )
 
             seen_prompts: List[str] = []
+
+            if provider.needs_warmup(profile, jobs):
+                warmup_s = provider.warmup_for_scoring(
+                    profile,
+                    is_tty=is_tty,
+                    clock=clock,
+                )
+                stats.swap_unload_seconds_total += mgr.consume_unload_seconds()
+                if warmup_s is not None:
+                    stats.warmup_seconds = warmup_s
 
             with LLMProgressTracker(
                 model_name=model_name,

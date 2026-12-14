@@ -267,6 +267,16 @@ def test_detailed_timing_breakdown_and_per_job_table(tmp_path: Path):
         # Model swap unload request (keep_alive == 0 and no prompt)
         if body.get("keep_alive") == 0 and "prompt" not in body:
             return httpx.Response(200, json={"done": True})
+        if (body.get("options") or {}).get("num_predict") == 1:
+            return httpx.Response(
+                200,
+                content=_ndjson_stream(
+                    [
+                        {"response": "{", "done": False},
+                        {"response": "", "done": True, "prompt_eval_count": 100, "prompt_eval_duration": 50_000_000, "eval_count": 1, "eval_duration": 10_000_000},
+                    ]
+                ),
+            )
 
         prompt_text = body.get("prompt", "")
         if "Python Job 1" in prompt_text:
@@ -1243,9 +1253,9 @@ def test_summary_timing_cached_na_and_uncached_averages(tmp_path: Path):
     assert "| all-cached:3b |" in txt and "| N/A (cached) |" in txt
     assert "| one-uncached:3b |" in txt and "| 0 | 0 | N/A (cached) |" in txt
     assert "| three-uncached:3b |" in txt and "| 0 | 0 | 5.00 |" in txt
-    assert "**Avg Time/Job (all-cached:3b)**: `N/A (cached)` (averages uncached jobs only: 0 uncached, 4 from cache)." in txt
-    assert "**Avg Time/Job (one-uncached:3b)**: `10.000s` (averages uncached jobs only: 1 uncached, 3 from cache)." in txt
-    assert "**Avg Time/Job (three-uncached:3b)**: `6.667s` (averages uncached jobs only: 3 uncached, 1 from cache)." in txt
+    assert "**Avg Time/Job (all-cached:3b)**: `N/A (cached)` (averages uncached jobs only: 0 uncached, 4 from cache)" in txt
+    assert "**Avg Time/Job (one-uncached:3b)**: `10.000s` (averages uncached jobs only: 1 uncached, 3 from cache)" in txt
+    assert "**Avg Time/Job (three-uncached:3b)**: `6.667s` (averages uncached jobs only: 3 uncached, 1 from cache)" in txt
 
 
 def test_benchmark_cli_evidence_first_toggle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

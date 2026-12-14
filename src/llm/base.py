@@ -8,7 +8,8 @@ import hashlib
 import json
 import logging
 import re
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence
 import httpx
 from pydantic import ValidationError
 from src.adapters.base import clean_html
@@ -95,8 +96,11 @@ def compute_job_text_hash(job: Job, job_text: str) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
+WARMUP_PROGRESS_LABEL = "Loading model and reading the shared prompt (first call only)"
+
+
 class LLMTimeoutError(TimeoutError):
-    """Raised when an LLM request exceeds its idle or total timeout (never retried)."""
+    """Raised when an LLM request exceeds its idle, total, or warm-up timeout (never retried)."""
 
     def __init__(
         self,
@@ -105,12 +109,21 @@ class LLMTimeoutError(TimeoutError):
         timeout_seconds: Optional[float] = None,
         kind: str = "idle",
     ):
-        detail = (
-            f"{message} ({kind} timeout"
-            + (f" after {timeout_seconds:.0f}s" if timeout_seconds is not None else "")
-            + "). Options: raise the timeout (--timeout SECONDS or timeout_seconds in config.yaml), "
-            "switch to a smaller model, or use `jobmatcher extract-cv --template` for manual profile setup."
-        )
+        if kind == "warmup":
+            detail = (
+                f"{message} (warm-up timeout"
+                + (f" after {timeout_seconds:.0f}s" if timeout_seconds is not None else "")
+                + "). Options: pass a longer --timeout SECONDS (or raise llm.warmup_timeout_seconds in config.yaml), "
+                "switch to a smaller model, or use fewer examples "
+                "(or `jobmatcher extract-cv --template` for manual profile setup)."
+            )
+        else:
+            detail = (
+                f"{message} ({kind} timeout"
+                + (f" after {timeout_seconds:.0f}s" if timeout_seconds is not None else "")
+                + "). Options: raise the timeout (--timeout SECONDS or timeout_seconds in config.yaml), "
+                "switch to a smaller model, or use `jobmatcher extract-cv --template` for manual profile setup."
+            )
         super().__init__(detail)
 
 
@@ -226,6 +239,31 @@ def prepare_untrusted_job_text(job: Job, max_job_chars: int = MAX_JOB_CHARS) -> 
         )
         clean_desc = clean_desc[:max_job_chars]
     return clean_desc
+
+
+_SCORING_STATIC_PREFIX_TEMPLATE = SCORING_PROMPT_TEMPLATE.split("\n\nJOB DETAILS", 1)[0]
+
+
+def build_scoring_warmup_prompt(
+    profile: CVProfile,
+    evidence_first: bool = False,
+) -> str:
+    """
+    Construct the warm-up prompt containing ONLY the static prefix shared across jobs
+    (instructions, illustrative examples, and candidate profile; no job details or text).
+    """
+    examples_block = format_few_shot_examples(evidence_first=evidence_first)
+    return _SCORING_STATIC_PREFIX_TEMPLATE.format(
+        examples_block=examples_block,
+        target_titles=", ".join(profile.target_titles),
+        skills=", ".join(profile.skills),
+        years_experience=profile.years_experience if profile.years_experience is not None else "Not specified",
+        seniority=profile.seniority or "Not specified",
+        locations=", ".join(profile.locations) if profile.locations else "Any",
+        remote_preference=profile.remote_preference or "Flexible",
+        deal_breakers=", ".join(profile.deal_breakers) if profile.deal_breakers else "None",
+        summary=profile.summary,
+    )
 
 
 def build_scoring_prompt(
@@ -437,6 +475,7 @@ class BaseLLMProvider(abc.ABC):
         self.evidence_first = bool(getattr(config.llm, "evidence_first", False))
         self.omit_explanations = bool(getattr(self.step_config, "omit_explanations", False))
         self.safety_limits = getattr(config.llm, "safety_limits", LLMSafetyLimitsConfig())
+        self.warmup_timeout_seconds = float(getattr(config.llm, "warmup_timeout_seconds", 600.0))
         self.prompt_version = compute_prompt_version(
             evidence_first=self.evidence_first,
             max_list_items=self.safety_limits.max_list_items,
@@ -451,6 +490,9 @@ class BaseLLMProvider(abc.ABC):
         self.last_retry_seconds: float = 0.0
         self.last_swap_unload_seconds: float = 0.0
         self.progress_tracker: Optional[LLMProgressTracker] = None
+        self._warmed_up: bool = False
+
+    supports_warmup: bool = False
 
     @property
     @abc.abstractmethod
@@ -472,6 +514,98 @@ class BaseLLMProvider(abc.ABC):
     ) -> Dict[str, Any]:
         """Call LLM requesting JSON, validating against schema and retrying once on failure."""
         raise NotImplementedError
+
+    def has_cached_score(self, profile: CVProfile, job: Job) -> bool:
+        """Return True if `job` already has a cached score entry in SQLite."""
+        if not self.db:
+            return False
+        max_chars = getattr(self.step_config, "max_job_chars", MAX_JOB_CHARS)
+        job_text = prepare_untrusted_job_text(job, max_job_chars=max_chars)
+        job_text_hash = compute_job_text_hash(job, job_text)
+        return (
+            self.db.get_score(
+                source=job.source,
+                job_id=job.id,
+                profile_hash=profile.get_hash(),
+                model=self.model_name,
+                prompt_version=self.prompt_version,
+                settings_hash=self.settings_hash,
+                job_text_hash=job_text_hash,
+            )
+            is not None
+        )
+
+    def needs_warmup(self, profile: CVProfile, jobs: Sequence[Job]) -> bool:
+        """Return True when warm-up is supported, not yet done, and at least one job is uncached."""
+        if not self.supports_warmup or self._warmed_up or not jobs:
+            return False
+        if not self.db:
+            return True
+        return any(not self.has_cached_score(profile, job) for job in jobs)
+
+    def warmup(
+        self,
+        prompt: str,
+        system: str,
+        schema: Optional[Dict[str, Any]] = None,
+    ) -> Optional[float]:
+        """Optional pre-run warm-up call (no-op for backends that do not load local models)."""
+        self._warmed_up = True
+        return None
+
+    def warmup_with_progress(
+        self,
+        prompt: str,
+        system: str,
+        schema: Optional[Dict[str, Any]] = None,
+        *,
+        is_tty: Optional[bool] = None,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> Optional[float]:
+        """Run `warmup` while displaying the cold-start progress indicator."""
+        if not self.supports_warmup or self._warmed_up:
+            return None
+        eff_clock = clock or getattr(self, "clock", time.monotonic)
+        prev_tracker = self.progress_tracker
+        with LLMProgressTracker(
+            model_name=self.model_name,
+            total_jobs=None,
+            description=WARMUP_PROGRESS_LABEL,
+            is_tty=is_tty,
+            clock=eff_clock,
+        ) as warmup_tracker:
+            self.progress_tracker = warmup_tracker
+            try:
+                elapsed = self.warmup(prompt, system, schema)
+            finally:
+                self.progress_tracker = prev_tracker
+        self._warmed_up = True
+        return elapsed
+
+    def warmup_for_scoring(
+        self,
+        profile: CVProfile,
+        *,
+        is_tty: Optional[bool] = None,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> Optional[float]:
+        """Warm up the model with the static scoring prefix (instructions, examples, profile; no job text)."""
+        if not self.supports_warmup or self._warmed_up:
+            return None
+        warmup_prompt = build_scoring_warmup_prompt(profile, evidence_first=self.evidence_first)
+        schema = scoring_v2.build_scoring_schema(
+            evidence_first=self.evidence_first,
+            max_list_items=self.safety_limits.max_list_items,
+            max_text_chars=self.safety_limits.max_text_chars,
+            omit_explanations=self.omit_explanations,
+        )
+        return self.warmup_with_progress(
+            warmup_prompt,
+            SYSTEM_INSTRUCTION,
+            schema,
+            is_tty=is_tty,
+            clock=clock,
+        )
 
     def score(self, profile: CVProfile, job: Job) -> ScoreResult:
         """

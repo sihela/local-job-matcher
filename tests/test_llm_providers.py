@@ -446,3 +446,262 @@ def test_ollama_token_and_duration_logging_never_leaks_text(caplog: pytest.LogCa
     assert secret_prompt not in caplog.text
     assert secret_reason not in caplog.text
 
+
+def test_warmup_no_job_text_slow_warmup_exempt_from_job_timeout_and_failure_message(tmp_path: Path):
+    from src.benchmark.loader import ExpectedCase
+    from src.benchmark.runner import run_llm_benchmark
+    from src.llm.compare import run_model_comparison
+    from src.llm.scorer import score_jobs
+    from src.models import CVProfile, Job
+    import numpy as np
+
+    profile = CVProfile(
+        target_titles=["Backend Engineer"],
+        skills=["Python", "PostgreSQL"],
+        deal_breakers=["unpaid overtime"],
+        summary="Mid-level backend engineer.",
+    )
+    job_secret_desc = "UNIQUE_JOB_DESCRIPTION_SECRET_12345"
+    job_secret_title = "UNIQUE_JOB_TITLE_SECRET_67890"
+    jobs = [
+        Job(
+            id="j1",
+            title=job_secret_title,
+            company="Example Corp",
+            description=f"Python PostgreSQL {job_secret_desc}",
+            url="https://example.com/1",
+            source="greenhouse",
+        ),
+        Job(
+            id="j2",
+            title="Another Role",
+            company="Example Corp",
+            description="Python role.",
+            url="https://example.com/2",
+            source="greenhouse",
+        ),
+    ]
+
+    # 1. Slow warm-up (25s) > per-job timeout_seconds (5s), but < warmup_timeout_seconds (60s) -> SUCCEEDS!
+    recorded_reqs: List[Dict[str, Any]] = []
+    clock_state = {"t": 0.0}
+
+    def slow_warmup_clock() -> float:
+        return clock_state["t"]
+
+    def slow_warmup_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "slow-warm:3b"}]})
+        if request.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": []})
+        body = json.loads(request.content.decode("utf-8"))
+        recorded_reqs.append(body)
+        if "prompt" not in body:
+            return httpx.Response(200, json={"done": True})
+
+        is_warmup = (body.get("options") or {}).get("num_predict") == 1
+        if is_warmup:
+            # Simulates 25s cold load + prompt ingestion (> per-job timeout_seconds=5.0, < warmup_timeout_seconds=60.0)
+            clock_state["t"] += 25.0
+            return httpx.Response(
+                200,
+                content=_ndjson_stream(
+                    [
+                        {"response": "{", "done": False},
+                        {
+                            "response": "",
+                            "done": True,
+                            "prompt_eval_count": 1500,
+                            "prompt_eval_duration": 20_000_000_000,
+                            "eval_count": 1,
+                            "eval_duration": 100_000_000,
+                            "load_duration": 5_000_000_000,
+                        },
+                    ]
+                ),
+            )
+
+        # Warm job calls: job 1 takes 1.0s, job 2 takes 2.0s
+        call_num = sum(1 for r in recorded_reqs if "prompt" in r and (r.get("options") or {}).get("num_predict") != 1)
+        wall_step = 1.0 if call_num == 1 else 2.0
+        clock_state["t"] += wall_step
+        payload = {
+            "skills_match": "high",
+            "seniority_match": "high",
+            "location_ok": "high",
+            "evidence": "Python.",
+            "matched_skills": ["Python"],
+            "missing_skills": [],
+            "reason": "Good fit.",
+            "deal_breaker_found": False,
+            "deal_breaker_quote": "",
+        }
+        return httpx.Response(
+            200,
+            content=_ndjson_stream(
+                [
+                    {"response": json.dumps(payload), "done": False},
+                    {
+                        "response": "",
+                        "done": True,
+                        "prompt_eval_count": 1600,
+                        "prompt_eval_duration": int(wall_step * 0.4 * 1e9),
+                        "eval_count": 25,
+                        "eval_duration": int(wall_step * 0.5 * 1e9),
+                        "load_duration": 0,
+                    },
+                ]
+            ),
+        )
+
+    cfg = AppConfig.model_validate(
+        {
+            "llm": {
+                "warmup_timeout_seconds": 60.0,
+                "default": {"model": "slow-warm:3b", "timeout_seconds": 5.0},
+            }
+        }
+    )
+
+    class _FakeEmbedder:
+        def encode(self, texts, batch_size=32, normalize_embeddings=True, show_progress_bar=False):
+            items = [texts] if isinstance(texts, str) else list(texts)
+            arr = np.tile(np.array([1.0, 0.5, 0.5, 0.5], dtype=np.float32), (len(items), 1))
+            return arr[0] if isinstance(texts, str) else arr
+
+    expected = {
+        "j1": ExpectedCase(id="j1", label="good", traits=[], split="dev"),
+        "j2": ExpectedCase(id="j2", label="maybe", traits=[], split="dev"),
+    }
+
+    captured_stdout = io.StringIO()
+    with patch("sys.stdout", captured_stdout):
+        evals, rep_path, _ = run_llm_benchmark(
+            models=["slow-warm:3b"],
+            config=cfg,
+            db=None,
+            split="dev",
+            variants="clean",
+            transport=httpx.MockTransport(slow_warmup_handler),
+            embedding_model_instance=_FakeEmbedder(),
+            clock=slow_warmup_clock,
+            is_tty=False,
+            output_dir=tmp_path / "out_warmup",
+            preloaded_data=(profile, jobs, expected, 42),
+        )
+
+    assert "Loading model and reading the shared prompt (first call only)" in captured_stdout.getvalue()
+
+    gen_reqs = [r for r in recorded_reqs if "prompt" in r]
+    warmup_req = gen_reqs[0]
+    assert warmup_req["options"]["num_predict"] == 1
+    assert "INSTRUCTIONS:" in warmup_req["prompt"]
+    assert "ILLUSTRATIVE EXAMPLES" in warmup_req["prompt"]
+    assert "CANDIDATE PROFILE:" in warmup_req["prompt"]
+    assert job_secret_desc not in warmup_req["prompt"]
+    assert job_secret_title not in warmup_req["prompt"]
+    assert "JOB DETAILS" not in warmup_req["prompt"]
+    assert "\n<job_description>\n" not in warmup_req["prompt"]
+
+    # Warm-up (25s) is reported separately and EXCLUDED from per-job averages (1.0s & 2.0s -> avg 1.5s, steady 2.0s)
+    ms = evals[0].stats
+    assert ms.warmup_seconds == pytest.approx(25.0)
+    assert ms.avg_uncached_time_per_job_s == pytest.approx(1.5)
+    assert ms.steady_state_avg_seconds == pytest.approx(2.0)
+    assert ms.avg_load_seconds == pytest.approx(0.0)
+
+    rep_txt = rep_path.read_text(encoding="utf-8")
+    assert "one-time warm-up" in rep_txt
+    assert "25.000s" in rep_txt
+    assert "One-Time Warm-Up (s)" in rep_txt
+    sidecar = json.loads(rep_path.with_suffix(".json").read_text(encoding="utf-8"))
+    assert sidecar["models"][0]["timing"]["warmup_seconds"] == pytest.approx(25.0)
+
+    # 2. Warm-up timeout fails with clear message suggesting --timeout, smaller model, or fewer examples
+    # and stops immediately (0 job calls made, no half-finished run).
+    timeout_reqs: List[Dict[str, Any]] = []
+
+    def timeout_warmup_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "slow-warm:3b"}]})
+        body = json.loads(request.content.decode("utf-8"))
+        timeout_reqs.append(body)
+        if "prompt" not in body:
+            return httpx.Response(200, json={"done": True})
+        raise httpx.ReadTimeout("Warm-up stalled", request=request)
+
+    prov_to = OllamaProvider(cfg, transport=httpx.MockTransport(timeout_warmup_handler))
+    with pytest.raises(LLMTimeoutError) as exc_info:
+        score_jobs(jobs, profile, prov_to)
+    msg = str(exc_info.value).lower()
+    assert "warm-up timeout" in msg
+    assert "--timeout" in msg
+    assert "smaller model" in msg
+    assert "fewer examples" in msg
+    # Only the single warm-up request was sent; scoring never started
+    assert len([r for r in timeout_reqs if "prompt" in r]) == 1
+
+    # Also fails cleanly in run_model_comparison without partial results
+    timeout_reqs.clear()
+    with pytest.raises(LLMTimeoutError):
+        run_model_comparison(
+            models=["slow-warm:3b"],
+            jobs=jobs,
+            profile=profile,
+            config=cfg,
+            db=None,
+            transport=httpx.MockTransport(timeout_warmup_handler),
+            is_tty=False,
+        )
+    assert len([r for r in timeout_reqs if "prompt" in r]) == 1
+
+    # 3. CV extraction warm-up also sends static prefix without CV text and num_predict=1
+    from src.cv.profile import extract_profile_from_cv
+
+    cv_file = tmp_path / "cv.txt"
+    cv_secret = "UNIQUE_CV_SECRET_LINE_XYZ"
+    cv_file.write_text(
+        f"Senior Python Backend Engineer {cv_secret} with PostgreSQL, FastAPI, Docker, and Linux. " * 5,
+        encoding="utf-8",
+    )
+    ext_reqs: List[Dict[str, Any]] = []
+
+    def ext_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        ext_reqs.append(body)
+        if "prompt" not in body:
+            return httpx.Response(200, json={"done": True})
+        if (body.get("options") or {}).get("num_predict") == 1:
+            return httpx.Response(
+                200,
+                content=_ndjson_stream(
+                    [{"response": "{", "done": False}, {"response": "", "done": True, "eval_count": 1}]
+                ),
+            )
+        ext_json = {
+            "target_titles": ["Backend Engineer"],
+            "skills": ["Python", "PostgreSQL"],
+            "years_experience": 5,
+            "seniority": "Senior",
+            "locations": [],
+            "remote_preference": "remote",
+            "deal_breakers": [],
+            "summary": "Backend engineer.",
+        }
+        return httpx.Response(
+            200,
+            content=_ndjson_stream(
+                [{"response": json.dumps(ext_json), "done": False}, {"response": "", "done": True, "eval_count": 20}]
+            ),
+        )
+
+    ext_prov = OllamaProvider(cfg, step="extract", transport=httpx.MockTransport(ext_handler))
+    extracted = extract_profile_from_cv(cv_file, cfg, provider=ext_prov, output_path=tmp_path / "prof.json")
+    assert extracted.skills == ["Python", "PostgreSQL"]
+    ext_gen = [r for r in ext_reqs if "prompt" in r]
+    assert len(ext_gen) == 2
+    assert ext_gen[0]["options"]["num_predict"] == 1
+    assert cv_secret not in ext_gen[0]["prompt"]
+    assert "<cv_text>" not in ext_gen[0]["prompt"]
+    assert cv_secret in ext_gen[1]["prompt"]
+

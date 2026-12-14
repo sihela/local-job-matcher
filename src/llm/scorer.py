@@ -40,6 +40,9 @@ def score_jobs(
 
     start_time = time.monotonic()
     logger.info("Scoring %d ranked jobs with model '%s'", len(jobs), provider.model_name)
+    if hasattr(provider, "needs_warmup") and provider.needs_warmup(profile, jobs):
+        provider.warmup_for_scoring(profile)
+
     scored_jobs: List[Job] = []
     unverified_deal_breakers = 0
 

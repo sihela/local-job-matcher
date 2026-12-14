@@ -46,7 +46,7 @@ The `llm_scores` table stores **only raw, verified model output** (sub-ratings, 
   - `scoring.*` (`location_low_cap`, `deal_breaker_cap`, `zero_coverage_cap`, `deal_breaker_checks`, `weights.*`)
   - `report.*` (`show_skills_min_score`)
   - `filters.*`, `sources.*`, `benchmark.*`, `paths.*`, `embeddings.*` (note: changing `embeddings.model` recomputes embeddings, not cached LLM outputs for already-scored jobs)
-  - Operational LLM keys: `timeout_seconds`, `max_total_seconds`, `host`, `base_url`, `keep_alive`, `unload_after_run`, `acknowledge_third_party`
+  - Operational LLM keys: `timeout_seconds`, `max_total_seconds`, `warmup_timeout_seconds`, `host`, `base_url`, `keep_alive`, `unload_after_run`, `acknowledge_third_party`
 - **Invalidates cached LLM scores** (triggers new model calls for affected jobs):
   - Editing `profile.json` (changes `profile_hash`)
   - Changing `model` for the `score` step
@@ -128,6 +128,7 @@ Controls the language model used for CV extraction (`extract`) and job scoring (
 | `llm.unload_after_run` | boolean | `true` | Unload Ollama models loaded by Job Matcher when the command finishes so RAM/VRAM is freed. |
 | `llm.evidence_first` | boolean | `false` | Place the `evidence` field before the rating enums (`skills_match`, `seniority_match`, `location_ok`) in the scoring JSON schema. Changes `prompt_version`. |
 | `llm.acknowledge_third_party` | boolean | `false` | Pre-acknowledges the OpenRouter third-party data-transfer warning for non-interactive runs. Leave `false` unless you intend to send profile/job data to OpenRouter. |
+| `llm.warmup_timeout_seconds` | float (`> 0`) | `600.0` | Timeout (seconds) for the pre-run warm-up request (static prompt prefix, `num_predict=1`), separate from the per-job `timeout_seconds`. |
 | `llm.safety_limits.max_list_items` | integer (`>= 1`) | `12` | Upper bound on items in schema lists (`matched_skills`, `missing_skills`). Changes `prompt_version`. |
 | `llm.safety_limits.max_text_chars` | integer (`>= 1`) | `400` | Upper bound on characters in `evidence`, `reason`, and `deal_breaker_quote`. Changes `prompt_version`. |
 
@@ -172,6 +173,7 @@ Older configs allowed flat keys directly under `llm` (such as `llm.backend`, `ll
 llm:
   unload_after_run: true
   evidence_first: false
+  warmup_timeout_seconds: 600
   safety_limits:
     max_list_items: 12
     max_text_chars: 400

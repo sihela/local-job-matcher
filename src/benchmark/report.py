@@ -241,6 +241,7 @@ def build_benchmark_json_payload(
                 ],
                 "timing": {
                     **tbd,
+                    "warmup_seconds": ms.warmup_seconds,
                     "total_time_s": ms.total_time_s,
                     "uncached_calls": ms.uncached_calls,
                     "cached_hits": ms.cached_hits,
@@ -958,9 +959,11 @@ def generate_benchmark_report(
                 cached_n = ms.cached_job_count
                 avg_unc_val = ms.avg_uncached_time_per_job_s
                 avg_unc_str = f"{avg_unc_val:.3f}s" if (uncached_n > 0 and avg_unc_val is not None) else "N/A (cached)"
+                warmup_str = f"{ms.warmup_seconds:.3f}s" if ms.warmup_seconds is not None else "N/A"
                 lines.append(
                     f"- **Avg Time/Job ({escape_markdown(ev.model)})**: `{avg_unc_str}` "
-                    f"(averages uncached jobs only: {uncached_n} uncached, {cached_n} from cache)."
+                    f"(averages uncached jobs only: {uncached_n} uncached, {cached_n} from cache); "
+                    f"**one-time warm-up**: `{warmup_str}` (excluded from per-job averages)."
                 )
             lines.append("")
 
@@ -969,19 +972,21 @@ def generate_benchmark_report(
             lines.append(
                 "> **Note:** `Avg Time/Job (s)` averages only uncached jobs (`Prompt Processing` + `Generation` + `Load Duration` + `Unaccounted Wall Time`), "
                 "and `Unaccounted Wall Time` = `Preload/Unload` + `Retries` + `Failed Calls` + `Other` (within rounding). "
+                "`One-Time Warm-Up (s)` records the pre-run static-prefix warm-up duration (excluded from per-job averages); "
                 "`One-Time Load / Swap (s)` captures the first uncached call's load duration plus explicit preload/unload requests; "
                 "`Steady-State Avg (s/job)` averages wall seconds of uncached jobs excluding the first uncached job (`N/A (cached)` when fewer than 2 uncached jobs ran)."
             )
             lines.append("")
             lines.append(
-                "| Model | One-Time Load / Swap (s) | Steady-State Avg (s/job) | Avg Time/Job (s) | "
+                "| Model | One-Time Warm-Up (s) | One-Time Load / Swap (s) | Steady-State Avg (s/job) | Avg Time/Job (s) | "
                 "Unaccounted Wall (s/job) | Preload/Unload (s/job) | Retries (s/job) | Failed Calls (s/job) | Other (s/job) |"
             )
-            lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+            lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
             for ev in evaluations:
                 tbd = ev.stats.timing_breakdown()
                 uncached_n = ev.stats.uncached_job_count
                 cached_n = ev.stats.cached_job_count
+                warmup_col = _fmt_float(tbd.get("warmup_seconds"), digits=3)
                 load_swap = _fmt_float(tbd["one_time_load_swap_s"], digits=3)
                 steady = _fmt_float(tbd["steady_state_avg_s"], digits=3, na="N/A (cached)")
                 avg_unc = tbd.get("uncached_avg_time_per_job_s")
@@ -996,7 +1001,7 @@ def generate_benchmark_report(
                 fail_pj = float(tbd["failed_call_per_job_s"] or 0.0)
                 oth_pj = float(tbd["other_per_job_s"] or 0.0)
                 lines.append(
-                    f"| {escape_markdown(ev.model)} | {load_swap} | {steady} | {avg_tot_str} | "
+                    f"| {escape_markdown(ev.model)} | {warmup_col} | {load_swap} | {steady} | {avg_tot_str} | "
                     f"{unacc:.3f} | {swap_pj:.3f} | {ret_pj:.3f} | {fail_pj:.3f} | {oth_pj:.3f} |"
                 )
             lines.append("")

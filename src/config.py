@@ -191,6 +191,7 @@ class LLMConfig(BaseModel):
     unload_after_run: bool = Field(default=True)
     evidence_first: bool = Field(default=False)
     acknowledge_third_party: bool = Field(default=False)
+    warmup_timeout_seconds: float = Field(default=600.0, gt=0.0)
 
     # Legacy fields kept synchronized for backward compatibility
     backend: Literal["ollama", "openrouter"] = Field(default="ollama")

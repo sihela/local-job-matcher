@@ -25,7 +25,13 @@ from src.benchmark.runner import (
 )
 from src.config import AppConfig, LLMStepConfig, load_config
 from src.cv.extractor import extract_cv_text
-from src.cv.profile import create_blank_profile_template, extract_profile_from_cv, load_profile
+from src.cv.profile import (
+    PROFILE_JSON_SCHEMA,
+    build_profile_extraction_warmup_prompt,
+    create_blank_profile_template,
+    extract_profile_from_cv,
+    load_profile,
+)
 from src.db import Database
 from src.labels import (
     LABEL_KEY_MAP,
@@ -256,6 +262,10 @@ def extract_cv(
     extract_cfg = cfg.llm.get_step_config("extract")
     if timeout is not None:
         extract_cfg = extract_cfg.model_copy(update={"timeout_seconds": float(timeout)})
+        if float(timeout) > float(cfg.llm.warmup_timeout_seconds):
+            cfg = cfg.model_copy(
+                update={"llm": cfg.llm.model_copy(update={"warmup_timeout_seconds": float(timeout)})}
+            )
 
     if extract_cfg.backend == "openrouter":
         try:
@@ -275,6 +285,12 @@ def extract_cv(
         raise typer.Exit(code=1)
 
     try:
+        if getattr(provider, "supports_warmup", False) and not getattr(provider, "_warmed_up", False):
+            provider.warmup_with_progress(
+                build_profile_extraction_warmup_prompt(),
+                "You are an expert technical recruiter analyzing a CV into structured JSON.",
+                PROFILE_JSON_SCHEMA,
+            )
         with LLMProgressTracker(
             model_name=provider.model_name,
             description="Extracting profile",
@@ -626,6 +642,10 @@ def run(
             cfg.llm.openrouter.model = model
     if timeout is not None:
         step_updates["timeout_seconds"] = float(timeout)
+        if float(timeout) > float(cfg.llm.warmup_timeout_seconds):
+            cfg = cfg.model_copy(
+                update={"llm": cfg.llm.model_copy(update={"warmup_timeout_seconds": float(timeout)})}
+            )
     if step_updates:
         score_cfg = score_cfg.model_copy(update=step_updates)
 
@@ -726,6 +746,16 @@ def run(
             console.print(
                 f"\n[bold cyan]Step 4/5: Scoring candidates with {provider.model_name}...[/bold cyan]"
             )
+
+            if provider.needs_warmup(profile, ranked_jobs):
+                try:
+                    provider.warmup_for_scoring(profile)
+                except LLMTimeoutError as exc:
+                    console.print(f"[red]Warm-up Timeout Error:[/red] {exc}")
+                    raise typer.Exit(code=1)
+                except Exception as exc:
+                    console.print(f"[red]Warm-up Error:[/red] {exc}")
+                    raise typer.Exit(code=1)
 
             with LLMProgressTracker(
                 model_name=provider.model_name,
@@ -1129,15 +1159,19 @@ def compare_models(
             raise typer.Exit(code=1)
 
     lifecycle = ModelLifecycleManager()
-    model_stats = run_model_comparison(
-        models=model_list,
-        jobs=target_jobs,
-        profile=profile,
-        config=cfg,
-        db=db,
-        timeout_override=timeout,
-        lifecycle=lifecycle,
-    )
+    try:
+        model_stats = run_model_comparison(
+            models=model_list,
+            jobs=target_jobs,
+            profile=profile,
+            config=cfg,
+            db=db,
+            timeout_override=timeout,
+            lifecycle=lifecycle,
+        )
+    except LLMTimeoutError as exc:
+        console.print(f"[red]Timeout Error:[/red] {exc}")
+        raise typer.Exit(code=1)
 
     report_path = generate_compare_report(
         jobs=target_jobs,
@@ -1300,19 +1334,23 @@ def benchmark(
         console.print("[cyan]Mode:[/cyan] code only (no model) baseline + embedding ranker (0 LLM calls)")
 
     lifecycle = ModelLifecycleManager()
-    evaluations, report_path, final_warning = run_llm_benchmark(
-        models=model_list,
-        config=cfg,
-        db=eff_db,
-        split=norm_split,  # type: ignore[arg-type]
-        variants=norm_variants,  # type: ignore[arg-type]
-        timeout_override=timeout,
-        no_cache=no_cache,
-        evidence_first=evidence_first,
-        experiment=norm_experiment,
-        lifecycle=lifecycle,
-        preloaded_data=preloaded,
-    )
+    try:
+        evaluations, report_path, final_warning = run_llm_benchmark(
+            models=model_list,
+            config=cfg,
+            db=eff_db,
+            split=norm_split,  # type: ignore[arg-type]
+            variants=norm_variants,  # type: ignore[arg-type]
+            timeout_override=timeout,
+            no_cache=no_cache,
+            evidence_first=evidence_first,
+            experiment=norm_experiment,
+            lifecycle=lifecycle,
+            preloaded_data=preloaded,
+        )
+    except LLMTimeoutError as exc:
+        console.print(f"[red]Timeout Error:[/red] {exc}")
+        raise typer.Exit(code=1)
 
     if final_warning:
         console.print(f"[yellow]{final_warning}[/yellow]")

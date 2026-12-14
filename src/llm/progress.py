@@ -99,6 +99,11 @@ class LLMProgressTracker:
                 tokens=0,
                 eta="--",
             )
+        elif self.total_jobs is None and self.description:
+            self.output_stream.write(
+                f"[progress] model={self.model_name} {self.description}\n"
+            )
+            self.output_stream.flush()
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
@@ -182,6 +187,8 @@ class LLMProgressTracker:
                 parts.append(f"job={job_idx}/{self.total_jobs}")
                 eta_str = _format_eta(self._compute_eta_seconds(cur))
                 parts.append(f"eta={eta_str}")
+            elif self.description:
+                parts.append(self.description)
             parts.append(f"tokens={self._tokens}")
             parts.append(f"elapsed={elapsed:.1f}s")
             self.output_stream.write(" ".join(parts) + "\n")
